@@ -1382,3 +1382,34 @@ was the developer's real `~/.config/netidx`. It runs under
 The suite runs in 16s, all 30 passing.
 
 **Disposition: fixed in graphix (`wait_idle`, the harness) and here.**
+
+## 2026-11-11 — bind-driven bodies: one port in 5.4k lines
+
+Graphix dropped wake catch-up: entering a select arm, a slot or a function
+is not an event, nothing fires in it but its binds and the captures that
+fire while it runs, and a constant fires only where its body is born with
+the program. The package's tests found one place that leaned on the old
+rule: the progress bar (`tui/mod.gx`, `working`) started its tick with
+`sys::time::timer(duration:100.ms, true)`, a timer over constants in a
+function first called from an arm entered after the program starts, so the
+timer never started and the bar stood still (`the_progress_bar_moves`).
+It is `sys::time::timer(once(pr) ~ duration:100.ms, true)` now: the first
+progress note starts the tick. `pr ~` in its place restarts the timer at
+every note and stalls the bar when notes come faster than the tick.
+
+The progress arm sits inside the "no modal" arm of `view`, and is never
+entered by that arm's wake alone only because a note is cleared under a
+modal. If that changes, the inner scrutinee samples the outer event:
+`select any(progress, modal ~ progress) { .. }`.
+
+Everything else in the package already sampled its binds: every component
+is built at the top of `local`/`remote` when the program starts, and every
+write in an arm reads its key.
+
+`netidx-tools`' browser wrote constants in three arms of its key handlers
+(`` `Char(":") ``, `` `Enter ``, `` `Esc ``), which the check warned of and
+which under the old rule acted once a session: `:` opened command mode
+only the first time. They sample their key now, as the book's form of the
+same program does.
+
+**Disposition: ported here; the rule is `design/bind_driven_bodies.md` in graphix.**

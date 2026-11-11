@@ -510,7 +510,7 @@ let pump = |q: Question| -> Pump {
   // expected duration when it has one, bouncing when it does not
   let working = |pr: { stage: Stage, message: string, duration: [duration, null] }| {
     let tick = 0;
-    tick <- sys::time::timer(duration:100.ms, true) ~ tick + 1;
+    tick <- sys::time::timer(once(pr) ~ duration:100.ms, true) ~ tick + 1;
     let started = sys::time::now(pr);
     let ratio = select pr.duration {
       null as _ => null,
