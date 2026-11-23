@@ -1,5 +1,5 @@
 use package::{
-  AdminError, Fingerprint, Target, info, logout, parse_fingerprint,
+  AdminError, Fingerprint, info, logout, parse_fingerprint,
   admins::{self, Policy, SlotKind, change_password, reset_password},
   certs::{QueueItem, approve, approve_renewals, deny, issued, list_queue, revoke},
   perms::{self, list_resolver_clusters},

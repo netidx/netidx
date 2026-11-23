@@ -20,7 +20,6 @@ use tui::{
   input_handler::{Event, KeyEvent, input_handler, on_press},
   layout::{child, layout},
   list::list,
-  overlay::Layer,
   paragraph::paragraph
 };
 

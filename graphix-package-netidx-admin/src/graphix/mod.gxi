@@ -66,6 +66,10 @@ type TargetInfo = [
 /// Describe a target.
 val info: fn(t: Target) -> TargetInfo;
 
+/// The interactive-flow protocol: a `Ceremony` and the questions,
+/// answers and progress it exchanges with a frontend.
+mod ceremony;
+
 /// Open an authenticated remote-admin session: the security gesture
 /// (`ConfirmIdentity`), the admin name, and the password arrive as
 /// events unless provided. `#glyph` is a CA fingerprint the operator
@@ -104,18 +108,17 @@ val change_password_at: fn(
   server: string
 ) -> Result<Ceremony<null>, AdminError>;
 
-/// The interactive-flow protocol: a `Ceremony` and the questions,
-/// answers and progress it exchanges with a frontend.
-mod ceremony;
-
-/// The CA's certificate lifecycle: the enrollment queue, approval and
-/// denial, the issued list, and revocation.
-mod certs;
+/// This host's activation units, through the local supervisor.
+mod units;
 
 /// The admin domain's registered servers: their state and drift,
 /// delegation between hierarchies, the read gate, and remote service
 /// control.
 mod servers;
+
+/// The CA's certificate lifecycle: the enrollment queue, approval and
+/// denial, the issued list, and revocation.
+mod certs;
 
 /// A resolver cluster's permissions.
 mod perms;
@@ -133,9 +136,6 @@ mod discovery;
 /// under a parent, restore, uninstall, service registration, renewal,
 /// update, and backup.
 mod install;
-
-/// This host's activation units, through the local supervisor.
-mod units;
 
 /// A CA this host owns: its credentials, auto-approve, recovery
 /// rotation, and external-PKI signing.
