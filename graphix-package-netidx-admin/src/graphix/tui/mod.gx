@@ -520,12 +520,10 @@ let pump = |q: Question| -> Pump {
     let tick = 0;
     tick <- sys::time::timer(once(pr) ~ duration:100.ms, true) ~ tick + 1;
     let started = sys::time::now(pr);
+    let now = sys::time::now(tick);
     let ratio = select pr.duration {
       null as _ => null,
-      d => min(
-        1.0,
-        cast<f64>(sys::time::diff(sys::time::now(tick), started))$ / max(0.001, cast<f64>(d)$)
-      )
+      d => min(1.0, cast<f64>(sys::time::diff(now, started))$ / max(0.001, cast<f64>(d)$))
     };
     let lines = array::concat(
       [line(pr.message)],

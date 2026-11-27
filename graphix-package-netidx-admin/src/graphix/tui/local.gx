@@ -427,13 +427,13 @@ let status_card = |row: [InstallRow, null], open: Any| -> Array<Layer> {
 };
 
 // the fresh-machine welcome, up until its first key
-let welcome = |fresh: bool| -> Array<Layer> {
+let welcome = |pristine: bool| -> Array<Layer> {
   let seen = false;
   let handle = |e: Event| {
     on_press(e, |k| { seen <- k ~ true; `Stop });
     e ~ `Stop
   };
-  select (fresh, seen) {
+  select (pristine, seen) {
     (true, false) => [theme::dialog(#width: &`Length(64), #height: &`Length(10),
       input_handler(#handle: &handle, &theme::panel(
         #title: "Welcome to netidx",
@@ -471,7 +471,7 @@ let local = |#q: &mut Question| {
   };
   let units = units::dir(refresh);
   let own_base = local_resolver_base(refresh);
-  let fresh = select detected {
+  let pristine = select detected {
     null as _ => false,
     [] => true,
     _ => false
@@ -1284,7 +1284,7 @@ let local = |#q: &mut Question| {
   let handle = |e: Event| on_press(e, |k| select k ~ screen {
     `Admin => pan.handle(e),
     `Services => svc.handle(e),
-    `Home => select k ~ fresh {
+    `Home => select k ~ pristine {
       true => fresh_keys(k),
       false => home_keys(k)
     }
@@ -1292,7 +1292,7 @@ let local = |#q: &mut Question| {
   let view = select screen {
     `Admin => pan.view,
     `Services => svc.view,
-    `Home => select fresh {
+    `Home => select pristine {
       true => fresh_view,
       false => home_view
     }
@@ -1300,7 +1300,7 @@ let local = |#q: &mut Question| {
   let status = select screen {
     `Admin => pan.status,
     `Services => svc.status,
-    `Home => select fresh {
+    `Home => select pristine {
       true => line(" ↑/↓ choose · Enter install "),
       false => line(" Enter run · U update · r renew · u uninstall · R re-detect ")
     }
@@ -1311,7 +1311,7 @@ let local = |#q: &mut Question| {
       `Services => svc.layers,
       `Home => []
     },
-    welcome(fresh),
+    welcome(pristine),
     status_card(row, select run { x@ `Status => x, _ => never() }),
     ca_question(#on_answer: |remove_ca| { run <- `UninstallWith(remove_ca); null }, ca_ask),
     parent_picker(#toast: &mut toast, #on_pick: |c| { run <- `AddParentTo(c); null }, parent_root),
@@ -1322,5 +1322,5 @@ let local = |#q: &mut Question| {
     `Home => false,
     _ => true
   };
-  { view, handle, status, layers, installed: !fresh, in_tool }
+  { view, handle, status, layers, installed: !pristine, in_tool }
 }
