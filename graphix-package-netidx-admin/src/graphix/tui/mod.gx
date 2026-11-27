@@ -12,7 +12,7 @@ use tui::{
 
 let glyph = |fp: Fingerprint| -> Array<tui::Line> select identicon(fp)$ {
   { cells, color } => {
-    let on = {
+    let lit = {
       theme::glyph with fg: `Rgb({
         r: cast<i64>(color.r)$,
         g: cast<i64>(color.g)$,
@@ -24,7 +24,7 @@ let glyph = |fp: Fingerprint| -> Array<tui::Line> select identicon(fp)$ {
     let rows = array::map(cells, |row| line(#alignment: `Center, array::concat(
       [span(#style: off, "  ")],
       array::map(row, |c| select c {
-        true => span(#style: on, "██"),
+        true => span(#style: lit, "██"),
         false => span(#style: off, "  ")
       }),
       [span(#style: off, "  ")]
@@ -147,16 +147,18 @@ let toast_layers = |t: &mut [Toast, null]| -> Array<Layer> {
 
 let confirm_layers = |#on_confirm: fn(a: 'a) -> null, c: &mut [Confirm<'a>, null]| -> Array<Layer> {
   let handle = |e: Event| {
-    on_press(e, |k| select k.code {
-      `Char("y") | `Enter => {
-        select k ~ *c {
-          null as _ => never(),
-          cc => { on_confirm(cc.action); *c <- cc ~ null }
-        };
-        `Stop
-      },
-      `Char("n") | `Esc => { *c <- k ~ null; `Stop },
-      _ => `Stop
+    on_press(e, |k| on k {
+      select k.code {
+        `Char("y") | `Enter => {
+          select *c {
+            null as _ => never(),
+            cc => { on_confirm(cc.action); *c <- null }
+          };
+          `Stop
+        },
+        `Char("n") | `Esc => { *c <- null; `Stop },
+        _ => `Stop
+      }
     });
     e ~ `Stop
   };
@@ -200,50 +202,52 @@ let pump = |q: Question| -> Pump {
   let sel = 0;
   let yes = false;
   let err: [string, null] = null;
-  select q {
-    `Text(t) => {
-      active <- `Text(t);
-      ed <- line_edit::state(opt::or_default(t.default, ""));
-      err <- t ~ null
-    },
-    `Secret(s) => {
-      active <- `Secret(s);
-      ed <- line_edit::state(s ~ "");
-      err <- s ~ null
-    },
-    `Choice(c) => {
-      active <- `Choice(c);
-      sel <- opt::or_default(
-        opt::flat_map(c.default, |d| array::find_map(array::enumerate(c.choices), |(i, x)| select x {
-          v if v == d => i,
-          _ => null
-        })),
-        0
-      );
-      err <- c ~ null
-    },
-    `Confirm(c) => {
-      active <- `Confirm(c);
-      yes <- c.default;
-      err <- c ~ null
-    },
-    `SelectAdminDomain(d) => {
-      active <- `SelectAdminDomain(d);
-      sel <- d ~ 0;
-      err <- d ~ null
-    },
-    `Announce(a) => { active <- `Announce(a); err <- a ~ null },
-    `AnnounceIdentity(a) => { active <- `AnnounceIdentity(a); err <- a ~ null },
-    `ConfirmIdentity(i) => { active <- `ConfirmIdentity(i); err <- i ~ null },
-    `OneTimeSecret(o) => { active <- `OneTimeSecret(o); err <- o ~ null },
-    `VerificationCode(v) => code <- v,
-    v@ `ClearVerificationCode => { code <- v ~ null; progress <- v ~ null },
-    `Progress(p) => select p.stage {
-      `Done => { progress <- p ~ null; code <- p ~ null },
-      _ => progress <- p
-    },
-    `Note(s) => notes <- array::window(#n: 100, s ~ notes, s),
-    `Warn(s) => notes <- array::window(#n: 100, s ~ notes, "⚠ [s]")
+  on q {
+    select q {
+      `Text(t) => {
+        active <- `Text(t);
+        ed <- line_edit::state(opt::or_default(t.default, ""));
+        err <- null
+      },
+      `Secret(s) => {
+        active <- `Secret(s);
+        ed <- line_edit::state("");
+        err <- null
+      },
+      `Choice(c) => {
+        active <- `Choice(c);
+        sel <- opt::or_default(
+          opt::flat_map(c.default, |d| array::find_map(array::enumerate(c.choices), |(i, x)| select x {
+            v if v == d => i,
+            _ => null
+          })),
+          0
+        );
+        err <- null
+      },
+      `Confirm(c) => {
+        active <- `Confirm(c);
+        yes <- c.default;
+        err <- null
+      },
+      `SelectAdminDomain(d) => {
+        active <- `SelectAdminDomain(d);
+        sel <- 0;
+        err <- null
+      },
+      `Announce(a) => { active <- `Announce(a); err <- null },
+      `AnnounceIdentity(a) => { active <- `AnnounceIdentity(a); err <- null },
+      `ConfirmIdentity(i) => { active <- `ConfirmIdentity(i); err <- null },
+      `OneTimeSecret(o) => { active <- `OneTimeSecret(o); err <- null },
+      `VerificationCode(v) => code <- v,
+      `ClearVerificationCode => { code <- null; progress <- null },
+      `Progress(p) => select p.stage {
+        `Done => { progress <- null; code <- null },
+        _ => progress <- p
+      },
+      `Note(s) => notes <- array::window(#n: 100, notes, s),
+      `Warn(s) => notes <- array::window(#n: 100, notes, "⚠ [s]")
+    }
   };
   // ── what Enter would submit for the current modal ──
   let composed = select active {
@@ -281,10 +285,10 @@ let pump = |q: Question| -> Pump {
       null
     }
   };
-  let enter = |t| {
-    select t ~ composed {
+  let enter = |t| on t {
+    select composed {
       null as _ => never(),
-      `Required => err <- t ~ "a value is required",
+      `Required => err <- "a value is required",
       c => submit <- c
     };
     null
@@ -303,12 +307,14 @@ let pump = |q: Question| -> Pump {
     kk@ `Esc => { cancel(kk); `Stop },
     _ => line_edit::handle(&mut ed, ev)
   };
-  let list_keys = |k: KeyEvent, last| select k.code {
-    `Up | `Char("k") => { sel <- k ~ max(0, sel - 1); `Stop },
-    `Down | `Char("j") => { sel <- k ~ min(last, sel + 1); `Stop },
-    kk@ `Enter => { enter(kk); `Stop },
-    kk@ `Esc => { cancel(kk); `Stop },
-    _ => `Continue
+  let list_keys = |k: KeyEvent, last| on k {
+    select k.code {
+      `Up | `Char("k") => { sel <- max(0, sel - 1); `Stop },
+      `Down | `Char("j") => { sel <- min(last, sel + 1); `Stop },
+      kk@ `Enter => { enter(kk); `Stop },
+      kk@ `Esc => { cancel(kk); `Stop },
+      _ => `Continue
+    }
   };
   let confirm_keys = |k: KeyEvent| select k.code {
     `Left | `Right | `Tab => { yes <- k ~ !yes; `Stop },
@@ -329,9 +335,11 @@ let pump = |q: Question| -> Pump {
     _ => `Continue
   };
   let handle = |e: Event| select e {
-    `Paste(_) => select e ~ active {
-      `Text(_) | `Secret(_) => line_edit::handle(&mut ed, e),
-      _ => e ~ `Continue
+    `Paste(_) => on e {
+      select active {
+        `Text(_) | `Secret(_) => line_edit::handle(&mut ed, e),
+        _ => `Continue
+      }
     },
     _ => on_press(e, |k| select k ~ active {
       null as _ => `Continue,

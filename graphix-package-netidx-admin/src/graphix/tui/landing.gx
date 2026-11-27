@@ -150,27 +150,26 @@ let landing = |
   // ── keys ──
   let sel = 0;
   let row = selected(visible, sel);
-  let handle = |e: Event| on_press(e, |k| select k.code {
-    `Up | `Char("k") => { sel <- k ~ max(0, sel - 1); `Stop },
-    `Down | `Char("j") => {
-      sel <- k ~ min(max(0, array::len(visible) - 1), sel + 1);
-      `Stop
-    },
-    kk@ `Char("d") => { discover_at <- kk; `Stop },
-    kk@ `Char("c") => { on_manual(kk); `Stop },
-    kk@ `Char("r") => { recheck <- kk; `Stop },
-    kk@ `Enter => {
-      select kk ~ toast {
-        null as _ => {
-          let r = (kk ~ row)$;
-          on_connect({ server: r.addr, glyph: package::parse_fingerprint(r.known.fingerprint)$ })
-        },
-        _ => toast <- kk ~ null
-      };
-      `Stop
-    },
-    kk@ `Esc => { toast <- kk ~ null; `Stop },
-    _ => `Continue
+  let handle = |e: Event| on_press(e, |k| on k {
+    select k.code {
+      `Up | `Char("k") => { sel <- max(0, sel - 1); `Stop },
+      `Down | `Char("j") => { sel <- min(max(0, array::len(visible) - 1), sel + 1); `Stop },
+      kk@ `Char("d") => { discover_at <- kk; `Stop },
+      kk@ `Char("c") => { on_manual(kk); `Stop },
+      kk@ `Char("r") => { recheck <- kk; `Stop },
+      `Enter => {
+        select toast {
+          null as _ => {
+            let r = row$;
+            on_connect({ server: r.addr, glyph: package::parse_fingerprint(r.known.fingerprint)$ })
+          },
+          _ => toast <- null
+        };
+        `Stop
+      },
+      `Esc => { toast <- null; `Stop },
+      _ => `Continue
+    }
   });
   // ── the view ──
   let empty = select (array::len(known.domains), polling, array::len(visible)) {

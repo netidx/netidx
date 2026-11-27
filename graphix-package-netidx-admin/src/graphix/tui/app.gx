@@ -40,17 +40,19 @@ let app = |#server: string = ""| -> tui::Tui {
     `Local => loc.handle(e),
     `Remote => rem.handle(e)
   };
-  let global = |e: Event| on_press(e, |k| select k.code {
-    `Tab => {
-      front <- select k ~ (loc.installed, in_tool, front) {
-        (_, true, _) => never(),
-        (true, false, `Local) => `Remote,
-        _ => `Local
-      };
-      `Stop
-    },
-    `Char("q") => { tui::exit(k ~ null); `Stop },
-    _ => `Continue
+  let global = |e: Event| on_press(e, |k| on k {
+    select k.code {
+      `Tab => {
+        front <- select (loc.installed, in_tool, front) {
+          (_, true, _) => never(),
+          (true, false, `Local) => `Remote,
+          _ => `Local
+        };
+        `Stop
+      },
+      `Char("q") => { tui::exit(null); `Stop },
+      _ => `Continue
+    }
   });
   let selected = select shown {
     `Local => 0,

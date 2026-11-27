@@ -37,10 +37,10 @@ let remote = |#q: &mut Question, #book_dir: [string, null], #server: string = ""
   let land = landing::landing(
     #book_dir: book_dir,
     #connected: &connected,
-    #on_connect: |c| {
+    #on_connect: |c| on c {
       connect_req <- { server: c.server, glyph: c.glyph };
       ed <- { value: c.server, cursor: str::len(c.server) };
-      screen <- c ~ `Connect;
+      screen <- `Connect;
       null
     },
     #on_manual: |e| { screen <- e ~ `Connect; null }
@@ -74,11 +74,9 @@ let remote = |#q: &mut Question, #book_dir: [string, null], #server: string = ""
     }
   };
   let toast: [Toast, null] = null;
-  let chpw_at_c = change_password_at(
-    #admin: must_change,
-    #glyph: must_change ~ glyph,
-    (must_change ~ connect_req).server
-  );
+  let chpw_at_c = on must_change {
+    change_password_at(#admin: must_change, #glyph: glyph, connect_req.server)
+  };
   *q <- questions(chpw_at_c);
   let chpw_r = result(chpw_at_c);
   {
@@ -92,16 +90,18 @@ let remote = |#q: &mut Question, #book_dir: [string, null], #server: string = ""
       }
     }
   };
-  let connect_keys = |ev, k: KeyEvent| select k.code {
-    kk@ `Enter => {
-      select kk ~ ed.value {
-        "" => never(),
-        v => connect_req <- { server: v, glyph: null }
-      };
-      `Stop
-    },
-    kk@ `Esc => { screen <- kk ~ `Landing; `Stop },
-    _ => line_edit::handle(&mut ed, ev)
+  let connect_keys = |ev, k: KeyEvent| on k {
+    select k.code {
+      `Enter => {
+        select ed.value {
+          "" => never(),
+          v => connect_req <- { server: v, glyph: null }
+        };
+        `Stop
+      },
+      `Esc => { screen <- `Landing; `Stop },
+      _ => line_edit::handle(&mut ed, ev)
+    }
   };
   let pan = panels::panels(
     #q: q,

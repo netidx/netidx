@@ -344,9 +344,9 @@ let panels = |
   let perm_form = theme::form(
     #title: "Permission entry",
     #help: "Bits are a permission string such as swlpd; an empty entity is anonymous.",
-    #on_submit: |v| {
+    #on_submit: |v| on v {
       run <- `SetPerm({ path: v[0]$, entity: v[1]$, bits: v[2]$ });
-      perm_open <- v ~ false;
+      perm_open <- false;
       null
     },
     #on_cancel: |e| { perm_open <- e ~ false; null },
@@ -364,15 +364,15 @@ let panels = |
   let policy_form = theme::form(
     #title: policy_title,
     #help: "Lists are comma-separated; validity is a count and a unit (7d, 12h, 30m); roles are Ca, Resolver, IdMap.",
-    #on_submit: |v| {
-      select v ~ policy_target {
+    #on_submit: |v| on v {
+      select policy_target {
         `Add => select read_policy(v[1..]$) {
-          `BadValidity => toast <- v ~ bad_validity,
-          p => { run <- `AddAdmin({ name: v[0]$, policy: p }); policy_open <- p ~ false }
+          `BadValidity => toast <- bad_validity,
+          p => { run <- `AddAdmin({ name: v[0]$, policy: p }); policy_open <- false }
         },
         `Edit(name) => select read_policy(v) {
-          `BadValidity => toast <- v ~ bad_validity,
-          p => { run <- `SetPolicy({ name, policy: p }); policy_open <- p ~ false }
+          `BadValidity => toast <- bad_validity,
+          p => { run <- `SetPolicy({ name, policy: p }); policy_open <- false }
         }
       };
       null
@@ -410,12 +410,11 @@ let panels = |
   };
   let units_r = conduct(q, {
     let x = select load { x@ `Services => x, _ => never() };
-    let s = (x ~ service_server)$;
-    service_control(#units: [], #op: `Status, #server: s.id, x ~ target)
+    on x { service_control(#units: [], #op: `Status, #server: service_server$.id, target) }
   });
   let perms_r = {
     let x = select load { x@ `Perms => x, _ => never() };
-    perms::show(#at: (x ~ perms_at)$, x ~ target)
+    on x { perms::show(#at: perms_at$, target) }
   };
   // ── the pick screens' lists ──
   let pick = never<[`Servers, `Clusters]>();
@@ -534,7 +533,7 @@ let panels = |
   });
   let setperm_r = {
     let e = select run { `SetPerm(e) => e, _ => never() };
-    perms::set(#at: (e ~ perms_at)$, #path: e.path, #entity: e.entity, #bits: e.bits, e ~ target)
+    on e { perms::set(#at: perms_at$, #path: e.path, #entity: e.entity, #bits: e.bits, target) }
   };
   let addadmin_r = {
     let a = select run { `AddAdmin(a) => a, _ => never() };
@@ -546,7 +545,7 @@ let panels = |
   };
   let rmperm_r = {
     let e = select run { `RemovePerm(e) => e, _ => never() };
-    perms::remove(#at: (e ~ perms_at)$, #path: e.path, #entity: e.entity, e ~ target)
+    on e { perms::remove(#at: perms_at$, #path: e.path, #entity: e.entity, target) }
   };
   // ── action outcomes: toast the summary, then refresh the panel ──
   load <- outcome(#toast: &mut toast, #fail: fail, #failed: "Approve failed", #reload: `Queue, approve_r, |r| note(
@@ -644,164 +643,167 @@ let panels = |
     `ClusterPick => max(0, opt_len(clusters) - 1),
     _ => 0
   };
-  let menu_keys = |k: KeyEvent| select k.code {
-    `Up | `Char("k") => { menu_sel <- k ~ max(0, menu_sel - 1); `Stop },
-    `Down | `Char("j") => {
-      menu_sel <- k ~ min(array::len(menu_entries) - 1, menu_sel + 1);
-      `Stop
-    },
-    kk@ `Enter => {
-      let p = kk ~ (menu_entries[menu_sel]$).kind;
-      select p {
-        `Services => { screen <- p ~ `ServerPick; pick <- p ~ `Servers },
-        `Perms => { screen <- p ~ `ClusterPick; pick <- p ~ `Clusters },
-        _ => { screen <- `Panel(p); load <- p }
-      };
-      row_sel <- p ~ 0;
-      pick_sel <- p ~ 0;
-      `Stop
-    },
-    kk@ `Char("L") => { logout_go <- kk ~ target; `Stop },
-    kk@ `Esc => { on_close(kk ~ `Back); `Stop },
-    _ => `Continue
+  let menu_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Up | `Char("k") => { menu_sel <- max(0, menu_sel - 1); `Stop },
+      `Down | `Char("j") => { menu_sel <- min(array::len(menu_entries) - 1, menu_sel + 1); `Stop },
+      `Enter => {
+        let p = (menu_entries[menu_sel]$).kind;
+        select p {
+          `Services => { screen <- `ServerPick; pick <- `Servers },
+          `Perms => { screen <- `ClusterPick; pick <- `Clusters },
+          _ => { screen <- `Panel(p); load <- p }
+        };
+        row_sel <- 0;
+        pick_sel <- 0;
+        `Stop
+      },
+      `Char("L") => { logout_go <- target; `Stop },
+      `Esc => { on_close(`Back); `Stop },
+      _ => `Continue
+    }
   };
-  let pick_keys = |k: KeyEvent| select k.code {
-    `Up | `Char("k") => { pick_sel <- k ~ max(0, pick_sel - 1); `Stop },
-    `Down | `Char("j") => { pick_sel <- k ~ min(pick_last, pick_sel + 1); `Stop },
-    kk@ `Esc => { screen <- kk ~ `Menu; `Stop },
-    kk@ `Enter => {
-      select kk ~ (screen, svc_servers, clusters, pick_sel) {
-        (`ServerPick, rows, _, i) => select selected(rows, i) {
-          null as _ => never(),
-          s => {
-            service_server <- s;
-            screen <- kk ~ `Panel(`Services);
-            load <- kk ~ `Services
+  let pick_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Up | `Char("k") => { pick_sel <- max(0, pick_sel - 1); `Stop },
+      `Down | `Char("j") => { pick_sel <- min(pick_last, pick_sel + 1); `Stop },
+      `Esc => { screen <- `Menu; `Stop },
+      `Enter => {
+        select (screen, svc_servers, clusters, pick_sel) {
+          (`ServerPick, rows, _, i) => select selected(rows, i) {
+            null as _ => never(),
+            s => {
+              service_server <- s;
+              screen <- `Panel(`Services);
+              load <- `Services
+            }
+          },
+          (`ClusterPick, _, bases, i) => select selected(bases, i) {
+            null as _ => never(),
+            at => {
+              perms_at <- at;
+              screen <- `Panel(`Perms);
+              load <- `Perms
+            }
+          },
+          _ => never()
+        };
+        row_sel <- 0;
+        `Stop
+      },
+      _ => `Continue
+    }
+  };
+  let queue_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Char("a") => {
+        let fp = queue_fp$;
+        confirm <- {
+          message: verify_lines("Approve this enrollment?", "the enrollee", fp),
+          action: `Approve(fp.code)
+        };
+        `Stop
+      },
+      `Char("d") => { run <- `Deny(queue_fp$.code); `Stop },
+      `Char("R") => { run <- `Renewals; `Stop },
+      _ => `Continue
+    }
+  };
+  let deleg_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Char("a") => {
+        let fp = deleg_fp$;
+        confirm <- {
+          message: verify_lines("Approve or reconcile this delegation?", "the child resolver's operator", fp),
+          action: `ApproveDelegation(fp.code)
+        };
+        `Stop
+      },
+      `Char("d") => { run <- `DenyDelegation(deleg_fp$.code); `Stop },
+      _ => `Continue
+    }
+  };
+  let roster_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Char("a") => {
+        policy_title <- "Add a role admin";
+        policy_target <- `Add;
+        policy_fields_in <- array::push_front(policy_fields(empty_policy), { label: "name", value: "" });
+        policy_open <- true;
+        `Stop
+      },
+      `Char("e") => {
+        let a = roster_sel$;
+        select a.kind {
+          `Signing => toast <- { title: "Signing slot", lines: ["[a.admin] is a signing slot; its policy is not editable."], error: true },
+          `Role => {
+            policy_title <- "Edit [a.admin]'s policy";
+            policy_target <- `Edit(a.admin);
+            policy_fields_in <- policy_fields(a.policy);
+            policy_open <- true
           }
-        },
-        (`ClusterPick, _, bases, i) => select selected(bases, i) {
+        };
+        `Stop
+      },
+      `Char("c") => { run <- `ChangeOwnPassword; `Stop },
+      `Char("p") => {
+        let name = roster_name$;
+        confirm <- {
+          message: "Reset [name]'s password? The password they have stops working immediately and every session they hold is closed. You will get a one-time password to give them.",
+          action: `ResetPassword(name)
+        };
+        `Stop
+      },
+      `Char("d") => {
+        let name = roster_name$;
+        confirm <- {
+          message: "Remove admin [name]? Their password will no longer authenticate to this CA.",
+          action: `RemoveAdmin(name)
+        };
+        `Stop
+      },
+      _ => `Continue
+    }
+  };
+  let server_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Char("c") => { run <- `Reconcile; `Stop },
+      `Char("g") => {
+        let s = server_sel$;
+        select s.resolver {
+          null as _ => toast <- {
+            title: "No read gate",
+            lines: ["[s.id] runs no resolver, so it has no read gate to set."],
+            error: true
+          },
+          _ => { gate_for <- s; gate_sel <- 0 }
+        };
+        `Stop
+      },
+      `Char("x") => {
+        select server_sel {
           null as _ => never(),
-          at => {
-            perms_at <- at;
-            screen <- kk ~ `Panel(`Perms);
-            load <- kk ~ `Perms
+          s if s.ca => toast <- {
+            title: "The active CA stays",
+            lines: ["The CA is removed by uninstalling its host, never from here."],
+            error: false
+          },
+          s => confirm <- {
+            message: [
+              line("Permanently remove server [s.id]?"),
+              line(""),
+              line("last address: [s.addr]"),
+              line("resolver cluster: [opt::or(s.cluster_base, "(none)")]"),
+              line(""),
+              line("Its certificates are revoked and the removal is pushed domain-wide. There is no undo.")
+            ],
+            action: `RemoveServer(s.id)
           }
-        },
-        _ => never()
-      };
-      row_sel <- kk ~ 0;
-      `Stop
-    },
-    _ => `Continue
-  };
-  let queue_keys = |k: KeyEvent| select k.code {
-    kk@ `Char("a") => {
-      let fp = (kk ~ queue_fp)$;
-      confirm <- {
-        message: verify_lines("Approve this enrollment?", "the enrollee", fp),
-        action: `Approve(fp.code)
-      };
-      `Stop
-    },
-    kk@ `Char("d") => {
-      run <- `Deny(((kk ~ queue_fp)$).code);
-      `Stop
-    },
-    kk@ `Char("R") => { run <- kk ~ `Renewals; `Stop },
-    _ => `Continue
-  };
-  let deleg_keys = |k: KeyEvent| select k.code {
-    kk@ `Char("a") => {
-      let fp = (kk ~ deleg_fp)$;
-      confirm <- {
-        message: verify_lines("Approve or reconcile this delegation?", "the child resolver's operator", fp),
-        action: `ApproveDelegation(fp.code)
-      };
-      `Stop
-    },
-    kk@ `Char("d") => {
-      run <- `DenyDelegation(((kk ~ deleg_fp)$).code);
-      `Stop
-    },
-    _ => `Continue
-  };
-  let roster_keys = |k: KeyEvent| select k.code {
-    kk@ `Char("a") => {
-      policy_title <- kk ~ "Add a role admin";
-      policy_target <- kk ~ `Add;
-      policy_fields_in <- kk ~ array::push_front(policy_fields(empty_policy), { label: "name", value: "" });
-      policy_open <- kk ~ true;
-      `Stop
-    },
-    kk@ `Char("e") => {
-      let a = (kk ~ roster_sel)$;
-      select a.kind {
-        `Signing => toast <- { title: "Signing slot", lines: ["[a.admin] is a signing slot; its policy is not editable."], error: true },
-        `Role => {
-          policy_title <- "Edit [a.admin]'s policy";
-          policy_target <- `Edit(a.admin);
-          policy_fields_in <- policy_fields(a.policy);
-          policy_open <- a ~ true
-        }
-      };
-      `Stop
-    },
-    kk@ `Char("c") => { run <- kk ~ `ChangeOwnPassword; `Stop },
-    kk@ `Char("p") => {
-      let name = (kk ~ roster_name)$;
-      confirm <- {
-        message: "Reset [name]'s password? The password they have stops working immediately and every session they hold is closed. You will get a one-time password to give them.",
-        action: `ResetPassword(name)
-      };
-      `Stop
-    },
-    kk@ `Char("d") => {
-      let name = (kk ~ roster_name)$;
-      confirm <- {
-        message: "Remove admin [name]? Their password will no longer authenticate to this CA.",
-        action: `RemoveAdmin(name)
-      };
-      `Stop
-    },
-    _ => `Continue
-  };
-  let server_keys = |k: KeyEvent| select k.code {
-    kk@ `Char("c") => { run <- kk ~ `Reconcile; `Stop },
-    kk@ `Char("g") => {
-      let s = (kk ~ server_sel)$;
-      select s.resolver {
-        null as _ => toast <- {
-          title: "No read gate",
-          lines: ["[s.id] runs no resolver, so it has no read gate to set."],
-          error: true
-        },
-        _ => { gate_for <- s; gate_sel <- s ~ 0 }
-      };
-      `Stop
-    },
-    kk@ `Char("x") => {
-      select kk ~ server_sel {
-        null as _ => never(),
-        s if s.ca => toast <- s ~ {
-          title: "The active CA stays",
-          lines: ["The CA is removed by uninstalling its host, never from here."],
-          error: false
-        },
-        s => confirm <- {
-          message: [
-            line("Permanently remove server [s.id]?"),
-            line(""),
-            line("last address: [s.addr]"),
-            line("resolver cluster: [opt::or(s.cluster_base, "(none)")]"),
-            line(""),
-            line("Its certificates are revoked and the removal is pushed domain-wide. There is no undo.")
-          ],
-          action: `RemoveServer(s.id)
-        }
-      };
-      `Stop
-    },
-    _ => `Continue
+        };
+        `Stop
+      },
+      _ => `Continue
+    }
   };
   let cert_keys = |k: KeyEvent| select k.code {
     kk@ `Char("x") => {
@@ -819,73 +821,76 @@ let panels = |
     run <- `Service({ server: u.server, unit: u.unit, op });
     null
   };
-  let services_keys = |k: KeyEvent| select k.code {
-    kk@ `Char("s") => { service_act(kk, `Start); `Stop },
-    kk@ `Char("t") => {
-      let u = (kk ~ unit_sel)$;
-      let at = ((kk ~ service_server)$).addr;
-      confirm <- {
-        message: "Stop unit [u.unit] on [at]? It stays down until started.",
-        action: `Service({ server: u.server, unit: u.unit, op: `Stop })
-      };
-      `Stop
-    },
-    kk@ `Char("R") => { service_act(kk, `Restart); `Stop },
-    _ => `Continue
+  let services_keys = |k: KeyEvent| on k {
+    select k.code {
+      kk@ `Char("s") => { service_act(kk, `Start); `Stop },
+      `Char("t") => {
+        let u = unit_sel$;
+        let at = service_server$.addr;
+        confirm <- {
+          message: "Stop unit [u.unit] on [at]? It stays down until started.",
+          action: `Service({ server: u.server, unit: u.unit, op: `Stop })
+        };
+        `Stop
+      },
+      kk@ `Char("R") => { service_act(kk, `Restart); `Stop },
+      _ => `Continue
+    }
   };
-  let perms_keys = |k: KeyEvent| select k.code {
-    kk@ `Char("a") => {
-      perm_fields <- kk ~ [
-        { label: "path", value: "/" },
-        { label: "entity", value: "" },
-        { label: "bits", value: "" }
-      ];
-      perm_open <- kk ~ true;
-      `Stop
-    },
-    kk@ `Char("e") => {
-      seq let r = (kk ~ perm_sel)$ {
+  let perms_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Char("a") => {
         perm_fields <- [
-          { label: "path", value: r.path },
-          { label: "entity", value: r.entity },
-          { label: "bits", value: r.bits }
+          { label: "path", value: "/" },
+          { label: "entity", value: "" },
+          { label: "bits", value: "" }
         ];
-        perm_open <- true
-      };
-      `Stop
-    },
-    kk@ `Char("d") => {
-      let r = (kk ~ perm_sel)$;
-      confirm <- {
-        message: "Remove [r.entity]'s permissions at [r.path]?",
-        action: `RemovePerm({ path: r.path, entity: r.entity })
-      };
-      `Stop
-    },
-    _ => `Continue
+        perm_open <- true;
+        `Stop
+      },
+      kk@ `Char("e") => {
+        seq let r = (kk ~ perm_sel)$ {
+          perm_fields <- [
+            { label: "path", value: r.path },
+            { label: "entity", value: r.entity },
+            { label: "bits", value: r.bits }
+          ];
+          perm_open <- true
+        };
+        `Stop
+      },
+      `Char("d") => {
+        let r = perm_sel$;
+        confirm <- {
+          message: "Remove [r.entity]'s permissions at [r.path]?",
+          action: `RemovePerm({ path: r.path, entity: r.entity })
+        };
+        `Stop
+      },
+      _ => `Continue
+    }
   };
-  let panel_keys = |k: KeyEvent, p| select k.code {
-    kk@ `Esc => {
-      select kk ~ entry {
-        `Menu => screen <- kk ~ `Menu,
-        _ => on_close(kk ~ `Back)
-      };
-      `Stop
-    },
-    kk@ `Char("r") => { load <- kk ~ p; `Stop },
-    `Up | `Char("k") => { row_sel <- k ~ max(0, row_sel - 1); `Stop },
-    `Down | `Char("j") => {
-      row_sel <- k ~ min(panel_last, row_sel + 1);
-      `Stop
-    },
-    _ => select p {
-      `Queue => queue_keys(k),
-      `Delegations => deleg_keys(k),
-      `Roster => roster_keys(k),
-      `Servers => server_keys(k),
-      `Certs => cert_keys(k),
-      `Services => services_keys(k),
-      `Perms => perms_keys(k)
+  let panel_keys = |k: KeyEvent, p| on k {
+    select k.code {
+      `Esc => {
+        select entry {
+          `Menu => screen <- `Menu,
+          _ => on_close(`Back)
+        };
+        `Stop
+      },
+      `Char("r") => { load <- p; `Stop },
+      `Up | `Char("k") => { row_sel <- max(0, row_sel - 1); `Stop },
+      `Down | `Char("j") => { row_sel <- min(panel_last, row_sel + 1); `Stop },
+      _ => select p {
+        `Queue => queue_keys(k),
+        `Delegations => deleg_keys(k),
+        `Roster => roster_keys(k),
+        `Servers => server_keys(k),
+        `Certs => cert_keys(k),
+        `Services => services_keys(k),
+        `Perms => perms_keys(k)
+      }
     }
   };
   let handle = |e: Event| on_press(e, |k| select k ~ screen {
@@ -896,27 +901,25 @@ let panels = |
   });
   // ── the read-gate chooser and the permission form ──
   let gate_handle = |e: Event| {
-    on_press(e, |k| select k.code {
-      `Up | `Char("k") => { gate_sel <- k ~ max(0, gate_sel - 1); `Stop },
-      `Down | `Char("j") => {
-        gate_sel <- k ~ min(array::len(gate_choices) - 1, gate_sel + 1);
-        `Stop
-      },
-      kk@ `Enter => {
-        let g = kk ~ (gate_choices[gate_sel]$).gate;
-        let at = kk ~ now;
-        select kk ~ gate_for {
-          null as _ => never(),
-          s => select gate_warning(s, g, at) {
-            null as _ => run <- `Gate({ server: s.id, gate: g }),
-            w => confirm <- { message: w, action: `Gate({ server: s.id, gate: g }) }
-          }
-        };
-        gate_for <- kk ~ null;
-        `Stop
-      },
-      kk@ `Esc => { gate_for <- kk ~ null; `Stop },
-      _ => `Stop
+    on_press(e, |k| on k {
+      select k.code {
+        `Up | `Char("k") => { gate_sel <- max(0, gate_sel - 1); `Stop },
+        `Down | `Char("j") => { gate_sel <- min(array::len(gate_choices) - 1, gate_sel + 1); `Stop },
+        `Enter => {
+          let g = (gate_choices[gate_sel]$).gate;
+          select gate_for {
+            null as _ => never(),
+            s => select gate_warning(s, g, now) {
+              null as _ => run <- `Gate({ server: s.id, gate: g }),
+              w => confirm <- { message: w, action: `Gate({ server: s.id, gate: g }) }
+            }
+          };
+          gate_for <- null;
+          `Stop
+        },
+        `Esc => { gate_for <- null; `Stop },
+        _ => `Stop
+      }
     });
     e ~ `Stop
   };

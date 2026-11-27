@@ -149,19 +149,16 @@ let rec pad = |s: string, n: i64| select str::len(s) {
 let ca_question = |#on_answer: fn(remove_ca: bool) -> null, ask: Any| -> Array<Layer> {
   let up = false;
   let sel = 0;
-  up <- ask ~ true;
-  sel <- ask ~ 0;
+  on ask { up <- true; sel <- 0 };
   let handle = |e: Event| {
-    on_press(e, |k| select k.code {
-      `Up | `Char("k") => { sel <- k ~ max(0, sel - 1); `Stop },
-      `Down | `Char("j") => { sel <- k ~ min(1, sel + 1); `Stop },
-      kk@ `Enter => {
-        on_answer(kk ~ sel == 1);
-        up <- kk ~ false;
-        `Stop
-      },
-      kk@ `Esc => { up <- kk ~ false; `Stop },
-      _ => `Stop
+    on_press(e, |k| on k {
+      select k.code {
+        `Up | `Char("k") => { sel <- max(0, sel - 1); `Stop },
+        `Down | `Char("j") => { sel <- min(1, sel + 1); `Stop },
+        `Enter => { on_answer(sel == 1); up <- false; `Stop },
+        `Esc => { up <- false; `Stop },
+        _ => `Stop
+      }
     });
     e ~ `Stop
   };
@@ -202,8 +199,7 @@ let parent_picker = |
   };
   let picking = false;
   let sel = 0;
-  picking <- root ~ true;
-  sel <- root ~ 0;
+  on root { picking <- true; sel <- 0 };
   // which candidates make up the referral: the first tick takes every
   // member of that candidate's cluster, and members are unticked one at
   // a time from there; a tick in another cluster starts over with it
@@ -223,15 +219,15 @@ let parent_picker = |
     });
     select picked_base {
       null as _ => cluster_of(cs, i),
-      b if b == (cs[i]$).base => array::map(array::enumerate(t), |(j, on)| select j == i {
-        true => !on,
-        false => on
+      b if b == (cs[i]$).base => array::map(array::enumerate(t), |(j, is_on)| select j == i {
+        true => !is_on,
+        false => is_on
       }),
       _ => cluster_of(cs, i)
     }
   };
   let chosen = |cs: Array<ParentCandidate>, t: Array<bool>| -> Array<ParentCandidate>
-    array::filter_map(array::zip(cs, t), |(c, on)| select on {
+    array::filter_map(array::zip(cs, t), |(c, is_on)| select is_on {
       true => `Keep(c),
       false => null
     });
@@ -241,49 +237,51 @@ let parent_picker = |
   let address_form = theme::form(
     #title: "Add a parent",
     #help: "The parent's admin server is a host or host:port; the subtree is the path this resolver will own under it.",
-    #on_submit: |v| {
-      on_pick({ parent: v[0]$, resolvers: v ~ resolvers, path: v[1]$ });
-      filling <- v ~ false;
+    #on_submit: |v| on v {
+      on_pick({ parent: v[0]$, resolvers, path: v[1]$ });
+      filling <- false;
       null
     },
     #on_cancel: |e| { filling <- e ~ false; null },
     fields
   );
   let handle = |e: Event| {
-    on_press(e, |k| select k.code {
-      `Up | `Char("k") => { sel <- k ~ max(0, sel - 1); `Stop },
-      `Down | `Char("j") => { sel <- k ~ min(opt_len(cands), sel + 1); `Stop },
-      kk@ `Char(" ") => {
-        ticked <- select kk ~ (opt::or_default(cands, []), ticked, sel) {
-          (cs, t, i) if i < array::len(cs) => tick(cs, t, i),
-          (_, t, _) => t
-        };
-        `Stop
-      },
-      kk@ `Enter => {
-        select kk ~ (opt::or_default(cands, []), ticked, sel) {
-          (cs, t, i) if i < array::len(cs) => {
-            let members = select chosen(cs, t) {
-              [] => chosen(cs, cluster_of(cs, i)),
-              m => m
-            };
-            resolvers <- array::map(members, |c| c.resolver);
-            fields <- [
-              { label: "parent admin server", value: (members[0]$).admin },
-              { label: "subtree path", value: "" }
-            ]
-          },
-          (cs, _, _) => {
-            resolvers <- cs ~ null;
-            fields <- cs ~ [{ label: "parent admin server", value: "" }, { label: "subtree path", value: "" }]
-          }
-        };
-        picking <- kk ~ false;
-        filling <- kk ~ true;
-        `Stop
-      },
-      kk@ `Esc => { picking <- kk ~ false; `Stop },
-      _ => `Stop
+    on_press(e, |k| on k {
+      select k.code {
+        `Up | `Char("k") => { sel <- max(0, sel - 1); `Stop },
+        `Down | `Char("j") => { sel <- min(opt_len(cands), sel + 1); `Stop },
+        `Char(" ") => {
+          ticked <- select (opt::or_default(cands, []), ticked, sel) {
+            (cs, t, i) if i < array::len(cs) => tick(cs, t, i),
+            (_, t, _) => t
+          };
+          `Stop
+        },
+        `Enter => {
+          select (opt::or_default(cands, []), ticked, sel) {
+            (cs, t, i) if i < array::len(cs) => {
+              let members = select chosen(cs, t) {
+                [] => chosen(cs, cluster_of(cs, i)),
+                m => m
+              };
+              resolvers <- array::map(members, |c| c.resolver);
+              fields <- [
+                { label: "parent admin server", value: (members[0]$).admin },
+                { label: "subtree path", value: "" }
+              ]
+            },
+            _ => {
+              resolvers <- null;
+              fields <- [{ label: "parent admin server", value: "" }, { label: "subtree path", value: "" }]
+            }
+          };
+          picking <- false;
+          filling <- true;
+          `Stop
+        },
+        `Esc => { picking <- false; `Stop },
+        _ => `Stop
+      }
     });
     e ~ `Stop
   };
@@ -294,8 +292,8 @@ let parent_picker = |
         let manual = line("Enter an address manually…");
         let items = select cands {
           null as _ => [line(#style: hint, "looking for parents in the admin domain's map…"), manual],
-          cs => array::push(array::map(array::zip(cs, ticked), |(c, on)| {
-            let mark = select on {
+          cs => array::push(array::map(array::zip(cs, ticked), |(c, is_on)| {
+            let mark = select is_on {
               true => "\[x\]",
               false => "\[ \]"
             };
@@ -521,7 +519,7 @@ let local = |#q: &mut Question| {
                 _ => null
               }
             };
-            p <- `Ready(ca::credentials(#cfg: go ~ lca.cfg, go ~ lca.ca_dir)?)
+            p <- `Ready(on go { ca::credentials(#cfg: lca.cfg, lca.ca_dir)? })
           };
           p
         }
@@ -638,66 +636,61 @@ let local = |#q: &mut Question| {
   };
   // a restore parked until its CA's service runs; F finishes it
   let restore_staged: [Staged, null] = null;
-  let finish_restore = |t| {
-    select t ~ restore_staged {
-      null as _ => toast <- t ~ { title: "No restore to finish", lines: ["No staged restore is waiting."], error: true },
-      _ => run <- t ~ `FinishRestore
+  let finish_restore = |t| on t {
+    select restore_staged {
+      null as _ => toast <- { title: "No restore to finish", lines: ["No staged restore is waiting."], error: true },
+      _ => run <- `FinishRestore
     };
     null
   };
   // ── keys ──
-  let home_keys = |k: KeyEvent| select k.code {
-    `Up | `Char("k") => { menu_sel <- k ~ max(0, menu_sel - 1); `Stop },
-    `Down | `Char("j") => {
-      menu_sel <- k ~ min(max(0, n_items - 1), menu_sel + 1);
-      `Stop
-    },
-    `Left => { sel <- k ~ max(0, sel - 1); menu_sel <- k ~ 0; `Stop },
-    `Right => {
-      sel <- k ~ min(max(0, opt_len(detected) - 1), sel + 1);
-      menu_sel <- k ~ 0;
-      `Stop
-    },
-    kk@ `Enter => {
-      chosen <- (kk ~ menu_item)$.act;
-      `Stop
-    },
-    kk@ `Char("u") => { chosen <- kk ~ `Uninstall; `Stop },
-    kk@ `Char("U") => {
-      select kk ~ offered(`Update) {
-        true => chosen <- kk ~ `Update,
-        false => never()
-      };
-      `Stop
-    },
-    kk@ `Char("r") => {
-      select kk ~ offered(`Renew) {
-        true => chosen <- kk ~ `Renew,
-        false => never()
-      };
-      `Stop
-    },
-    kk@ `Char("R") => { refresh <- kk; `Stop },
-    kk@ `Char("F") => { finish_restore(kk); `Stop },
-    _ => `Continue
+  let home_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Up | `Char("k") => { menu_sel <- max(0, menu_sel - 1); `Stop },
+      `Down | `Char("j") => { menu_sel <- min(max(0, n_items - 1), menu_sel + 1); `Stop },
+      `Left => { sel <- max(0, sel - 1); menu_sel <- 0; `Stop },
+      `Right => {
+        sel <- min(max(0, opt_len(detected) - 1), sel + 1);
+        menu_sel <- 0;
+        `Stop
+      },
+      `Enter => { chosen <- menu_item$.act; `Stop },
+      `Char("u") => { chosen <- `Uninstall; `Stop },
+      `Char("U") => {
+        select offered(`Update) {
+          true => chosen <- `Update,
+          false => never()
+        };
+        `Stop
+      },
+      `Char("r") => {
+        select offered(`Renew) {
+          true => chosen <- `Renew,
+          false => never()
+        };
+        `Stop
+      },
+      kk@ `Char("R") => { refresh <- kk; `Stop },
+      kk@ `Char("F") => { finish_restore(kk); `Stop },
+      _ => `Continue
+    }
   };
-  let fresh_keys = |k: KeyEvent| select k.code {
-    `Up | `Char("k") => { role_sel <- k ~ max(0, role_sel - 1); `Stop },
-    `Down | `Char("j") => {
-      role_sel <- k ~ min(array::len(fresh_choices) - 1, role_sel + 1);
-      `Stop
-    },
-    kk@ `Enter => { chosen <- kk ~ (fresh_choices[role_sel]$).act; `Stop },
-    kk@ `Char("p") => {
-      select kk ~ (fresh_choices[role_sel]$).act {
-        `Install(role, _) => chosen <- `Install(role, true),
-        _ => never()
-      };
-      `Stop
-    },
-    kk@ `Char("F") => { finish_restore(kk); `Stop },
-    kk@ `Char("R") => { refresh <- kk; `Stop },
-    _ => `Continue
+  let fresh_keys = |k: KeyEvent| on k {
+    select k.code {
+      `Up | `Char("k") => { role_sel <- max(0, role_sel - 1); `Stop },
+      `Down | `Char("j") => { role_sel <- min(array::len(fresh_choices) - 1, role_sel + 1); `Stop },
+      `Enter => { chosen <- (fresh_choices[role_sel]$).act; `Stop },
+      `Char("p") => {
+        select (fresh_choices[role_sel]$).act {
+          `Install(role, _) => chosen <- `Install(role, true),
+          _ => never()
+        };
+        `Stop
+      },
+      kk@ `Char("F") => { finish_restore(kk); `Stop },
+      kk@ `Char("R") => { refresh <- kk; `Stop },
+      _ => `Continue
+    }
   };
   // ── the local admin server's panels: the roster, and this host's
   // own permissions ──
@@ -947,14 +940,16 @@ let local = |#q: &mut Question| {
   // ── navigation, and the questions a teardown asks first ──
   let ca_ask = never();
   let parent_root = never();
-  select run {
-    x@ `Services => { svc_open <- x; screen <- x ~ `Services },
-    x@ `Uninstall => select x ~ lca {
-      null as _ => run <- x ~ `UninstallWith(false),
-      _ => ca_ask <- x
-    },
-    x@ `AddParent => parent_root <- (x ~ current)$.config_dir,
-    _ => never()
+  on run {
+    select run {
+      x@ `Services => { svc_open <- x; screen <- `Services },
+      x@ `Uninstall => select lca {
+        null as _ => run <- `UninstallWith(false),
+        _ => ca_ask <- x
+      },
+      `AddParent => parent_root <- current$.config_dir,
+      _ => never()
+    }
   };
   // ── the OS service a role needs afterwards: registered here at user
   // scope; at system scope the invocation runs privileged on the
@@ -1136,9 +1131,9 @@ let local = |#q: &mut Question| {
       refresh <- r
     }
   };
-  let restore_done = |t, role, service, reconciled: [string, null]| {
+  let restore_done = |t, role, service, reconciled: [string, null]| on t {
     toast <- {
-      title: t ~ "Restore complete",
+      title: "Restore complete",
       lines: array::concat(
         ["[role_title(role)] is installed and ready."],
         select reconciled {
@@ -1149,7 +1144,7 @@ let local = |#q: &mut Question| {
       error: false
     };
     need_service(t, service);
-    restore_staged <- t ~ null;
+    restore_staged <- null;
     refresh <- t;
     null
   };

@@ -233,18 +233,18 @@ let services = |#units_dir: string, #on_close: fn(e: Any) -> null, open: Any| ->
       null as _ => ""
     },
     #help: "arguments are space-separated · trigger is OnStart or OnAccess(/path, /path) · restart is no, yes or rate-limited:<seconds> · environment is NAME=VALUE entries, comma-separated, prefixed replace: to discard the inherited one · an empty field is unset",
-    #on_submit: |v| {
-      select v ~ editing {
+    #on_submit: |v| on v {
+      select editing {
         `Create(_) => select str::trim(v[0]$) {
-          "" => bad_unit(v ~ "a unit name is required"),
+          "" => bad_unit("a unit name is required"),
           name => select read_def(v[1..]$) {
             `Bad(m) => bad_unit(m),
-            def => { run <- `Install({ name, def }); editing <- def ~ null }
+            def => { run <- `Install({ name, def }); editing <- null }
           }
         },
         `Edit(name, _) => select read_def(v) {
           `Bad(m) => bad_unit(m),
-          def => { run <- `Install({ name, def }); editing <- def ~ null }
+          def => { run <- `Install({ name, def }); editing <- null }
         },
         null as _ => never()
       };
@@ -263,45 +263,48 @@ let services = |#units_dir: string, #on_close: fn(e: Any) -> null, open: Any| ->
     run <- `Control({ unit: u.name, op });
     null
   };
-  let handle = |e: Event| on_press(e, |k| select k.code {
-    `Up | `Char("k") => { sel <- k ~ max(0, sel - 1); `Stop },
-    `Down | `Char("j") => { sel <- k ~ min(last, sel + 1); `Stop },
-    kk@ `Char("s") => { control(kk, `Start); `Stop },
-    kk@ `Char("t") => {
-      let u = (kk ~ selected)$;
-      confirm <- {
-        message: "Stop unit [u.name]? It stays down until started.",
-        action: `Control({ unit: u.name, op: `Stop })
-      };
-      `Stop
-    },
-    kk@ `Char("R") => { control(kk, `Restart); `Stop },
-    kk@ `Char("c") => { editing <- kk ~ `Create(template); `Stop },
-    kk@ `Char("e") => {
-      select kk ~ selected {
-        null as _ => never(),
-        u => select u.definition {
-          null as _ => toast <- {
-            title: "No definition",
-            lines: ["[u.name] is reported by the supervisor with no definition file to edit."],
-            error: true
-          },
-          d => editing <- `Edit(u.name, d)
-        }
-      };
-      `Stop
-    },
-    kk@ `Char("d") => {
-      let u = (kk ~ selected)$;
-      confirm <- {
-        message: "Delete unit [u.name]? This removes its definition file and reloads the supervisor.",
-        action: `Delete(u.name)
-      };
-      `Stop
-    },
-    kk@ `Char("r") => { load <- kk; `Stop },
-    kk@ `Esc => { on_close(kk); `Stop },
-    _ => `Continue
+  let handle = |e: Event| on_press(e, |k| on k {
+    select k.code {
+      `Up | `Char("k") => { sel <- max(0, sel - 1); `Stop },
+      `Down | `Char("j") => { sel <- min(last, sel + 1); `Stop },
+      kk@ `Char("s") => { control(kk, `Start); `Stop },
+      `Char("t") => {
+        let u = selected$;
+        confirm <- {
+          message: "Stop unit [u.name]? It stays down until started.",
+          action: `Control({ unit: u.name, op: `Stop })
+        };
+        `Stop
+      },
+      kk@ `Char("R") => { control(kk, `Restart); `Stop },
+      // the template is async: a key that comes before it opens the form when it arrives
+      kk@ `Char("c") => { editing <- kk ~ `Create(live(template)); `Stop },
+      `Char("e") => {
+        select selected {
+          null as _ => never(),
+          u => select u.definition {
+            null as _ => toast <- {
+              title: "No definition",
+              lines: ["[u.name] is reported by the supervisor with no definition file to edit."],
+              error: true
+            },
+            d => editing <- `Edit(u.name, d)
+          }
+        };
+        `Stop
+      },
+      `Char("d") => {
+        let u = selected$;
+        confirm <- {
+          message: "Delete unit [u.name]? This removes its definition file and reloads the supervisor.",
+          action: `Delete(u.name)
+        };
+        `Stop
+      },
+      kk@ `Char("r") => { load <- kk; `Stop },
+      kk@ `Esc => { on_close(kk); `Stop },
+      _ => `Continue
+    }
   });
   // ── the actions and their outcomes ──
   let reload_text = |reloaded| select reloaded {
