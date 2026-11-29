@@ -8,6 +8,7 @@ use netidx_core::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize, de, ser};
+use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     cmp::Ordering,
@@ -43,6 +44,12 @@ type OrdFn = Box<dyn Fn(&Abstract, &Abstract) -> Ordering + Send + Sync + 'stati
 type DebugFn =
     Box<dyn Fn(&Abstract, &mut Formatter) -> fmt::Result + Send + Sync + 'static>;
 
+/// How a type is seen as the trait object `D`: the cast from an abstract's
+/// payload, `None` if the payload is of another type.
+struct Caster<D: ?Sized + 'static>(
+    Box<dyn for<'a> Fn(&'a (dyn Any + Send + Sync)) -> Option<&'a D> + Send + Sync>,
+);
+
 // this is necessary because Pack is not object safe
 struct AbstractVtable {
     tid: TypeId,
@@ -53,6 +60,9 @@ struct AbstractVtable {
     hash: HashFn,
     eq: EqFn,
     ord: OrdFn,
+    /// The trait objects the type registered, each a `Caster<D>` under the
+    /// id of its `D`.
+    traits: RwLock<SmallVec<[(TypeId, Arc<dyn Any + Send + Sync>); 2]>>,
 }
 
 impl AbstractVtable {
@@ -92,7 +102,12 @@ impl AbstractVtable {
                 }
                 o => o,
             }),
+            traits: RwLock::new(SmallVec::new()),
         }
+    }
+
+    fn has_trait(&self, tr: TypeId) -> bool {
+        self.traits.read().iter().any(|(t, _)| *t == tr)
     }
 }
 
@@ -184,6 +199,58 @@ impl<T: Any + Debug + Pack + Hash + Eq + Ord + Send + Sync> AbstractWrapper<T> {
             t: Box::new(t),
         })))
     }
+
+    /// Register that T can be seen as the trait object `D`, a `dyn Tr`
+    /// for a trait T implements. `cast` is the coercion, written `|t| t`.
+    ///
+    /// After this [`Abstract::as_dyn`] answers `D` for every abstract value
+    /// holding a T, those made before it included, so code handed a
+    /// `Value` can use it through `Tr` without knowing T.
+    ///
+    /// The key is the type `D` itself: `dyn Tr` and `dyn Tr + Send + Sync`
+    /// are two types, so a trait should name the one its users share.
+    /// Registering the same `D` again changes nothing. The registration is
+    /// local to this process: nothing of it is packed.
+    ///
+    /// ```
+    /// # use netidx_value::{Value, abstract_type::Abstract};
+    /// # use netidx_core::pack::{Pack, PackError};
+    /// # use bytes::{Buf, BufMut};
+    /// # #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+    /// # struct Meters(i64);
+    /// # impl Pack for Meters {
+    /// #     fn encoded_len(&self) -> usize { Pack::encoded_len(&self.0) }
+    /// #     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+    /// #         Pack::encode(&self.0, buf)
+    /// #     }
+    /// #     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+    /// #         Ok(Meters(Pack::decode(buf)?))
+    /// #     }
+    /// # }
+    /// trait Length {
+    ///     fn millimeters(&self) -> i64;
+    /// }
+    ///
+    /// impl Length for Meters {
+    ///     fn millimeters(&self) -> i64 {
+    ///         self.0 * 1000
+    ///     }
+    /// }
+    ///
+    /// let meters = Abstract::register::<Meters>(uuid::Uuid::from_u128(0x6d65_7465_7273)).unwrap();
+    /// meters.register_trait::<dyn Length>(|m| m);
+    /// let Value::Abstract(a) = meters.wrap(Meters(3)) else { unreachable!() };
+    /// assert_eq!(a.as_dyn::<dyn Length>().map(|l| l.millimeters()), Some(3000));
+    /// ```
+    pub fn register_trait<D: ?Sized + 'static>(&self, cast: fn(&T) -> &D) {
+        let tr = TypeId::of::<D>();
+        let mut traits = self.vtable.traits.write();
+        if traits.iter().all(|(t, _)| *t != tr) {
+            let caster: Caster<D> =
+                Caster(Box::new(move |t| t.downcast_ref::<T>().map(cast)));
+            traits.push((tr, Arc::new(caster)))
+        }
+    }
 }
 
 struct AbstractInner {
@@ -233,6 +300,27 @@ impl Abstract {
     /// Downcast &self to &T. If self isn't a T then return None.
     pub fn downcast_ref<T: Any + Send + Sync>(&self) -> Option<&T> {
         (&*self.0.t).downcast_ref::<T>()
+    }
+
+    /// This value as the trait object `D`, if its type registered it
+    /// ([`AbstractWrapper::register_trait`]): the way to use an abstract
+    /// value through a trait without knowing its concrete type.
+    pub fn as_dyn<D: ?Sized + 'static>(&self) -> Option<&D> {
+        let tr = TypeId::of::<D>();
+        let caster = {
+            let traits = self.0.vtable.traits.read();
+            traits.iter().find(|(t, _)| *t == tr)?.1.clone()
+        };
+        let Caster(cast) = caster.downcast_ref::<Caster<D>>()?;
+        cast(&*self.0.t)
+    }
+
+    /// Whether the type registered as `id` registered the trait object
+    /// type whose `TypeId` is `tr` (`TypeId::of::<dyn Tr>()`): the
+    /// question [`Self::as_dyn`] answers, asked of a type with no value
+    /// of it in hand. False for an id nothing registered.
+    pub fn has_trait(id: Uuid, tr: TypeId) -> bool {
+        REGISTRY.read().by_uuid.get(&id).is_some_and(|vt| vt.has_trait(tr))
     }
 
     /// Register a new abstract type, return an object that will wrap instances

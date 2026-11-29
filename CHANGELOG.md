@@ -1,5 +1,14 @@
 # Unreleased
 
+- An abstract type can register the traits it is to be used through, and an
+  abstract value answers them. `AbstractWrapper::register_trait::<dyn Tr>(|t|
+  t)` says that the wrapped type can be seen as the trait object `dyn Tr`;
+  `Abstract::as_dyn::<dyn Tr>()` is then `Some(&dyn Tr)` for every value of
+  that type, and `Abstract::has_trait(uuid, TypeId)` answers for a type with
+  no value in hand. Code handed a `Value` can so use it through a trait
+  without knowing the concrete type, across crates. The registration is
+  process-local and nothing on the wire changes.
+
 - Periodic timers tick on one wall-clock grid, from the `timer-grid` crate: a
   timer of period `every` ticks when the wall clock reads a whole multiple of
   `every` since the Unix epoch. The publisher's heartbeat to each subscriber,

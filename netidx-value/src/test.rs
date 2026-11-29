@@ -809,6 +809,88 @@ fn abstract_ord_across_types() {
     assert_eq!(a.wrap(A(3)), a.wrap(A(3)));
 }
 
+/// An abstract value is used through a trait its type registered, by
+/// code that does not know the type: one made before the registration,
+/// one decoded from its packed form, and none of a type that registered
+/// nothing or of a `dyn` type that differs by an auto trait.
+#[test]
+fn abstract_as_registered_trait_object() {
+    use bytes::{Buf, BufMut};
+    use netidx_core::pack::{Pack, PackError};
+    use std::any::TypeId;
+    use uuid::Uuid;
+    macro_rules! newtype {
+        ($name:ident) => {
+            #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+            struct $name(i64);
+            impl Pack for $name {
+                fn encoded_len(&self) -> usize {
+                    Pack::encoded_len(&self.0)
+                }
+                fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+                    Pack::encode(&self.0, buf)
+                }
+                fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+                    Ok($name(Pack::decode(buf)?))
+                }
+            }
+        };
+    }
+    trait Scaled {
+        fn scaled(&self, by: i64) -> i64;
+    }
+    trait Named {
+        fn name(&self) -> &'static str;
+    }
+    newtype!(Seen);
+    newtype!(Plain);
+    impl Scaled for Seen {
+        fn scaled(&self, by: i64) -> i64 {
+            self.0 * by
+        }
+    }
+    impl Named for Seen {
+        fn name(&self) -> &'static str {
+            "seen"
+        }
+    }
+    let (seen_id, plain_id) =
+        (Uuid::from_u128(0x4f1d_a1c0_0101), Uuid::from_u128(0x4f1d_a1c0_0102));
+    let seen = Abstract::register::<Seen>(seen_id).unwrap();
+    let plain = Abstract::register::<Plain>(plain_id).unwrap();
+    let abs = |v: Value| match v {
+        Value::Abstract(a) => a,
+        v => panic!("not abstract: {v:?}"),
+    };
+    let early = abs(seen.wrap(Seen(2)));
+    assert!(early.as_dyn::<dyn Scaled>().is_none());
+    assert!(!Abstract::has_trait(seen_id, TypeId::of::<dyn Scaled>()));
+    seen.register_trait::<dyn Scaled>(|s| s);
+    seen.register_trait::<dyn Scaled>(|s| s);
+    seen.register_trait::<dyn Named>(|s| s);
+    assert_eq!(early.as_dyn::<dyn Scaled>().map(|s| s.scaled(10)), Some(20));
+    assert_eq!(early.as_dyn::<dyn Named>().map(|n| n.name()), Some("seen"));
+    assert!(early.as_dyn::<dyn Scaled + Send + Sync>().is_none());
+    let decoded: Abstract =
+        Pack::decode(&mut &*netidx_core::utils::pack(&abs(seen.wrap(Seen(7)))).unwrap())
+            .unwrap();
+    assert_eq!(decoded.as_dyn::<dyn Scaled>().map(|s| s.scaled(3)), Some(21));
+    assert!(abs(plain.wrap(Plain(1))).as_dyn::<dyn Scaled>().is_none());
+    assert!(Abstract::default().as_dyn::<dyn Scaled>().is_none());
+    assert!(Abstract::has_trait(seen_id, TypeId::of::<dyn Scaled>()));
+    assert!(Abstract::has_trait(seen_id, TypeId::of::<dyn Named>()));
+    assert!(!Abstract::has_trait(plain_id, TypeId::of::<dyn Scaled>()));
+    assert!(!Abstract::has_trait(
+        Uuid::from_u128(0x4f1d_a1c0_01ff),
+        TypeId::of::<dyn Scaled>()
+    ));
+    let again = Abstract::register::<Seen>(seen_id).unwrap();
+    assert_eq!(
+        abs(again.wrap(Seen(4))).as_dyn::<dyn Scaled>().map(|s| s.scaled(2)),
+        Some(8)
+    );
+}
+
 /// `==` holds every NaN equal and -0.0 equal to 0.0, so a hash set of
 /// values holds one of each.
 #[test]
