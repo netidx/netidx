@@ -289,6 +289,23 @@ impl TestAdminDomain {
         let n = NEXT_DOMAIN.fetch_add(1, Ordering::Relaxed);
         let domain = format!("test{n}.netidx");
         let admin = "root".to_string();
+        // CR claude for claude: [bug/medium] The port is found by binding 127.0.0.1:0,
+        // reading the address and dropping the listener, and the daemon binds it again
+        // only after the CA and the config are written. In between the port is free and
+        // any process on the machine can be given it: another admin test's domain (each
+        // runs in a process of its own), or a client socket's source port. The daemon's
+        // bind then fails, `serve` returns, and `await_ready` reports "the admin server
+        // exited during startup" without the task's error, so the cause never reaches
+        // the output. Seen once, 2026-11-30, in graphix's gate, whose 54 test binaries
+        // run beside this package's tests: graphix-package-netidx-admin's
+        // tui_test::remote_tab_opens_the_services_and_perms_screens failed in its child
+        // after 1.4 s with that message. It passed alone three times and in every other
+        // run that day. The bind is the likely cause, not a confirmed one, because the
+        // message drops the evidence. Fix both: have `await_ready` take the finished
+        // task's result and put its error in the message, and keep the port held from
+        // the pick to the daemon (hand `serve` the bound listener, or let the daemon
+        // bind port 0 and report the address it got). Not reproduced on demand.
+        // (admin-test-port-race-01)
         let listen: SocketAddr = {
             let l = std::net::TcpListener::bind("127.0.0.1:0")?;
             l.local_addr()?
