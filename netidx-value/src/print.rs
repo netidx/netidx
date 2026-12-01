@@ -1,4 +1,4 @@
-use crate::{Value, parser};
+use crate::{Value, deep, parser};
 use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bytes::BytesMut;
@@ -239,201 +239,175 @@ impl Value {
         esc: &Escape,
         types: bool,
     ) -> fmt::Result {
-        // ITERATIVE over nested containers: the recursive renderer
-        // consumed Rust stack proportional to the value NESTING depth
-        // and overflowed at ~100k levels (see the op.rs Hash comment;
-        // a cons-style ADT's depth is its length). Containers write
-        // their opener now and push closer/separators/children (in
-        // reverse, so pops emit the original text exactly).
-        enum T<'a> {
-            Val(&'a Value),
-            Lit(&'static str),
-        }
-        let mut stack: LPooled<Vec<T>> = LPooled::take();
-        stack.push(T::Val(self));
-        while let Some(t) = stack.pop() {
-            let this = match t {
-                T::Lit(s) => {
-                    write!(f, "{}", s)?;
-                    continue;
+        match self {
+            Value::U8(v) => {
+                if types {
+                    write!(f, "u8:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                T::Val(v) => v,
-            };
-            match this {
-                Value::U8(v) => {
-                    if types {
-                        write!(f, "u8:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::I8(v) => {
+                if types {
+                    write!(f, "i8:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::I8(v) => {
-                    if types {
-                        write!(f, "i8:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::U16(v) => {
+                if types {
+                    write!(f, "u16:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::U16(v) => {
-                    if types {
-                        write!(f, "u16:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::I16(v) => {
+                if types {
+                    write!(f, "i16:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::I16(v) => {
-                    if types {
-                        write!(f, "i16:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::U32(v) => {
+                if types {
+                    write!(f, "u32:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::U32(v) => {
-                    if types {
-                        write!(f, "u32:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::V32(v) => {
+                if types {
+                    write!(f, "v32:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::V32(v) => {
-                    if types {
-                        write!(f, "v32:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::I32(v) => {
+                if types {
+                    write!(f, "i32:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::I32(v) => {
-                    if types {
-                        write!(f, "i32:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::Z32(v) => {
+                if types {
+                    write!(f, "z32:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::Z32(v) => {
-                    if types {
-                        write!(f, "z32:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::U64(v) => {
+                if types {
+                    write!(f, "u64:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::U64(v) => {
-                    if types {
-                        write!(f, "u64:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::V64(v) => {
+                if types {
+                    write!(f, "v64:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::V64(v) => {
-                    if types {
-                        write!(f, "v64:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::I64(v) => {
+                if types {
+                    write!(f, "i64:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::I64(v) => {
-                    if types {
-                        write!(f, "i64:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::Z64(v) => {
+                if types {
+                    write!(f, "z64:{}", v)
+                } else {
+                    write!(f, "{}", v)
                 }
-                Value::Z64(v) => {
-                    if types {
-                        write!(f, "z64:{}", v)
-                    } else {
-                        write!(f, "{}", v)
-                    }
+            }
+            Value::F32(v) => {
+                let pfx = if types { "f32:" } else { "" };
+                if v.fract() == 0. {
+                    write!(f, "{}{}.", pfx, v)
+                } else {
+                    write!(f, "{}{}", pfx, v)
                 }
-                Value::F32(v) => {
-                    let pfx = if types { "f32:" } else { "" };
-                    if v.fract() == 0. {
-                        write!(f, "{}{}.", pfx, v)
-                    } else {
-                        write!(f, "{}{}", pfx, v)
-                    }
+            }
+            Value::F64(v) => {
+                let pfx = if types { "f64:" } else { "" };
+                if v.fract() == 0. {
+                    write!(f, "{}{}.", pfx, v)
+                } else {
+                    write!(f, "{}{}", pfx, v)
                 }
-                Value::F64(v) => {
-                    let pfx = if types { "f64:" } else { "" };
-                    if v.fract() == 0. {
-                        write!(f, "{}{}.", pfx, v)
-                    } else {
-                        write!(f, "{}{}", pfx, v)
-                    }
+            }
+            Value::Decimal(v) => {
+                if types {
+                    write!(f, "decimal:{}", DecimalFmt(**v))
+                } else {
+                    write!(f, "{}", DecimalFmt(**v))
                 }
-                Value::Decimal(v) => {
-                    if types {
-                        write!(f, "decimal:{}", DecimalFmt(**v))
-                    } else {
-                        write!(f, "{}", DecimalFmt(**v))
-                    }
+            }
+            Value::DateTime(v) => {
+                if types {
+                    write!(f, r#"datetime:"{}""#, v)
+                } else {
+                    write!(f, r#""{}""#, v)
                 }
-                Value::DateTime(v) => {
-                    if types {
-                        write!(f, r#"datetime:"{}""#, v)
-                    } else {
-                        write!(f, r#""{}""#, v)
-                    }
+            }
+            Value::Duration(v) => {
+                let pfx = if types { "duration:" } else { "" };
+                let (n, unit) = parser::duration_display(**v);
+                write!(f, "{pfx}{n}{unit}")
+            }
+            Value::String(s) => {
+                write!(f, r#""{}""#, esc.escape(&*s))
+            }
+            Value::Bytes(b) => {
+                let pfx = if types || b.is_empty() { "bytes:" } else { "" };
+                if b.is_empty() {
+                    write!(f, "{}==", pfx)
+                } else {
+                    write!(f, "{}{}", pfx, BASE64.encode(&*b))
                 }
-                Value::Duration(v) => {
-                    let pfx = if types { "duration:" } else { "" };
-                    let (n, unit) = parser::duration_display(**v);
-                    write!(f, "{pfx}{n}{unit}")
-                }
+            }
+            Value::Bool(true) => write!(f, "true"),
+            Value::Bool(false) => write!(f, "false"),
+            Value::Null => write!(f, "null"),
+            Value::Error(v) => match &**v {
                 Value::String(s) => {
-                    write!(f, r#""{}""#, esc.escape(&*s))
+                    write!(f, r#"error:"{}""#, esc.escape(&*s))
                 }
-                Value::Bytes(b) => {
-                    let pfx = if types || b.is_empty() { "bytes:" } else { "" };
-                    if b.is_empty() {
-                        write!(f, "{}==", pfx)
-                    } else {
-                        write!(f, "{}{}", pfx, BASE64.encode(&*b))
-                    }
+                v => {
+                    write!(f, "error:")?;
+                    deep(|| v.fmt_ext(f, esc, types))
                 }
-                Value::Bool(true) => write!(f, "true"),
-                Value::Bool(false) => write!(f, "false"),
-                Value::Null => write!(f, "null"),
-                Value::Error(v) => match &**v {
-                    Value::String(s) => {
-                        write!(f, r#"error:"{}""#, esc.escape(&*s))
+            },
+            Value::Array(elts) => deep(|| {
+                write!(f, "[")?;
+                for (i, v) in elts.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?
                     }
-                    v => {
-                        write!(f, "error:")?;
-                        stack.push(T::Val(v));
-                        Ok(())
-                    }
-                },
-                Value::Array(elts) => {
-                    write!(f, "[")?;
-                    stack.push(T::Lit("]"));
-                    let len = elts.len();
-                    for i in (0..len).rev() {
-                        if i < len - 1 {
-                            stack.push(T::Lit(", "));
-                        }
-                        stack.push(T::Val(&elts[i]));
-                    }
-                    Ok(())
+                    v.fmt_ext(f, esc, types)?
                 }
-                Value::Map(m) => {
-                    write!(f, "{{")?;
-                    stack.push(T::Lit("}"));
-                    for (i, (k, v)) in m.into_iter().rev().enumerate() {
-                        if i > 0 {
-                            stack.push(T::Lit(", "));
-                        }
-                        stack.push(T::Val(v));
-                        stack.push(T::Lit(" => "));
-                        stack.push(T::Val(k));
+                write!(f, "]")
+            }),
+            Value::Map(m) => deep(|| {
+                write!(f, "{{")?;
+                for (i, (k, v)) in m.into_iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?
                     }
-                    Ok(())
+                    k.fmt_ext(f, esc, types)?;
+                    write!(f, " => ")?;
+                    v.fmt_ext(f, esc, types)?
                 }
-                Value::Abstract(a) => {
-                    let bytes = pack(a).unwrap_or_else(|_| BytesMut::new());
-                    write!(f, "abstract:{}", BASE64.encode(&bytes))
-                }
-            }?;
+                write!(f, "}}")
+            }),
+            Value::Abstract(a) => {
+                let bytes = pack(a).unwrap_or_else(|_| BytesMut::new());
+                write!(f, "abstract:{}", BASE64.encode(&bytes))
+            }
         }
-        Ok(())
     }
 }

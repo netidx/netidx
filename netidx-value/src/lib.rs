@@ -97,6 +97,7 @@ pub mod parser;
 pub mod pbuf;
 mod print;
 pub mod shape;
+mod stack;
 #[cfg(test)]
 mod test;
 pub mod trace;
@@ -112,6 +113,7 @@ pub use op::Num;
 pub use pbuf::PBytes;
 pub use print::{NakedValue, printf};
 pub use shape::{NetidxShape, Shape};
+use stack::Stack;
 pub use typ::Typ;
 
 #[macro_export]
@@ -331,196 +333,185 @@ impl FromStr for Value {
     }
 }
 
+/// Run `f`, one level of a walk into a nested value, where the stack has
+/// room for it: on a fresh segment when this one is nearly spent. A
+/// value's nesting depth is its length for a cons-style ADT, and
+/// `decode` takes it from the wire, so no walk may be bounded by the
+/// thread's stack.
+#[inline]
+pub(crate) fn deep<T>(f: impl FnOnce() -> T) -> T {
+    // the red zone exceeds what a level uses between two checks, which
+    // is a frame of a few hundred bytes for every walk here
+    stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, f)
+}
+
 impl Pack for Value {
-    // All three methods are ITERATIVE over nested containers: the
-    // recursive versions consumed Rust stack proportional to the value
-    // NESTING depth and overflowed at ~100k levels — and `decode`
-    // builds values from WIRE bytes, so a malicious or buggy peer
-    // could crash any netidx process by sending a deeply nested value.
-    // The wire format is unchanged: containers emit their tag and
-    // length header in place and their children stream in the same
-    // pre-order sequence the recursion produced.
+    // `encoded_len` and `encode` walk a container's children under
+    // `deep`; `decode` builds values from WIRE bytes and keeps its open
+    // containers in frames on the heap, so a malicious or buggy peer
+    // cannot crash a netidx process by sending a deeply nested value.
     fn encoded_len(&self) -> usize {
-        let mut total = 0usize;
-        let mut stack: LPooled<Vec<&Value>> = LPooled::take();
-        stack.push(self);
-        while let Some(v) = stack.pop() {
-            // the tag byte, then the payload (a pushed child accounts
-            // its own tag when popped — same sum as the recursion)
-            total += 1;
-            total += match v {
-                Value::U8(v) => Pack::encoded_len(v),
-                Value::I8(v) => Pack::encoded_len(v),
-                Value::U16(v) => Pack::encoded_len(v),
-                Value::I16(v) => Pack::encoded_len(v),
-                Value::U32(v) => Pack::encoded_len(v),
-                Value::V32(v) => pack::varint_len(*v as u64),
-                Value::I32(v) => Pack::encoded_len(v),
-                Value::Z32(v) => pack::varint_len(pack::i32_zz(*v) as u64),
-                Value::U64(v) => Pack::encoded_len(v),
-                Value::V64(v) => pack::varint_len(*v),
-                Value::I64(v) => Pack::encoded_len(v),
-                Value::Z64(v) => pack::varint_len(pack::i64_zz(*v) as u64),
-                Value::F32(v) => Pack::encoded_len(v),
-                Value::F64(v) => Pack::encoded_len(v),
-                Value::DateTime(d) => Pack::encoded_len(d),
-                Value::Duration(d) => Pack::encoded_len(d),
-                Value::String(c) => Pack::encoded_len(c),
-                Value::Bytes(b) => Pack::encoded_len(b),
-                Value::Bool(_) | Value::Null => 0,
-                Value::Error(c) => match &**c {
-                    Value::String(s) => Pack::encoded_len(s),
-                    v => {
-                        stack.push(v);
-                        0
-                    }
-                },
-                Value::Array(elts) => {
-                    for v in elts.iter() {
-                        stack.push(v)
-                    }
-                    pack::varint_len(elts.len() as u64)
-                }
-                Value::Decimal(d) => Pack::encoded_len(d),
-                Value::Map(m) => {
-                    for (k, v) in m.into_iter() {
-                        stack.push(k);
-                        stack.push(v);
-                    }
-                    pack::varint_len(m.len() as u64)
-                }
-                Value::Abstract(v) => Pack::encoded_len(v),
-            };
+        // the tag byte, then the payload
+        1 + match self {
+            Value::U8(v) => Pack::encoded_len(v),
+            Value::I8(v) => Pack::encoded_len(v),
+            Value::U16(v) => Pack::encoded_len(v),
+            Value::I16(v) => Pack::encoded_len(v),
+            Value::U32(v) => Pack::encoded_len(v),
+            Value::V32(v) => pack::varint_len(*v as u64),
+            Value::I32(v) => Pack::encoded_len(v),
+            Value::Z32(v) => pack::varint_len(pack::i32_zz(*v) as u64),
+            Value::U64(v) => Pack::encoded_len(v),
+            Value::V64(v) => pack::varint_len(*v),
+            Value::I64(v) => Pack::encoded_len(v),
+            Value::Z64(v) => pack::varint_len(pack::i64_zz(*v) as u64),
+            Value::F32(v) => Pack::encoded_len(v),
+            Value::F64(v) => Pack::encoded_len(v),
+            Value::DateTime(d) => Pack::encoded_len(d),
+            Value::Duration(d) => Pack::encoded_len(d),
+            Value::String(c) => Pack::encoded_len(c),
+            Value::Bytes(b) => Pack::encoded_len(b),
+            Value::Bool(_) | Value::Null => 0,
+            Value::Error(c) => match &**c {
+                Value::String(s) => Pack::encoded_len(s),
+                v => deep(|| v.encoded_len()),
+            },
+            Value::Array(elts) => {
+                pack::varint_len(elts.len() as u64)
+                    + deep(|| elts.iter().map(Pack::encoded_len).sum::<usize>())
+            }
+            Value::Decimal(d) => Pack::encoded_len(d),
+            Value::Map(m) => {
+                let entry = |(k, v): (&Value, &Value)| k.encoded_len() + v.encoded_len();
+                pack::varint_len(m.len() as u64)
+                    + deep(|| m.into_iter().map(entry).sum::<usize>())
+            }
+            Value::Abstract(v) => Pack::encoded_len(v),
         }
-        total
     }
 
     // the high two bits of the tag are reserved for wrapper types,
     // max tag is therefore 0x3F
     fn encode(&self, buf: &mut impl BufMut) -> result::Result<(), PackError> {
-        let mut stack: LPooled<Vec<&Value>> = LPooled::take();
-        stack.push(self);
-        while let Some(v) = stack.pop() {
-            match v {
-                Value::U32(i) => {
-                    buf.put_u8(0);
-                    Pack::encode(i, buf)?
+        match self {
+            Value::U32(i) => {
+                buf.put_u8(0);
+                Pack::encode(i, buf)?
+            }
+            Value::V32(i) => {
+                buf.put_u8(1);
+                pack::encode_varint(*i as u64, buf)
+            }
+            Value::I32(i) => {
+                buf.put_u8(2);
+                Pack::encode(i, buf)?
+            }
+            Value::Z32(i) => {
+                buf.put_u8(3);
+                pack::encode_varint(pack::i32_zz(*i) as u64, buf)
+            }
+            Value::U64(i) => {
+                buf.put_u8(4);
+                Pack::encode(i, buf)?
+            }
+            Value::V64(i) => {
+                buf.put_u8(5);
+                pack::encode_varint(*i, buf)
+            }
+            Value::I64(i) => {
+                buf.put_u8(6);
+                Pack::encode(i, buf)?
+            }
+            Value::Z64(i) => {
+                buf.put_u8(7);
+                pack::encode_varint(pack::i64_zz(*i), buf)
+            }
+            Value::F32(i) => {
+                buf.put_u8(8);
+                Pack::encode(i, buf)?
+            }
+            Value::F64(i) => {
+                buf.put_u8(9);
+                Pack::encode(i, buf)?
+            }
+            Value::DateTime(dt) => {
+                buf.put_u8(10);
+                Pack::encode(dt, buf)?
+            }
+            Value::Duration(d) => {
+                buf.put_u8(11);
+                Pack::encode(d, buf)?
+            }
+            Value::String(s) => {
+                buf.put_u8(12);
+                Pack::encode(s, buf)?
+            }
+            Value::Bytes(b) => {
+                buf.put_u8(13);
+                Pack::encode(b, buf)?
+            }
+            Value::Bool(true) => buf.put_u8(14),
+            Value::Bool(false) => buf.put_u8(15),
+            Value::Null => buf.put_u8(16),
+            //          OK is deprecated, but we reserve 17 for backwards compatibility
+            //          Value::Ok => Ok(buf.put_u8(17))
+            // string error is encoded as 18 for backwards compatibility
+            Value::Array(elts) => {
+                buf.put_u8(19);
+                let len = elts.len();
+                if len * mem::size_of::<Value>() > MAX_VEC {
+                    return Err(PackError::TooBig);
                 }
-                Value::V32(i) => {
-                    buf.put_u8(1);
-                    pack::encode_varint(*i as u64, buf)
+                pack::encode_varint(len as u64, buf);
+                deep(|| elts.iter().try_for_each(|v| v.encode(buf)))?
+            }
+            Value::Decimal(d) => {
+                buf.put_u8(20);
+                Pack::encode(d, buf)?
+            }
+            Value::Map(m) => {
+                buf.put_u8(21);
+                let len = m.len();
+                if len * (2 * mem::size_of::<Value>()) > MAX_VEC {
+                    return Err(PackError::TooBig);
                 }
-                Value::I32(i) => {
-                    buf.put_u8(2);
-                    Pack::encode(i, buf)?
-                }
-                Value::Z32(i) => {
-                    buf.put_u8(3);
-                    pack::encode_varint(pack::i32_zz(*i) as u64, buf)
-                }
-                Value::U64(i) => {
-                    buf.put_u8(4);
-                    Pack::encode(i, buf)?
-                }
-                Value::V64(i) => {
-                    buf.put_u8(5);
-                    pack::encode_varint(*i, buf)
-                }
-                Value::I64(i) => {
-                    buf.put_u8(6);
-                    Pack::encode(i, buf)?
-                }
-                Value::Z64(i) => {
-                    buf.put_u8(7);
-                    pack::encode_varint(pack::i64_zz(*i), buf)
-                }
-                Value::F32(i) => {
-                    buf.put_u8(8);
-                    Pack::encode(i, buf)?
-                }
-                Value::F64(i) => {
-                    buf.put_u8(9);
-                    Pack::encode(i, buf)?
-                }
-                Value::DateTime(dt) => {
-                    buf.put_u8(10);
-                    Pack::encode(dt, buf)?
-                }
-                Value::Duration(d) => {
-                    buf.put_u8(11);
-                    Pack::encode(d, buf)?
-                }
+                pack::encode_varint(len as u64, buf);
+                deep(|| {
+                    m.into_iter().try_for_each(|(k, v)| {
+                        k.encode(buf)?;
+                        v.encode(buf)
+                    })
+                })?
+            }
+            Value::Error(e) => match &**e {
                 Value::String(s) => {
-                    buf.put_u8(12);
+                    buf.put_u8(18);
                     Pack::encode(s, buf)?
                 }
-                Value::Bytes(b) => {
-                    buf.put_u8(13);
-                    Pack::encode(b, buf)?
+                v => {
+                    buf.put_u8(22);
+                    deep(|| v.encode(buf))?
                 }
-                Value::Bool(true) => buf.put_u8(14),
-                Value::Bool(false) => buf.put_u8(15),
-                Value::Null => buf.put_u8(16),
-                //          OK is deprecated, but we reserve 17 for backwards compatibility
-                //          Value::Ok => Ok(buf.put_u8(17))
-                // string error is encoded as 18 for backwards compatibility
-                Value::Array(elts) => {
-                    buf.put_u8(19);
-                    let len = elts.len();
-                    if len * mem::size_of::<Value>() > MAX_VEC {
-                        return Err(PackError::TooBig);
-                    }
-                    pack::encode_varint(len as u64, buf);
-                    for v in elts.iter().rev() {
-                        stack.push(v)
-                    }
-                }
-                Value::Decimal(d) => {
-                    buf.put_u8(20);
-                    Pack::encode(d, buf)?
-                }
-                Value::Map(m) => {
-                    buf.put_u8(21);
-                    let len = m.len();
-                    if len * (2 * mem::size_of::<Value>()) > MAX_VEC {
-                        return Err(PackError::TooBig);
-                    }
-                    pack::encode_varint(len as u64, buf);
-                    for (k, v) in m.into_iter().rev() {
-                        stack.push(v);
-                        stack.push(k);
-                    }
-                }
-                Value::Error(e) => match &**e {
-                    Value::String(s) => {
-                        buf.put_u8(18);
-                        Pack::encode(s, buf)?
-                    }
-                    v => {
-                        buf.put_u8(22);
-                        stack.push(v)
-                    }
-                },
-                Value::U8(i) => {
-                    buf.put_u8(23);
-                    Pack::encode(i, buf)?
-                }
-                Value::I8(i) => {
-                    buf.put_u8(24);
-                    Pack::encode(i, buf)?
-                }
-                Value::U16(i) => {
-                    buf.put_u8(25);
-                    Pack::encode(i, buf)?
-                }
-                Value::I16(i) => {
-                    buf.put_u8(26);
-                    Pack::encode(i, buf)?
-                }
-                Value::Abstract(v) => {
-                    buf.put_u8(27);
-                    Pack::encode(v, buf)?
-                }
+            },
+            Value::U8(i) => {
+                buf.put_u8(23);
+                Pack::encode(i, buf)?
+            }
+            Value::I8(i) => {
+                buf.put_u8(24);
+                Pack::encode(i, buf)?
+            }
+            Value::U16(i) => {
+                buf.put_u8(25);
+                Pack::encode(i, buf)?
+            }
+            Value::I16(i) => {
+                buf.put_u8(26);
+                Pack::encode(i, buf)?
+            }
+            Value::Abstract(v) => {
+                buf.put_u8(27);
+                Pack::encode(v, buf)?
             }
         }
         Ok(())
@@ -541,7 +532,7 @@ impl Pack for Value {
             Map { len: usize, pairs: LPooled<Vec<(Value, Value)>>, key: Option<Value> },
             Error,
         }
-        let mut frames: LPooled<Vec<Frame>> = LPooled::take();
+        let mut frames: Stack<Frame> = Stack::new();
         let mut owed: usize = 0;
         macro_rules! owe {
             ($n:expr) => {{

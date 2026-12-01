@@ -1,7 +1,6 @@
-use crate::{Typ, ValArray, Value};
+use crate::{Typ, ValArray, Value, deep};
 use arcstr::literal;
 use compact_str::format_compact;
-use poolshark::local::LPooled;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use std::{
     cmp::{Ordering, PartialEq, PartialOrd},
@@ -15,134 +14,131 @@ use triomphe::Arc;
 impl Hash for Value {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         use std::num::FpCategory::*;
-        // ITERATIVE over nested containers: the recursive version
-        // consumed Rust stack proportional to the value NESTING depth
-        // (a cons-style ADT's depth is its length) and overflowed at
-        // ~100k levels. Containers push their children (in reverse,
-        // so pops preserve the original hash byte sequence exactly)
-        // instead of recursing. The twin guards live in
+        // A container's children are walked under `deep`: a value's
+        // nesting depth is its length for a cons-style ADT, so 100k
+        // levels is an ordinary value. The twin guards live in
         // `ValArrayBase::drop` and chunkmap's `Node::drop`.
-        let mut stack: LPooled<Vec<&Value>> = LPooled::take();
-        stack.push(self);
-        while let Some(this) = stack.pop() {
-            match this {
-                Value::U32(v) => {
-                    0u8.hash(state);
-                    v.hash(state)
+        match self {
+            Value::U32(v) => {
+                0u8.hash(state);
+                v.hash(state)
+            }
+            Value::V32(v) => {
+                1u8.hash(state);
+                v.hash(state)
+            }
+            Value::I32(v) => {
+                2u8.hash(state);
+                v.hash(state)
+            }
+            Value::Z32(v) => {
+                3u8.hash(state);
+                v.hash(state)
+            }
+            Value::U64(v) => {
+                4u8.hash(state);
+                v.hash(state)
+            }
+            Value::V64(v) => {
+                5u8.hash(state);
+                v.hash(state)
+            }
+            Value::I64(v) => {
+                6u8.hash(state);
+                v.hash(state)
+            }
+            Value::Z64(v) => {
+                7u8.hash(state);
+                v.hash(state)
+            }
+            // == holds every NaN equal and -0.0 equal to 0.0, so they hash alike
+            Value::F32(v) => {
+                8u8.hash(state);
+                match v.classify() {
+                    Nan => f32::NAN.to_bits().hash(state),
+                    Zero => 0u32.hash(state),
+                    _ => v.to_bits().hash(state),
                 }
-                Value::V32(v) => {
-                    1u8.hash(state);
-                    v.hash(state)
+            }
+            Value::F64(v) => {
+                9u8.hash(state);
+                match v.classify() {
+                    Nan => f64::NAN.to_bits().hash(state),
+                    Zero => 0u64.hash(state),
+                    _ => v.to_bits().hash(state),
                 }
-                Value::I32(v) => {
-                    2u8.hash(state);
-                    v.hash(state)
+            }
+            Value::DateTime(d) => {
+                10u8.hash(state);
+                d.hash(state)
+            }
+            Value::Duration(d) => {
+                11u8.hash(state);
+                d.hash(state)
+            }
+            Value::String(c) => {
+                12u8.hash(state);
+                c.hash(state)
+            }
+            Value::Bytes(b) => {
+                13u8.hash(state);
+                b.hash(state)
+            }
+            Value::Bool(true) => 14u8.hash(state),
+            Value::Bool(false) => 15u8.hash(state),
+            Value::Null => 16u8.hash(state),
+            Value::Error(c) => match &**c {
+                Value::String(e) => {
+                    18u8.hash(state);
+                    e.hash(state)
                 }
-                Value::Z32(v) => {
-                    3u8.hash(state);
-                    v.hash(state)
-                }
-                Value::U64(v) => {
-                    4u8.hash(state);
-                    v.hash(state)
-                }
-                Value::V64(v) => {
-                    5u8.hash(state);
-                    v.hash(state)
-                }
-                Value::I64(v) => {
-                    6u8.hash(state);
-                    v.hash(state)
-                }
-                Value::Z64(v) => {
-                    7u8.hash(state);
-                    v.hash(state)
-                }
-                // == holds every NaN equal and -0.0 equal to 0.0, so they hash alike
-                Value::F32(v) => {
-                    8u8.hash(state);
-                    match v.classify() {
-                        Nan => f32::NAN.to_bits().hash(state),
-                        Zero => 0u32.hash(state),
-                        _ => v.to_bits().hash(state),
-                    }
-                }
-                Value::F64(v) => {
-                    9u8.hash(state);
-                    match v.classify() {
-                        Nan => f64::NAN.to_bits().hash(state),
-                        Zero => 0u64.hash(state),
-                        _ => v.to_bits().hash(state),
-                    }
-                }
-                Value::DateTime(d) => {
-                    10u8.hash(state);
-                    d.hash(state)
-                }
-                Value::Duration(d) => {
-                    11u8.hash(state);
-                    d.hash(state)
-                }
-                Value::String(c) => {
-                    12u8.hash(state);
-                    c.hash(state)
-                }
-                Value::Bytes(b) => {
-                    13u8.hash(state);
-                    b.hash(state)
-                }
-                Value::Bool(true) => 14u8.hash(state),
-                Value::Bool(false) => 15u8.hash(state),
-                Value::Null => 16u8.hash(state),
-                Value::Error(c) => match &**c {
-                    Value::String(e) => {
-                        18u8.hash(state);
-                        e.hash(state)
-                    }
-                    v => {
-                        21u8.hash(state);
-                        stack.push(v)
-                    }
-                },
-                Value::Array(a) => {
-                    19u8.hash(state);
-                    for v in a.iter().rev() {
-                        stack.push(v)
-                    }
-                }
-                Value::Decimal(d) => {
-                    20u8.hash(state);
-                    d.hash(state);
-                }
-                Value::Map(m) => {
-                    // Replicates chunkmap's Tree::hash byte sequence: the
-                    // ordered (k, v) pairs, no length prefix.
+                v => {
                     21u8.hash(state);
-                    for (k, v) in m.into_iter().rev() {
-                        stack.push(v);
-                        stack.push(k);
+                    deep(|| v.hash(state))
+                }
+            },
+            Value::Array(a) => {
+                19u8.hash(state);
+                deep(|| {
+                    for v in a.iter() {
+                        v.hash(state)
                     }
-                }
-                Value::U8(v) => {
-                    22u8.hash(state);
-                    v.hash(state)
-                }
-                Value::I8(v) => {
-                    23u8.hash(state);
-                    v.hash(state)
-                }
-                Value::U16(v) => {
-                    24u8.hash(state);
-                    v.hash(state)
-                }
-                Value::I16(v) => {
-                    25u8.hash(state);
-                    v.hash(state)
-                }
-                Value::Abstract(v) => {
-                    26u8.hash(state);
-                    v.hash(state)
-                }
+                })
+            }
+            Value::Decimal(d) => {
+                20u8.hash(state);
+                d.hash(state);
+            }
+            Value::Map(m) => {
+                // Replicates chunkmap's Tree::hash byte sequence: the
+                // ordered (k, v) pairs, no length prefix.
+                21u8.hash(state);
+                deep(|| {
+                    for (k, v) in m.into_iter() {
+                        k.hash(state);
+                        v.hash(state);
+                    }
+                })
+            }
+            Value::U8(v) => {
+                22u8.hash(state);
+                v.hash(state)
+            }
+            Value::I8(v) => {
+                23u8.hash(state);
+                v.hash(state)
+            }
+            Value::U16(v) => {
+                24u8.hash(state);
+                v.hash(state)
+            }
+            Value::I16(v) => {
+                25u8.hash(state);
+                v.hash(state)
+            }
+            Value::Abstract(v) => {
+                26u8.hash(state);
+                v.hash(state)
             }
         }
     }
@@ -151,74 +147,50 @@ impl Hash for Value {
 impl PartialEq for Value {
     fn eq(&self, rhs: &Value) -> bool {
         use std::num::FpCategory::*;
-        // ITERATIVE over nested containers — see the Hash impl's
-        // comment. Order is irrelevant for equality; containers push
-        // their child pairs instead of recursing.
-        let mut stack: LPooled<Vec<(&Value, &Value)>> = LPooled::take();
-        stack.push((self, rhs));
-        while let Some((this, rhs)) = stack.pop() {
-            let ok = Typ::get(this) == Typ::get(rhs)
-                && match (this, rhs) {
-                    (Value::U8(l), Value::U8(r)) => l == r,
-                    (Value::I8(l), Value::I8(r)) => l == r,
-                    (Value::U16(l), Value::U16(r)) => l == r,
-                    (Value::I16(l), Value::I16(r)) => l == r,
-                    (Value::U32(l), Value::U32(r)) => l == r,
-                    (Value::V32(l), Value::V32(r)) => l == r,
-                    (Value::I32(l), Value::I32(r)) => l == r,
-                    (Value::Z32(l), Value::Z32(r)) => l == r,
-                    (Value::U64(l), Value::U64(r)) => l == r,
-                    (Value::V64(l), Value::V64(r)) => l == r,
-                    (Value::I64(l), Value::I64(r)) => l == r,
-                    (Value::Z64(l), Value::Z64(r)) => l == r,
-                    (Value::F32(l), Value::F32(r)) => {
-                        match (l.classify(), r.classify()) {
-                            (Nan, Nan) => true,
-                            (_, _) => l == r,
-                        }
-                    }
-                    (Value::F64(l), Value::F64(r)) => {
-                        match (l.classify(), r.classify()) {
-                            (Nan, Nan) => true,
-                            (_, _) => l == r,
-                        }
-                    }
-                    (Value::Decimal(l), Value::Decimal(r)) => l == r,
-                    (Value::DateTime(l), Value::DateTime(r)) => l == r,
-                    (Value::Duration(l), Value::Duration(r)) => l == r,
-                    (Value::Bool(l), Value::Bool(r)) => l == r,
-                    (Value::Null, Value::Null) => true,
-                    (Value::String(l), Value::String(r)) => l == r,
-                    (Value::Bytes(l), Value::Bytes(r)) => l == r,
-                    (Value::Error(l), Value::Error(r)) => {
-                        stack.push((&**l, &**r));
-                        true
-                    }
-                    (Value::Array(l), Value::Array(r)) => {
-                        l.len() == r.len() && {
-                            for pair in l.iter().zip(r.iter()) {
-                                stack.push(pair)
-                            }
-                            true
-                        }
-                    }
-                    (Value::Map(l), Value::Map(r)) => {
-                        l.len() == r.len() && {
-                            for ((kl, vl), (kr, vr)) in l.into_iter().zip(r.into_iter()) {
-                                stack.push((kl, kr));
-                                stack.push((vl, vr));
-                            }
-                            true
-                        }
-                    }
-                    (Value::Abstract(l), Value::Abstract(r)) => l == r,
-                    (_, _) => false,
-                };
-            if !ok {
-                return false;
+        Typ::get(self) == Typ::get(rhs)
+            && match (self, rhs) {
+                (Value::U8(l), Value::U8(r)) => l == r,
+                (Value::I8(l), Value::I8(r)) => l == r,
+                (Value::U16(l), Value::U16(r)) => l == r,
+                (Value::I16(l), Value::I16(r)) => l == r,
+                (Value::U32(l), Value::U32(r)) => l == r,
+                (Value::V32(l), Value::V32(r)) => l == r,
+                (Value::I32(l), Value::I32(r)) => l == r,
+                (Value::Z32(l), Value::Z32(r)) => l == r,
+                (Value::U64(l), Value::U64(r)) => l == r,
+                (Value::V64(l), Value::V64(r)) => l == r,
+                (Value::I64(l), Value::I64(r)) => l == r,
+                (Value::Z64(l), Value::Z64(r)) => l == r,
+                (Value::F32(l), Value::F32(r)) => match (l.classify(), r.classify()) {
+                    (Nan, Nan) => true,
+                    (_, _) => l == r,
+                },
+                (Value::F64(l), Value::F64(r)) => match (l.classify(), r.classify()) {
+                    (Nan, Nan) => true,
+                    (_, _) => l == r,
+                },
+                (Value::Decimal(l), Value::Decimal(r)) => l == r,
+                (Value::DateTime(l), Value::DateTime(r)) => l == r,
+                (Value::Duration(l), Value::Duration(r)) => l == r,
+                (Value::Bool(l), Value::Bool(r)) => l == r,
+                (Value::Null, Value::Null) => true,
+                (Value::String(l), Value::String(r)) => l == r,
+                (Value::Bytes(l), Value::Bytes(r)) => l == r,
+                (Value::Error(l), Value::Error(r)) => deep(|| **l == **r),
+                (Value::Array(l), Value::Array(r)) => {
+                    l.len() == r.len()
+                        && deep(|| l.iter().zip(r.iter()).all(|(a, b)| a == b))
+                }
+                (Value::Map(l), Value::Map(r)) => {
+                    l.len() == r.len()
+                        && deep(|| {
+                            let mut pairs = l.into_iter().zip(r.into_iter());
+                            pairs.all(|((kl, vl), (kr, vr))| kl == kr && vl == vr)
+                        })
+                }
+                (Value::Abstract(l), Value::Abstract(r)) => l == r,
+                (_, _) => false,
             }
-        }
-        true
     }
 }
 
@@ -382,109 +354,70 @@ fn kind_cmp(this: &Value, other: &Value) -> Ordering {
 impl PartialOrd for Value {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         use std::num::FpCategory::*;
-        // ITERATIVE over nested containers — see the Hash impl's
-        // comment. Ordering is ORDER-SENSITIVE (lexicographic,
-        // depth-first, length as the tiebreak — the slice /
-        // Iterator::partial_cmp semantics of the old recursive arms),
-        // so containers push their child pairs in REVERSE and a
-        // LenTie entry underneath, reproducing the recursive visit
-        // order exactly.
-        enum W<'a> {
-            Pair(&'a Value, &'a Value),
-            LenTie(usize, usize),
-        }
-        let mut stack: LPooled<Vec<W>> = LPooled::take();
-        stack.push(W::Pair(self, other));
-        while let Some(w) = stack.pop() {
-            let (this, other) = match w {
-                W::LenTie(l, r) => match l.cmp(&r) {
-                    Ordering::Equal => continue,
-                    o => return Some(o),
+        // containers order lexicographically, depth first, their
+        // lengths the tiebreak
+        match kind_cmp(self, other) {
+            Ordering::Greater => Some(Ordering::Greater),
+            Ordering::Less => Some(Ordering::Less),
+            Ordering::Equal => match (self, other) {
+                (Value::U8(l), Value::U8(r)) => l.partial_cmp(r),
+                (Value::I8(l), Value::I8(r)) => l.partial_cmp(r),
+                (Value::U16(l), Value::U16(r)) => l.partial_cmp(r),
+                (Value::I16(l), Value::I16(r)) => l.partial_cmp(r),
+                (Value::U32(l), Value::U32(r)) => l.partial_cmp(r),
+                (Value::V32(l), Value::V32(r)) => l.partial_cmp(r),
+                (Value::I32(l), Value::I32(r)) => l.partial_cmp(r),
+                (Value::Z32(l), Value::Z32(r)) => l.partial_cmp(r),
+                (Value::U64(l), Value::U64(r)) => l.partial_cmp(r),
+                (Value::V64(l), Value::V64(r)) => l.partial_cmp(r),
+                (Value::I64(l), Value::I64(r)) => l.partial_cmp(r),
+                (Value::Z64(l), Value::Z64(r)) => l.partial_cmp(r),
+                (Value::F32(l), Value::F32(r)) => match (l.classify(), r.classify()) {
+                    (Nan, Nan) => Some(Ordering::Equal),
+                    (Nan, _) => Some(Ordering::Less),
+                    (_, Nan) => Some(Ordering::Greater),
+                    (_, _) => l.partial_cmp(r),
                 },
-                W::Pair(l, r) => (l, r),
-            };
-            let ord = match kind_cmp(this, other) {
-                Ordering::Greater => Some(Ordering::Greater),
-                Ordering::Less => Some(Ordering::Less),
-                Ordering::Equal => match (this, other) {
-                    (Value::U8(l), Value::U8(r)) => l.partial_cmp(r),
-                    (Value::I8(l), Value::I8(r)) => l.partial_cmp(r),
-                    (Value::U16(l), Value::U16(r)) => l.partial_cmp(r),
-                    (Value::I16(l), Value::I16(r)) => l.partial_cmp(r),
-                    (Value::U32(l), Value::U32(r)) => l.partial_cmp(r),
-                    (Value::V32(l), Value::V32(r)) => l.partial_cmp(r),
-                    (Value::I32(l), Value::I32(r)) => l.partial_cmp(r),
-                    (Value::Z32(l), Value::Z32(r)) => l.partial_cmp(r),
-                    (Value::U64(l), Value::U64(r)) => l.partial_cmp(r),
-                    (Value::V64(l), Value::V64(r)) => l.partial_cmp(r),
-                    (Value::I64(l), Value::I64(r)) => l.partial_cmp(r),
-                    (Value::Z64(l), Value::Z64(r)) => l.partial_cmp(r),
-                    (Value::F32(l), Value::F32(r)) => {
-                        match (l.classify(), r.classify()) {
-                            (Nan, Nan) => Some(Ordering::Equal),
-                            (Nan, _) => Some(Ordering::Less),
-                            (_, Nan) => Some(Ordering::Greater),
-                            (_, _) => l.partial_cmp(r),
-                        }
-                    }
-                    (Value::F64(l), Value::F64(r)) => {
-                        match (l.classify(), r.classify()) {
-                            (Nan, Nan) => Some(Ordering::Equal),
-                            (Nan, _) => Some(Ordering::Less),
-                            (_, Nan) => Some(Ordering::Greater),
-                            (_, _) => l.partial_cmp(r),
-                        }
-                    }
-                    (Value::Decimal(l), Value::Decimal(r)) => l.partial_cmp(r),
-                    (Value::DateTime(l), Value::DateTime(r)) => l.partial_cmp(r),
-                    (Value::Duration(l), Value::Duration(r)) => l.partial_cmp(r),
-                    (Value::Bool(l), Value::Bool(r)) => l.partial_cmp(r),
-                    (Value::Null, Value::Null) => Some(Ordering::Equal),
-                    (Value::String(l), Value::String(r)) => l.partial_cmp(r),
-                    (Value::Bytes(l), Value::Bytes(r)) => l.partial_cmp(r),
-                    (Value::Error(l), Value::Error(r)) => {
-                        stack.push(W::Pair(&**l, &**r));
-                        Some(Ordering::Equal)
-                    }
-                    (Value::Array(l), Value::Array(r)) => {
-                        stack.push(W::LenTie(l.len(), r.len()));
-                        for (a, b) in l.iter().zip(r.iter()).rev() {
-                            stack.push(W::Pair(a, b));
-                        }
-                        Some(Ordering::Equal)
-                    }
-                    (Value::Map(l), Value::Map(r)) => {
-                        stack.push(W::LenTie(l.len(), r.len()));
-                        // entries pair from the front: the longer map's tail
-                        // is skipped before pairing from the back
-                        let n = l.len().min(r.len());
-                        let (l_tail, r_tail) = (l.len() - n, r.len() - n);
-                        let mut l = l.into_iter();
-                        let mut r = r.into_iter();
-                        for _ in 0..l_tail {
-                            l.next_back();
-                        }
-                        for _ in 0..r_tail {
-                            r.next_back();
-                        }
-                        while let (Some((kl, vl)), Some((kr, vr))) =
-                            (l.next_back(), r.next_back())
-                        {
-                            stack.push(W::Pair(vl, vr));
-                            stack.push(W::Pair(kl, kr));
-                        }
-                        Some(Ordering::Equal)
-                    }
-                    (Value::Abstract(l), Value::Abstract(r)) => l.partial_cmp(r),
-                    (_, _) => unreachable!(),
+                (Value::F64(l), Value::F64(r)) => match (l.classify(), r.classify()) {
+                    (Nan, Nan) => Some(Ordering::Equal),
+                    (Nan, _) => Some(Ordering::Less),
+                    (_, Nan) => Some(Ordering::Greater),
+                    (_, _) => l.partial_cmp(r),
                 },
-            };
-            match ord {
-                Some(Ordering::Equal) => continue,
-                o => return o,
-            }
+                (Value::Decimal(l), Value::Decimal(r)) => l.partial_cmp(r),
+                (Value::DateTime(l), Value::DateTime(r)) => l.partial_cmp(r),
+                (Value::Duration(l), Value::Duration(r)) => l.partial_cmp(r),
+                (Value::Bool(l), Value::Bool(r)) => l.partial_cmp(r),
+                (Value::Null, Value::Null) => Some(Ordering::Equal),
+                (Value::String(l), Value::String(r)) => l.partial_cmp(r),
+                (Value::Bytes(l), Value::Bytes(r)) => l.partial_cmp(r),
+                (Value::Error(l), Value::Error(r)) => deep(|| (**l).partial_cmp(&**r)),
+                (Value::Array(l), Value::Array(r)) => deep(|| {
+                    for (a, b) in l.iter().zip(r.iter()) {
+                        match a.partial_cmp(b) {
+                            Some(Ordering::Equal) => (),
+                            o => return o,
+                        }
+                    }
+                    Some(l.len().cmp(&r.len()))
+                }),
+                (Value::Map(l), Value::Map(r)) => deep(|| {
+                    for ((kl, vl), (kr, vr)) in l.into_iter().zip(r.into_iter()) {
+                        match kl.partial_cmp(kr) {
+                            Some(Ordering::Equal) => (),
+                            o => return o,
+                        }
+                        match vl.partial_cmp(vr) {
+                            Some(Ordering::Equal) => (),
+                            o => return o,
+                        }
+                    }
+                    Some(l.len().cmp(&r.len()))
+                }),
+                (Value::Abstract(l), Value::Abstract(r)) => l.partial_cmp(r),
+                (_, _) => unreachable!(),
+            },
         }
-        Some(Ordering::Equal)
     }
 }
 
