@@ -37,7 +37,7 @@ use netidx_admin::{
 use netidx_admin_proto::Secret;
 use netidx_core::pack::{Pack, PackError};
 use netidx_derive::{FromValue, IntoValue};
-use netidx_value::{Abstract, FromValue, Value, abstract_type::AbstractWrapper};
+use netidx_value::{FromValue, Value};
 use parking_lot::Mutex;
 use poolshark::global::{GPooled, Pool};
 use std::{
@@ -299,15 +299,10 @@ impl Hash for QuestionIdValue {
 
 graphix_package_core::impl_no_pack!(QuestionIdValue);
 
-static QUESTION_ID_WRAPPER: LazyLock<AbstractWrapper<QuestionIdValue>> =
-    LazyLock::new(|| {
-        let id = uuid::Uuid::from_bytes([
-            0x9c, 0x2e, 0x51, 0x77, 0xa3, 0x08, 0x4d, 0x2b, 0xb1, 0x6a, 0xf4, 0x5d, 0x08,
-            0x91, 0x27, 0x3e,
-        ]);
-        Abstract::register::<QuestionIdValue>(id)
-            .expect("failed to register QuestionIdValue")
-    });
+graphix_package_core::abstract_wrapper!(
+    QuestionIdValue,
+    static QUESTION_ID_WRAPPER = "netidx_admin::ceremony::QuestionId"
+);
 
 /// Resolve one answer against the question it names. The error text is
 /// operator-facing (it comes back as the `answer` builtin's value).
@@ -422,20 +417,10 @@ impl Hash for CeremonyValue {
 
 graphix_package_core::impl_no_pack!(CeremonyValue);
 
-static CEREMONY_WRAPPER: LazyLock<AbstractWrapper<CeremonyValue>> = LazyLock::new(|| {
-    let id = uuid::Uuid::from_bytes([
-        0x1f, 0x8a, 0x33, 0x6d, 0x0b, 0xe4, 0x42, 0x7c, 0x8e, 0x9f, 0x10, 0x21, 0x32,
-        0x43, 0x54, 0x66,
-    ]);
-    Abstract::register::<CeremonyValue>(id).expect("failed to register CeremonyValue")
-});
-
-fn get_ceremony(cached: &CachedVals, idx: usize) -> Option<CeremonyValue> {
-    match cached.value(idx)? {
-        Value::Abstract(a) => a.downcast_ref::<CeremonyValue>().cloned(),
-        _ => None,
-    }
-}
+graphix_package_core::abstract_wrapper!(
+    CeremonyValue,
+    static CEREMONY_WRAPPER = "netidx_admin::ceremony::Ceremony"
+);
 
 // ── the bridge answerer ──────────────────────────────────────────
 
@@ -465,9 +450,8 @@ impl GxAnswerer {
         let (reply, rx) = oneshot::channel();
         *self.shared.pending.lock() =
             Some(Pending { seq, kind, choices, required, reply });
-        let id = QUESTION_ID_WRAPPER
-            .wrap(QuestionIdValue { shared: Arc::downgrade(&self.shared), seq });
-        self.emit(build(id));
+        let id = QuestionIdValue { shared: Arc::downgrade(&self.shared), seq };
+        self.emit(build(id.into()));
         rx.await.map_err(|_| Error::new(Cancelled))
     }
 }
@@ -781,7 +765,7 @@ pub(crate) fn start_ceremony<R: Rt>(
             ans.emit(EventV::Done(done));
         });
     }));
-    CEREMONY_WRAPPER.wrap(CeremonyValue { bind_id, shared, _cancel: Arc::new(cancel_tx) })
+    CeremonyValue { bind_id, shared, _cancel: Arc::new(cancel_tx) }.into()
 }
 
 // ── events (accessor) ────────────────────────────────────────────
@@ -856,7 +840,7 @@ impl<R: Rt> Apply<R> for Events {
         }
         if invocation == Invocation::Fired {
             let at = crate::sig::netidx_admin_events::index::c;
-            if let Some(c) = get_ceremony(&self.cached, at) {
+            if let Some(c) = self.cached.get::<CeremonyValue>(at) {
                 if self.bind_id != Some(c.bind_id) {
                     if let Some(old) = self.bind_id.take() {
                         ctx.unref_var(old, self.top_id);
@@ -898,13 +882,6 @@ impl<R: Rt> Apply<R> for Events {
 
 // ── answer ───────────────────────────────────────────────────────
 
-fn get_question_id(cached: &CachedVals, idx: usize) -> Option<QuestionIdValue> {
-    match cached.value(idx)? {
-        Value::Abstract(a) => a.downcast_ref::<QuestionIdValue>().cloned(),
-        _ => None,
-    }
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct AnswerEv;
 
@@ -915,7 +892,7 @@ impl<R: Rt> EvalCached<R> for AnswerEv {
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
         use crate::sig::netidx_admin_answer::index as i;
-        let qid = get_question_id(cached, i::id)?;
+        let qid = cached.get::<QuestionIdValue>(i::id)?;
         let a = cached.value(i::a)?;
         if std::env::var_os("GXDBG_ANSWER").is_some() {
             eprintln!("ANSWER seq={} a={a}", qid.seq);
@@ -994,10 +971,7 @@ mod test {
             panic!("not a question: {ev}")
         };
         let q = q.clone().cast_to::<QuestionV>().unwrap();
-        match q.id {
-            Value::Abstract(a) => a.downcast_ref::<QuestionIdValue>().cloned().unwrap(),
-            v => panic!("not a question id: {v}"),
-        }
+        QuestionIdValue::from_value(q.id).expect("a question id")
     }
 
     /// The full blocking round trip, no daemon required: ask parks on

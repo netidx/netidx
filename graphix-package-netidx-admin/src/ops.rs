@@ -15,7 +15,7 @@
 use crate::{
     FingerprintV, TargetValue, admin_err,
     ceremony::{self, BoxOp, Trigger},
-    get_target, rows_value,
+    rows_value,
 };
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
@@ -603,14 +603,6 @@ fn server_id(v: Option<&Value>) -> Result<AdminServerId> {
     Ok(AdminServerId(id.parse().map_err(|e| anyhow!("bad server id: {e}"))?))
 }
 
-/// The trailing `Target` arg of a ceremony.
-fn target_arg(v: Option<&Value>) -> Option<TargetValue> {
-    match v? {
-        Value::Abstract(a) => a.downcast_ref::<TargetValue>().cloned(),
-        _ => None,
-    }
-}
-
 fn opt_bool(v: Option<&Value>, default: bool) -> Result<bool> {
     match v {
         None | Some(Value::Null) => Ok(default),
@@ -716,7 +708,7 @@ impl<R: Rt, T: RemoteOp> Apply<R> for RemoteCeremony<T> {
         let Some(args) = self.trigger.tick(ctx, from, T::TARGET) else {
             return self.out.ride();
         };
-        let Some(target) = target_arg(args.value(T::TARGET)) else {
+        let Some(target) = args.get::<TargetValue>(T::TARGET) else {
             return self.out.ride();
         };
         let (conn, fp) = match target.remote() {
@@ -1210,7 +1202,7 @@ impl<R: Rt> Apply<R> for ChangePassword {
         let Some(args) = self.trigger.tick(ctx, from, a::t) else {
             return self.out.ride();
         };
-        let Some(target) = target_arg(args.value(a::t)) else {
+        let Some(target) = args.get::<TargetValue>(a::t) else {
             return self.out.ride();
         };
         let new_password = match opt_string(args.value(a::new_password)) {
@@ -1232,231 +1224,173 @@ impl<R: Rt> Apply<R> for ChangePassword {
 
 // ── plain target-based builtins ──────────────────────────────────
 
-macro_rules! target_op {
-    ($ty:ident, $sig:ident as $a:ident, $args:ty, $prepare:expr, $run:expr) => {
-        #[derive(Debug, Default)]
-        pub(crate) struct $ty;
-
-        unit_image_state!($ty);
-
-        impl EvalCachedAsync for $ty {
-            type Args = (TargetValue, $args);
-
-            const NAME: &str = crate::sig::$sig::NAME;
-
-            fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-                use crate::sig::$sig::index as $a;
-                let t = get_target(cached, $a::t)?;
-                let extra = ($prepare)(cached)?;
-                Some((t, extra))
-            }
-
-            fn eval((t, extra): Self::Args) -> impl Future<Output = Value> + Send {
-                async move {
-                    match ($run)(t, extra).await {
-                        Ok(v) => v,
-                        Err(e) => admin_err(e),
-                    }
-                }
-            }
-        }
-    };
+/// What a target op answers: its value, or its failure as the package's
+/// error.
+async fn answered(op: impl Future<Output = Result<Value>>) -> Value {
+    op.await.unwrap_or_else(admin_err)
 }
 
-target_op!(
-    ListResolverClustersEv,
-    netidx_admin_list_resolver_clusters as a,
-    (),
-    |_c: &CachedVals| Some(()),
-    |t: TargetValue, _: ()| async move {
-        let rows = ops::perms::list_resolver_clusters(&t.0).await?;
-        Ok::<_, anyhow::Error>(Value::from(rows))
-    }
-);
+#[builtin]
+pub(crate) async fn netidx_admin_list_resolver_clusters(t: TargetValue) -> Value {
+    answered(async { Ok(ops::perms::list_resolver_clusters(&t.0).await?.into()) }).await
+}
 
-target_op!(
-    ShowPermsEv,
-    netidx_admin_show_perms as a,
-    String,
-    |c: &CachedVals| c.get::<String>(a::at),
-    |t: TargetValue, at: String| async move {
-        let p = ops::perms::show_perms(&t.0, &at).await?;
-        Ok::<_, anyhow::Error>(perm_entries(&p))
-    }
-);
+#[builtin]
+pub(crate) async fn netidx_admin_show_perms(at: String, t: TargetValue) -> Value {
+    answered(async { Ok(perm_entries(&ops::perms::show_perms(&t.0, &at).await?)) }).await
+}
 
-target_op!(
-    SetPermEv,
-    netidx_admin_set_perm as a,
-    (String, String, String, String),
-    |c: &CachedVals| Some((
-        c.get::<String>(a::at)?,
-        c.get::<String>(a::path)?,
-        c.get::<String>(a::entity)?,
-        c.get::<String>(a::bits)?
-    )),
-    |t: TargetValue, (at, path, entity, bits): (String, String, String, String)| async move {
+#[builtin]
+pub(crate) async fn netidx_admin_set_perm(
+    at: String,
+    path: String,
+    entity: String,
+    bits: String,
+    t: TargetValue,
+) -> Value {
+    answered(async {
         let e = ops::perms::set_entry(&t.0, &at, &path, &entity, &bits).await?;
-        Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
-    }
-);
+        Ok(RecordedEditV::from(e).into())
+    })
+    .await
+}
 
-target_op!(
-    RemovePermEv,
-    netidx_admin_remove_perm as a,
-    (String, String, String),
-    |c: &CachedVals| Some((
-        c.get::<String>(a::at)?,
-        c.get::<String>(a::path)?,
-        c.get::<String>(a::entity)?
-    )),
-    |t: TargetValue, (at, path, entity): (String, String, String)| async move {
+#[builtin]
+pub(crate) async fn netidx_admin_remove_perm(
+    at: String,
+    path: String,
+    entity: String,
+    t: TargetValue,
+) -> Value {
+    answered(async {
         let e = ops::perms::remove_entry(&t.0, &at, &path, &entity).await?;
-        Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
-    }
-);
+        Ok(RecordedEditV::from(e).into())
+    })
+    .await
+}
 
-target_op!(
-    ShowIdMapEv,
-    netidx_admin_show_id_map as a,
-    (),
-    |_c: &CachedVals| Some(()),
-    |t: TargetValue, _: ()| async move {
-        let m = ops::id_map::show_id_map(&t.0).await?;
-        Ok::<_, anyhow::Error>(IdMapV::from(m).into())
-    }
-);
+#[builtin]
+pub(crate) async fn netidx_admin_show_id_map(t: TargetValue) -> Value {
+    answered(async { Ok(IdMapV::from(ops::id_map::show_id_map(&t.0).await?).into()) })
+        .await
+}
 
-target_op!(
-    IdMapAddGroupEv,
-    netidx_admin_id_map_add_group as a,
-    String,
-    |c: &CachedVals| c.get::<String>(a::name),
-    |t: TargetValue, name: String| async move {
-        let e = ops::id_map::add_group(&t.0, &name).await?;
-        Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
-    }
-);
+#[builtin]
+pub(crate) async fn netidx_admin_id_map_add_group(name: String, t: TargetValue) -> Value {
+    answered(async {
+        Ok(RecordedEditV::from(ops::id_map::add_group(&t.0, &name).await?).into())
+    })
+    .await
+}
 
-target_op!(
-    IdMapRemoveGroupEv,
-    netidx_admin_id_map_remove_group as a,
-    String,
-    |c: &CachedVals| c.get::<String>(a::name),
-    |t: TargetValue, name: String| async move {
-        let e = ops::id_map::remove_group(&t.0, &name).await?;
-        Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
-    }
-);
+#[builtin]
+pub(crate) async fn netidx_admin_id_map_remove_group(
+    name: String,
+    t: TargetValue,
+) -> Value {
+    answered(async {
+        Ok(RecordedEditV::from(ops::id_map::remove_group(&t.0, &name).await?).into())
+    })
+    .await
+}
 
-target_op!(
-    IdMapAddUserEv,
-    netidx_admin_id_map_add_user as a,
-    (Vec<String>, String, String),
-    |c: &CachedVals| {
-        let groups = string_list(c.value(a::groups)).ok()?;
-        Some((groups, c.get::<String>(a::san)?, c.get::<String>(a::primary_group)?))
-    },
-    |t: TargetValue, (groups, san, primary): (Vec<String>, String, String)| async move {
-        let e = ops::id_map::add_user(&t.0, &san, &primary, &groups).await?;
-        Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
-    }
-);
+#[builtin]
+pub(crate) async fn netidx_admin_id_map_add_user(
+    groups: Option<Vec<String>>,
+    san: String,
+    primary_group: String,
+    t: TargetValue,
+) -> Value {
+    answered(async {
+        let groups = groups.unwrap_or_default();
+        let e = ops::id_map::add_user(&t.0, &san, &primary_group, &groups).await?;
+        Ok(RecordedEditV::from(e).into())
+    })
+    .await
+}
 
-target_op!(
-    IdMapRemoveUserEv,
-    netidx_admin_id_map_remove_user as a,
-    String,
-    |c: &CachedVals| c.get::<String>(a::san),
-    |t: TargetValue, san: String| async move {
-        let e = ops::id_map::remove_user(&t.0, &san).await?;
-        Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
-    }
-);
+#[builtin]
+pub(crate) async fn netidx_admin_id_map_remove_user(
+    san: String,
+    t: TargetValue,
+) -> Value {
+    answered(async {
+        Ok(RecordedEditV::from(ops::id_map::remove_user(&t.0, &san).await?).into())
+    })
+    .await
+}
 
-target_op!(
-    IdMapAddMemberEv,
-    netidx_admin_id_map_add_member as a,
-    (String, String),
-    |c: &CachedVals| Some((c.get::<String>(a::san)?, c.get::<String>(a::group)?)),
-    |t: TargetValue, (san, group): (String, String)| async move {
+#[builtin]
+pub(crate) async fn netidx_admin_id_map_add_member(
+    san: String,
+    group: String,
+    t: TargetValue,
+) -> Value {
+    answered(async {
         let e = ops::id_map::add_member(&t.0, &san, &group).await?;
-        Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
-    }
-);
+        Ok(RecordedEditV::from(e).into())
+    })
+    .await
+}
 
-target_op!(
-    IdMapRemoveMemberEv,
-    netidx_admin_id_map_remove_member as a,
-    (String, String),
-    |c: &CachedVals| Some((c.get::<String>(a::san)?, c.get::<String>(a::group)?)),
-    |t: TargetValue, (san, group): (String, String)| async move {
+#[builtin]
+pub(crate) async fn netidx_admin_id_map_remove_member(
+    san: String,
+    group: String,
+    t: TargetValue,
+) -> Value {
+    answered(async {
         let e = ops::id_map::remove_member(&t.0, &san, &group).await?;
-        Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
-    }
-);
+        Ok(RecordedEditV::from(e).into())
+    })
+    .await
+}
 
-target_op!(
-    AddRoleAdminEv,
-    netidx_admin_add_role_admin as a,
-    (String, PolicyV),
-    |c: &CachedVals| Some((c.get::<String>(a::name)?, c.get::<PolicyV>(a::policy)?)),
-    |t: TargetValue, (name, policy): (String, PolicyV)| async move {
+#[builtin]
+pub(crate) async fn netidx_admin_add_role_admin(
+    name: String,
+    policy: PolicyV,
+    t: TargetValue,
+) -> Value {
+    answered(async {
         let policy = Policy::try_from(policy)?;
         let pw = ops::roster::add_role_admin(&t.0, &name, policy).await?;
-        Ok::<_, anyhow::Error>(Value::String(ArcStr::from(pw.as_str())))
-    }
-);
+        Ok(Value::String(ArcStr::from(pw.as_str())))
+    })
+    .await
+}
 
-target_op!(
-    ResetPasswordEv,
-    netidx_admin_reset_password as a,
-    String,
-    |c: &CachedVals| c.get::<String>(a::name),
-    |t: TargetValue, name: String| async move {
+#[builtin]
+pub(crate) async fn netidx_admin_reset_password(name: String, t: TargetValue) -> Value {
+    answered(async {
         let pw = ops::roster::reset_password(&t.0, &name).await?;
-        Ok::<_, anyhow::Error>(Value::String(ArcStr::from(pw.as_str())))
-    }
-);
+        Ok(Value::String(ArcStr::from(pw.as_str())))
+    })
+    .await
+}
 
-target_op!(
-    SetAdminPolicyEv,
-    netidx_admin_set_admin_policy as a,
-    (String, PolicyV),
-    |c: &CachedVals| Some((c.get::<String>(a::name)?, c.get::<PolicyV>(a::policy)?)),
-    |t: TargetValue, (name, policy): (String, PolicyV)| async move {
+#[builtin]
+pub(crate) async fn netidx_admin_set_admin_policy(
+    name: String,
+    policy: PolicyV,
+    t: TargetValue,
+) -> Value {
+    answered(async {
         let policy = Policy::try_from(policy)?;
         ops::roster::set_admin_policy(&t.0, &name, policy).await?;
-        Ok::<_, anyhow::Error>(Value::Null)
-    }
-);
+        Ok(Value::Null)
+    })
+    .await
+}
 
-target_op!(
-    RemoveAdminEv,
-    netidx_admin_remove_admin as a,
-    String,
-    |c: &CachedVals| c.get::<String>(a::name),
-    |t: TargetValue, name: String| async move {
+#[builtin]
+pub(crate) async fn netidx_admin_remove_admin(name: String, t: TargetValue) -> Value {
+    answered(async {
         ops::roster::remove_admin(&t.0, &name).await?;
-        Ok::<_, anyhow::Error>(Value::Null)
-    }
-);
-
-pub(crate) type ListResolverClusters = CachedArgsAsync<ListResolverClustersEv>;
-pub(crate) type ShowPerms = CachedArgsAsync<ShowPermsEv>;
-pub(crate) type SetPerm = CachedArgsAsync<SetPermEv>;
-pub(crate) type RemovePerm = CachedArgsAsync<RemovePermEv>;
-pub(crate) type ShowIdMap = CachedArgsAsync<ShowIdMapEv>;
-pub(crate) type IdMapAddGroup = CachedArgsAsync<IdMapAddGroupEv>;
-pub(crate) type IdMapRemoveGroup = CachedArgsAsync<IdMapRemoveGroupEv>;
-pub(crate) type IdMapAddUser = CachedArgsAsync<IdMapAddUserEv>;
-pub(crate) type IdMapRemoveUser = CachedArgsAsync<IdMapRemoveUserEv>;
-pub(crate) type IdMapAddMember = CachedArgsAsync<IdMapAddMemberEv>;
-pub(crate) type IdMapRemoveMember = CachedArgsAsync<IdMapRemoveMemberEv>;
-pub(crate) type AddRoleAdmin = CachedArgsAsync<AddRoleAdminEv>;
-pub(crate) type ResetPassword = CachedArgsAsync<ResetPasswordEv>;
-pub(crate) type SetAdminPolicy = CachedArgsAsync<SetAdminPolicyEv>;
-pub(crate) type RemoveAdmin = CachedArgsAsync<RemoveAdminEv>;
+        Ok(Value::Null)
+    })
+    .await
+}
 
 // ── discover ─────────────────────────────────────────────────────
 

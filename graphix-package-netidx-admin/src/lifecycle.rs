@@ -41,7 +41,7 @@ use netidx_admin::{
     uninstall::{self, Covers, KeepReason, UninstallInput, UninstallReport},
 };
 use netidx_derive::IntoValue;
-use netidx_value::{Abstract, FromValue, Value, abstract_type::AbstractWrapper};
+use netidx_value::{FromValue, Value};
 use parking_lot::Mutex;
 use std::{
     cmp::Ordering,
@@ -49,7 +49,7 @@ use std::{
     hash::{Hash, Hasher},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 // ── install ──────────────────────────────────────────────────────
@@ -360,13 +360,10 @@ impl Hash for StagedValue {
 
 graphix_package_core::impl_no_pack!(StagedValue);
 
-static STAGED_WRAPPER: LazyLock<AbstractWrapper<StagedValue>> = LazyLock::new(|| {
-    let id = uuid::Uuid::from_bytes([
-        0x2b, 0x7e, 0x9c, 0x41, 0x5d, 0x0a, 0x4f, 0x63, 0xb8, 0x1c, 0xe4, 0x27, 0x93,
-        0x5a, 0x70, 0x0e,
-    ]);
-    Abstract::register::<StagedValue>(id).expect("failed to register StagedValue")
-});
+graphix_package_core::abstract_wrapper!(
+    StagedValue,
+    static STAGED_WRAPPER = "netidx_admin::install::Staged"
+);
 
 #[derive(Debug, Clone, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -407,8 +404,8 @@ impl LocalOp for RestoreStageOp {
                         RestoreStagedV::ServiceThenFinish {
                             scope: scope.into(),
                             service: ServiceIntentV { name, for_user },
-                            staged: STAGED_WRAPPER
-                                .wrap(StagedValue(Arc::new(Mutex::new(Some(staged))))),
+                            staged: StagedValue(Arc::new(Mutex::new(Some(staged))))
+                                .into(),
                         }
                     }
                 }
@@ -428,11 +425,8 @@ impl LocalOp for RestoreFinishOp {
     const TRIGGER: usize = crate::sig::netidx_admin_restore_finish::index::staged;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let staged =
-            match args.value(crate::sig::netidx_admin_restore_finish::index::staged) {
-                Some(Value::Abstract(a)) => a.downcast_ref::<StagedValue>().cloned(),
-                _ => None,
-            }
+        let staged = args
+            .get::<StagedValue>(crate::sig::netidx_admin_restore_finish::index::staged)
             .context("a staged restore is required")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {

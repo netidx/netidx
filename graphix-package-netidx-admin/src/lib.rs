@@ -14,9 +14,7 @@ use graphix_compiler::{
     errf, expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_derive::builtin;
-use graphix_package_core::{
-    CachedArgsAsync, CachedVals, EvalCachedAsync, unit_image_state,
-};
+use graphix_package_core::CachedVals;
 use netidx_admin::{
     answer::Answerer as _,
     ops::{self as aops, AdminTarget},
@@ -27,7 +25,7 @@ use netidx_admin_proto::{
 };
 use netidx_core::pack::PackError;
 use netidx_derive::{FromValue, IntoValue};
-use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
+use netidx_value::{ValArray, Value};
 use std::{
     cmp::Ordering,
     fmt,
@@ -35,7 +33,7 @@ use std::{
     marker::PhantomData,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 // ── errors ───────────────────────────────────────────────────────
@@ -112,20 +110,10 @@ impl Hash for TargetValue {
 
 graphix_package_core::impl_no_pack!(TargetValue);
 
-static TARGET_WRAPPER: LazyLock<AbstractWrapper<TargetValue>> = LazyLock::new(|| {
-    let id = uuid::Uuid::from_bytes([
-        0x6e, 0x41, 0xd2, 0x0c, 0x8a, 0x5f, 0x4b, 0x11, 0x9d, 0x03, 0x77, 0x2e, 0xa9,
-        0x64, 0x1c, 0x55,
-    ]);
-    Abstract::register::<TargetValue>(id).expect("failed to register TargetValue")
-});
-
-pub(crate) fn get_target(cached: &CachedVals, idx: usize) -> Option<TargetValue> {
-    match cached.value(idx)? {
-        Value::Abstract(a) => a.downcast_ref::<TargetValue>().cloned(),
-        _ => None,
-    }
-}
+graphix_package_core::abstract_wrapper!(
+    TargetValue,
+    static TARGET_WRAPPER = "netidx_admin::Target"
+);
 
 // ── data model mirrors ───────────────────────────────────────────
 //
@@ -244,7 +232,7 @@ async fn netidx_admin_local(cfg_path: Option<ArcStr>, trigger: Value) -> Value {
             Err(e) => return admin_err(e),
         },
     };
-    TARGET_WRAPPER.wrap(TargetValue(Arc::new(AdminTarget::Local { cfg_path })))
+    TargetValue(Arc::new(AdminTarget::Local { cfg_path })).into()
 }
 
 #[cfg(not(unix))]
@@ -257,59 +245,25 @@ async fn netidx_admin_local(cfg_path: Option<ArcStr>, trigger: Value) -> Value {
     )
 }
 
-unit_image_state!(DriftEv, ListAdminsEv, LogoutEv);
-
 // ── drift (async) ────────────────────────────────────────────────
 
-#[derive(Debug, Default)]
-struct DriftEv;
-
-impl EvalCachedAsync for DriftEv {
-    type Args = TargetValue;
-
-    const NAME: &str = crate::sig::netidx_admin_drift::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_target(cached, crate::sig::netidx_admin_drift::index::t)
-    }
-
-    fn eval(t: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match aops::drift::drift(&t.0).await {
-                Ok(rows) => rows_value::<_, ServerDriftV>(rows),
-                Err(e) => admin_err(e),
-            }
-        }
+#[builtin]
+async fn netidx_admin_drift(t: TargetValue) -> Value {
+    match aops::drift::drift(&t.0).await {
+        Ok(rows) => rows_value::<_, ServerDriftV>(rows),
+        Err(e) => admin_err(e),
     }
 }
-
-type Drift = CachedArgsAsync<DriftEv>;
 
 // ── list_admins (async) ──────────────────────────────────────────
 
-#[derive(Debug, Default)]
-struct ListAdminsEv;
-
-impl EvalCachedAsync for ListAdminsEv {
-    type Args = TargetValue;
-
-    const NAME: &str = crate::sig::netidx_admin_list_admins::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_target(cached, crate::sig::netidx_admin_list_admins::index::t)
-    }
-
-    fn eval(t: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match aops::roster::list_admins(&t.0).await {
-                Ok(rows) => rows_value::<_, AdminInfoV>(rows),
-                Err(e) => admin_err(e),
-            }
-        }
+#[builtin]
+async fn netidx_admin_list_admins(t: TargetValue) -> Value {
+    match aops::roster::list_admins(&t.0).await {
+        Ok(rows) => rows_value::<_, AdminInfoV>(rows),
+        Err(e) => admin_err(e),
     }
 }
-
-type ListAdmins = CachedArgsAsync<ListAdminsEv>;
 
 // ── logout (async) ───────────────────────────────────────────────
 
@@ -321,42 +275,22 @@ enum LogoutOutcomeV {
     NotCached,
 }
 
-#[derive(Debug, Default)]
-struct LogoutEv;
-
-impl EvalCachedAsync for LogoutEv {
-    type Args = TargetValue;
-
-    const NAME: &str = crate::sig::netidx_admin_logout::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_target(cached, crate::sig::netidx_admin_logout::index::t)
-    }
-
-    fn eval(t: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let (_, fingerprint) = match t.remote() {
-                Ok(r) => r,
-                Err(e) => return admin_err(e),
-            };
-            match aops::logout(aops::LogoutSelection::Ca(fingerprint)).await {
-                Ok(out) => match out.into_iter().next().map(|l| l.outcome) {
-                    Some(aops::LogoutOutcome::Revoked) => LogoutOutcomeV::Revoked,
-                    Some(aops::LogoutOutcome::NotRevoked(why)) => {
-                        LogoutOutcomeV::NotRevoked(why)
-                    }
-                    Some(aops::LogoutOutcome::NotCached) | None => {
-                        LogoutOutcomeV::NotCached
-                    }
-                }
-                .into(),
-                Err(e) => admin_err(e),
-            }
+#[builtin]
+async fn netidx_admin_logout(t: TargetValue) -> Value {
+    let (_, fingerprint) = match t.remote() {
+        Ok(r) => r,
+        Err(e) => return admin_err(e),
+    };
+    match aops::logout(aops::LogoutSelection::Ca(fingerprint)).await {
+        Ok(out) => match out.into_iter().next().map(|l| l.outcome) {
+            Some(aops::LogoutOutcome::Revoked) => LogoutOutcomeV::Revoked,
+            Some(aops::LogoutOutcome::NotRevoked(why)) => LogoutOutcomeV::NotRevoked(why),
+            Some(aops::LogoutOutcome::NotCached) | None => LogoutOutcomeV::NotCached,
         }
+        .into(),
+        Err(e) => admin_err(e),
     }
 }
-
-type Logout = CachedArgsAsync<LogoutEv>;
 
 // ── parse_fingerprint (sync, pure) ───────────────────────────────
 
@@ -411,23 +345,19 @@ enum TargetInfoV {
 }
 
 #[builtin]
-fn netidx_admin_info(t: &Value) -> Option<Value> {
-    let Value::Abstract(a) = t else { return None };
-    let t = a.downcast_ref::<TargetValue>()?;
-    Some(
-        match &*t.0 {
-            #[cfg(unix)]
-            AdminTarget::Local { cfg_path } => {
-                TargetInfoV::Local { cfg_path: cfg_path.display().to_string() }
-            }
-            AdminTarget::Remote { session } => TargetInfoV::Remote {
-                server: session.server.to_string(),
-                admin: session.admin.clone(),
-                identity: (&session.identity).into(),
-            },
+fn netidx_admin_info(t: &TargetValue) -> Value {
+    match &*t.0 {
+        #[cfg(unix)]
+        AdminTarget::Local { cfg_path } => {
+            TargetInfoV::Local { cfg_path: cfg_path.display().to_string() }
         }
-        .into(),
-    )
+        AdminTarget::Remote { session } => TargetInfoV::Remote {
+            server: session.server.to_string(),
+            admin: session.admin.clone(),
+            identity: (&session.identity).into(),
+        },
+    }
+    .into()
 }
 
 // ── session ceremonies: connect, change_password_at ──────────────
@@ -573,8 +503,7 @@ impl SessionKind for ConnectKind {
                     Ok(None) => (),
                     Err(e) => return Err(e),
                 }
-                Ok(TARGET_WRAPPER
-                    .wrap(TargetValue(Arc::new(AdminTarget::Remote { session }))))
+                Ok(TargetValue(Arc::new(AdminTarget::Remote { session })).into())
             })
         }))
     }
@@ -632,9 +561,9 @@ type ChangePasswordAt = SessionCeremony<ChangePasswordAtKind>;
 graphix_derive::defpackage! {
     builtins => [
         netidx_admin_local,
-        Drift,
-        ListAdmins,
-        Logout,
+        netidx_admin_drift,
+        netidx_admin_list_admins,
+        netidx_admin_logout,
         netidx_admin_parse_fingerprint,
         netidx_admin_identicon,
         netidx_admin_info,
@@ -658,21 +587,21 @@ graphix_derive::defpackage! {
         ops::RemoveServer,
         ops::ReconcileCa,
         ops::ChangePassword,
-        ops::ListResolverClusters,
-        ops::ShowPerms,
-        ops::SetPerm,
-        ops::RemovePerm,
-        ops::ShowIdMap,
-        ops::IdMapAddGroup,
-        ops::IdMapRemoveGroup,
-        ops::IdMapAddUser,
-        ops::IdMapRemoveUser,
-        ops::IdMapAddMember,
-        ops::IdMapRemoveMember,
-        ops::AddRoleAdmin,
-        ops::ResetPassword,
-        ops::SetAdminPolicy,
-        ops::RemoveAdmin,
+        ops::netidx_admin_list_resolver_clusters,
+        ops::netidx_admin_show_perms,
+        ops::netidx_admin_set_perm,
+        ops::netidx_admin_remove_perm,
+        ops::netidx_admin_show_id_map,
+        ops::netidx_admin_id_map_add_group,
+        ops::netidx_admin_id_map_remove_group,
+        ops::netidx_admin_id_map_add_user,
+        ops::netidx_admin_id_map_remove_user,
+        ops::netidx_admin_id_map_add_member,
+        ops::netidx_admin_id_map_remove_member,
+        ops::netidx_admin_add_role_admin,
+        ops::netidx_admin_reset_password,
+        ops::netidx_admin_set_admin_policy,
+        ops::netidx_admin_remove_admin,
         ops::netidx_admin_discover,
         ops::netidx_admin_discover_domains,
         ops::IdentityAt,
