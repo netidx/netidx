@@ -7,11 +7,13 @@
 //! and presentation logic belongs in Graphix (the no-workarounds rule).
 
 use anyhow::{Context, Error, Result};
+use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::{
     Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
     errf, expr::ExprId, image::ImageBuf, typ::FnType,
 };
+use graphix_derive::builtin;
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, EvalCachedAsync, unit_image_state,
 };
@@ -25,9 +27,7 @@ use netidx_admin_proto::{
 };
 use netidx_core::pack::PackError;
 use netidx_derive::{FromValue, IntoValue};
-use netidx_value::{
-    Abstract, FromValue, ValArray, Value, abstract_type::AbstractWrapper,
-};
+use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
 use std::{
     cmp::Ordering,
     fmt,
@@ -230,55 +230,34 @@ pub(crate) fn rows_value<T, V: Into<Value> + From<T>>(rows: Vec<T>) -> Value {
 
 // ── local (async) ────────────────────────────────────────────────
 
-#[derive(Debug, Default)]
-struct LocalEv;
-
-impl EvalCachedAsync for LocalEv {
-    type Args = Option<PathBuf>;
-
-    const NAME: &str = "netidx_admin_local";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let cfg_path = match cached.value(0)? {
-            Value::String(s) => Some(PathBuf::from(s.as_str())),
-            Value::Null => None,
-            _ => return None,
-        };
-        cached.value(1)?;
-        Some(cfg_path)
-    }
-
-    #[cfg(unix)]
-    fn eval(cfg_path: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let cfg_path = match cfg_path {
-                Some(p) if p.is_file() => p,
-                Some(p) => {
-                    return errf!("Admin", "no admin server config at {}", p.display());
-                }
-                None => match netidx_admin::paths::discover_admin_server_config() {
-                    Ok(p) => p,
-                    Err(e) => return admin_err(e),
-                },
-            };
-            TARGET_WRAPPER.wrap(TargetValue(Arc::new(AdminTarget::Local { cfg_path })))
+#[cfg(unix)]
+#[builtin]
+async fn netidx_admin_local(cfg_path: Option<ArcStr>, trigger: Value) -> Value {
+    let _ = trigger;
+    let cfg_path = match cfg_path.map(|s| PathBuf::from(s.as_str())) {
+        Some(p) if p.is_file() => p,
+        Some(p) => {
+            return errf!("Admin", "no admin server config at {}", p.display());
         }
-    }
-
-    #[cfg(not(unix))]
-    fn eval(_cfg_path: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            errf!(
-                "Unsupported",
-                "the local admin server control socket is unix-only; use connect"
-            )
-        }
-    }
+        None => match netidx_admin::paths::discover_admin_server_config() {
+            Ok(p) => p,
+            Err(e) => return admin_err(e),
+        },
+    };
+    TARGET_WRAPPER.wrap(TargetValue(Arc::new(AdminTarget::Local { cfg_path })))
 }
 
-unit_image_state!(LocalEv, DriftEv, ListAdminsEv, LogoutEv);
+#[cfg(not(unix))]
+#[builtin]
+async fn netidx_admin_local(cfg_path: Option<ArcStr>, trigger: Value) -> Value {
+    let _ = (cfg_path, trigger);
+    errf!(
+        "Unsupported",
+        "the local admin server control socket is unix-only; use connect"
+    )
+}
 
-type Local = CachedArgsAsync<LocalEv>;
+unit_image_state!(DriftEv, ListAdminsEv, LogoutEv);
 
 // ── drift (async) ────────────────────────────────────────────────
 
@@ -288,10 +267,10 @@ struct DriftEv;
 impl EvalCachedAsync for DriftEv {
     type Args = TargetValue;
 
-    const NAME: &str = "netidx_admin_drift";
+    const NAME: &str = crate::sig::netidx_admin_drift::NAME;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_target(cached, 0)
+        get_target(cached, crate::sig::netidx_admin_drift::index::t)
     }
 
     fn eval(t: Self::Args) -> impl Future<Output = Value> + Send {
@@ -314,10 +293,10 @@ struct ListAdminsEv;
 impl EvalCachedAsync for ListAdminsEv {
     type Args = TargetValue;
 
-    const NAME: &str = "netidx_admin_list_admins";
+    const NAME: &str = crate::sig::netidx_admin_list_admins::NAME;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_target(cached, 0)
+        get_target(cached, crate::sig::netidx_admin_list_admins::index::t)
     }
 
     fn eval(t: Self::Args) -> impl Future<Output = Value> + Send {
@@ -348,10 +327,10 @@ struct LogoutEv;
 impl EvalCachedAsync for LogoutEv {
     type Args = TargetValue;
 
-    const NAME: &str = "netidx_admin_logout";
+    const NAME: &str = crate::sig::netidx_admin_logout::NAME;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_target(cached, 0)
+        get_target(cached, crate::sig::netidx_admin_logout::index::t)
     }
 
     fn eval(t: Self::Args) -> impl Future<Output = Value> + Send {
@@ -381,20 +360,13 @@ type Logout = CachedArgsAsync<LogoutEv>;
 
 // ── parse_fingerprint (sync, pure) ───────────────────────────────
 
-fn fc_parse_fingerprint(args: &[Value]) -> Option<Value> {
-    let Value::String(code) = &args[0] else { return None };
-    Some(match Fingerprint::parse_text(code) {
+#[builtin]
+fn netidx_admin_parse_fingerprint(code: &str) -> Value {
+    match Fingerprint::parse_text(code) {
         Ok(fp) => FingerprintV::from(&fp).into(),
         Err(e) => errf!("Admin", "{e:#}"),
-    })
+    }
 }
-
-graphix_package_core::fast_builtin!(
-    ParseFingerprint,
-    ParseFingerprintEv,
-    "netidx_admin_parse_fingerprint",
-    fc_parse_fingerprint
-);
 
 // ── identicon (sync, pure) ───────────────────────────────────────
 
@@ -413,9 +385,9 @@ struct IdenticonV {
     color: RgbV,
 }
 
-fn fc_identicon(args: &[Value]) -> Option<Value> {
-    let fp = FingerprintV::get(args[0].clone())?;
-    Some(match Fingerprint::parse_text(&fp.code) {
+#[builtin]
+fn netidx_admin_identicon(fp: FingerprintV) -> Value {
+    match Fingerprint::parse_text(&fp.code) {
         Ok(fp) => {
             let (r, g, b) = fp.identicon_color();
             IdenticonV {
@@ -425,15 +397,8 @@ fn fc_identicon(args: &[Value]) -> Option<Value> {
             .into()
         }
         Err(e) => errf!("Admin", "{e:#}"),
-    })
+    }
 }
-
-graphix_package_core::fast_builtin!(
-    Identicon,
-    IdenticonEv,
-    "netidx_admin_identicon",
-    fc_identicon
-);
 
 // ── info (sync, pure) ────────────────────────────────────────────
 
@@ -445,8 +410,9 @@ enum TargetInfoV {
     Remote { server: String, admin: String, identity: ceremony::CaIdentityV },
 }
 
-fn fc_info(args: &[Value]) -> Option<Value> {
-    let Value::Abstract(a) = &args[0] else { return None };
+#[builtin]
+fn netidx_admin_info(t: &Value) -> Option<Value> {
+    let Value::Abstract(a) = t else { return None };
     let t = a.downcast_ref::<TargetValue>()?;
     Some(
         match &*t.0 {
@@ -464,40 +430,34 @@ fn fc_info(args: &[Value]) -> Option<Value> {
     )
 }
 
-graphix_package_core::fast_builtin!(Info, InfoEv, "netidx_admin_info", fc_info);
-
 // ── session ceremonies: connect, change_password_at ──────────────
 
 /// What a session ceremony runs once its credentials are in hand.
 pub(crate) trait SessionKind: fmt::Debug + Send + Sync + 'static {
     const NAME: &str;
+    /// Where the builtin `NAME` takes `#admin`, `#password`, `#ca_dir`,
+    /// `#glyph` and `server`, among its arguments.
+    const ADMIN: usize;
+    const PASSWORD: usize;
+    const CA_DIR: usize;
+    const GLYPH: usize;
+    const SERVER: usize;
 
-    /// `extra` holds the kind's own labeled args — the ones between
-    /// `#glyph` and the positional `server`.
+    /// `args` holds every argument's value, the kind's own labeled args
+    /// among them.
     fn run(
         addr: SocketAddr,
         ca_dir: Option<PathBuf>,
         admin: Option<String>,
         password: Option<netidx_admin_proto::Secret>,
-        extra: Extra<'_>,
+        args: &CachedVals,
     ) -> Result<ceremony::BoxOp>;
 }
 
-/// A remote ceremony's own labeled args, the ones after its four common
-/// args and before `server`.
-pub(crate) struct Extra<'a>(&'a CachedVals);
-
-impl Extra<'_> {
-    fn value(&self, i: usize) -> Option<&Value> {
-        self.0.value(4 + i)
-    }
-}
-
-/// A ceremony that opens a session from scratch. The labeled args
-/// `#admin`, `#password`, `#ca_dir` and `#glyph` (the CA fingerprint
-/// already confirmed out of band — a matching identity is accepted
-/// without asking) come first, then the kind's own, then the positional
-/// `server`, the trigger.
+/// A ceremony that opens a session from scratch. It takes the labeled
+/// args `#admin`, `#password`, `#ca_dir` and `#glyph` (the CA
+/// fingerprint already confirmed out of band — a matching identity is
+/// accepted without asking), the kind's own, and `server`, the trigger.
 #[derive(Debug)]
 pub(crate) struct SessionCeremony<K: SessionKind> {
     trigger: ceremony::Trigger,
@@ -543,22 +503,22 @@ impl<R: Rt, K: SessionKind> Apply<R> for SessionCeremony<K> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let Some(args) = self.trigger.tick(ctx, from) else {
+        let Some(args) = self.trigger.tick(ctx, from, K::SERVER) else {
             return self.out.ride();
         };
         let started = (|| -> Result<Value> {
-            let server = args.value(args.len() - 1);
+            let server = args.value(K::SERVER);
             let addr: SocketAddr = ops::req_string(server, "server")?
                 .parse()
                 .context("bad server address")?;
             let op = K::run(
                 addr,
-                ops::opt_string(args.value(2))?.map(PathBuf::from),
-                ops::opt_string(args.value(0))?,
-                ops::opt_string(args.value(1))?.map(netidx_admin_proto::Secret),
-                Extra(args),
+                ops::opt_string(args.value(K::CA_DIR))?.map(PathBuf::from),
+                ops::opt_string(args.value(K::ADMIN))?,
+                ops::opt_string(args.value(K::PASSWORD))?.map(netidx_admin_proto::Secret),
+                args,
             )?;
-            let glyph = ops::opt_glyph(args.value(3))?;
+            let glyph = ops::opt_glyph(args.value(K::GLYPH))?;
             Ok(ceremony::start_ceremony(ctx, glyph, op))
         })();
         self.out.set(TagValue::fired(match started {
@@ -576,14 +536,19 @@ impl<R: Rt, K: SessionKind> Apply<R> for SessionCeremony<K> {
 pub(crate) struct ConnectKind;
 
 impl SessionKind for ConnectKind {
-    const NAME: &str = "netidx_admin_connect";
+    const NAME: &str = crate::sig::netidx_admin_connect::NAME;
+    const ADMIN: usize = crate::sig::netidx_admin_connect::index::admin;
+    const PASSWORD: usize = crate::sig::netidx_admin_connect::index::password;
+    const CA_DIR: usize = crate::sig::netidx_admin_connect::index::ca_dir;
+    const GLYPH: usize = crate::sig::netidx_admin_connect::index::glyph;
+    const SERVER: usize = crate::sig::netidx_admin_connect::index::server;
 
     fn run(
         addr: SocketAddr,
         ca_dir: Option<PathBuf>,
         admin: Option<String>,
         password: Option<netidx_admin_proto::Secret>,
-        _extra: Extra<'_>,
+        _args: &CachedVals,
     ) -> Result<ceremony::BoxOp> {
         Ok(Box::new(move |ans| {
             Box::pin(async move {
@@ -619,23 +584,29 @@ type Connect = SessionCeremony<ConnectKind>;
 
 /// Change an admin's password over a fresh password session — the
 /// route when `connect` is refused with `PasswordChangeRequired`, where
-/// no `Target` exists to hand `change_password`. The one labeled extra
-/// is `#new_password`.
+/// no `Target` exists to hand `change_password`. Its own labeled arg is
+/// `#new_password`.
 #[derive(Debug)]
 pub(crate) struct ChangePasswordAtKind;
 
 impl SessionKind for ChangePasswordAtKind {
-    const NAME: &str = "netidx_admin_change_password_at";
+    const NAME: &str = crate::sig::netidx_admin_change_password_at::NAME;
+    const ADMIN: usize = crate::sig::netidx_admin_change_password_at::index::admin;
+    const PASSWORD: usize = crate::sig::netidx_admin_change_password_at::index::password;
+    const CA_DIR: usize = crate::sig::netidx_admin_change_password_at::index::ca_dir;
+    const GLYPH: usize = crate::sig::netidx_admin_change_password_at::index::glyph;
+    const SERVER: usize = crate::sig::netidx_admin_change_password_at::index::server;
 
     fn run(
         addr: SocketAddr,
         ca_dir: Option<PathBuf>,
         admin: Option<String>,
         password: Option<netidx_admin_proto::Secret>,
-        extra: Extra<'_>,
+        args: &CachedVals,
     ) -> Result<ceremony::BoxOp> {
+        let at = crate::sig::netidx_admin_change_password_at::index::new_password;
         let new_password =
-            ops::opt_string(extra.value(0))?.map(netidx_admin_proto::Secret);
+            ops::opt_string(args.value(at))?.map(netidx_admin_proto::Secret);
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let session = aops::open_admin_password_session(
@@ -660,13 +631,13 @@ type ChangePasswordAt = SessionCeremony<ChangePasswordAtKind>;
 
 graphix_derive::defpackage! {
     builtins => [
-        Local,
+        netidx_admin_local,
         Drift,
         ListAdmins,
         Logout,
-        ParseFingerprint,
-        Identicon,
-        Info,
+        netidx_admin_parse_fingerprint,
+        netidx_admin_identicon,
+        netidx_admin_info,
         Connect,
         ChangePasswordAt,
         ceremony::Events,
@@ -702,31 +673,31 @@ graphix_derive::defpackage! {
         ops::ResetPassword,
         ops::SetAdminPolicy,
         ops::RemoveAdmin,
-        ops::Discover,
-        ops::DiscoverDomains,
+        ops::netidx_admin_discover,
+        ops::netidx_admin_discover_domains,
         ops::IdentityAt,
-        ops::LocalDomain,
-        local::Installs,
-        local::SyncCheck,
-        local::CaCredentials,
-        local::UnitsDir,
-        local::LocalResolverBase,
-        local::InstallableRoles,
-        local::ListUnits,
-        local::ControlUnits,
-        local::InstallUnit,
-        local::RemoveUnit,
-        local::UnitTemplate,
+        ops::netidx_admin_local_domain,
+        local::netidx_admin_installs,
+        local::netidx_admin_sync_check,
+        local::netidx_admin_ca_credentials,
+        local::netidx_admin_units_dir,
+        local::netidx_admin_local_resolver_base,
+        local::netidx_admin_installable_roles,
+        local::netidx_admin_list_units,
+        local::netidx_admin_control_units,
+        local::netidx_admin_install_unit,
+        local::netidx_admin_remove_unit,
+        local::netidx_admin_unit_template,
         lifecycle::Install,
         lifecycle::Join,
-        lifecycle::ParentCandidates,
+        lifecycle::netidx_admin_parent_candidates,
         lifecycle::AddParent,
         lifecycle::RestoreStage,
         lifecycle::RestoreFinish,
         lifecycle::Uninstall,
-        lifecycle::InstallService,
-        lifecycle::EscalateCommand,
-        lifecycle::VerifySystemService,
+        lifecycle::netidx_admin_install_service,
+        lifecycle::netidx_admin_escalate_command,
+        lifecycle::netidx_admin_verify_system_service,
         local::Renew,
         local::Update,
         local::Backup,

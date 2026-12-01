@@ -1,4 +1,4 @@
-let events = |c: Ceremony<'r>| -> Event<'r> 'netidx_admin_events;
+let events = 'netidx_admin_events;
 let started = |c: Result<Ceremony<'r>, AdminError>| -> Ceremony<'r> select c {
   error as _ => never(),
   c => c
@@ -24,4 +24,4 @@ let result = |c: Result<Ceremony<'r>, AdminError>| -> Result<'r, AdminError> any
   select c { error as e => e, _ => never() },
   select events(started(c)) { `Done(r) => r, _ => never() }
 );
-let answer = |id: QuestionId, a: Answer| -> [null, Error<`Admin(string)>] 'netidx_admin_answer
+let answer = 'netidx_admin_answer

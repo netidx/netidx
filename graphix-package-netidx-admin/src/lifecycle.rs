@@ -12,12 +12,11 @@ use crate::{
         InstallRoleV, LocalCeremony, LocalOp, ScopeV, bool_arg, opt_path, path_arg,
         role_arg, string_arg,
     },
-    ops::opt_string,
 };
 use anyhow::{Context, Result};
-use graphix_package_core::{
-    CachedArgsAsync, CachedVals, EvalCachedAsync, unit_image_state,
-};
+use arcstr::ArcStr;
+use graphix_derive::builtin;
+use graphix_package_core::CachedVals;
 use netidx_admin::{
     config_lock::ConfigDirLock,
     ops::delegation::{self, AddParentCompletion},
@@ -129,11 +128,13 @@ async fn install_mode(dry_run: bool) -> Result<InstallMode> {
 pub(crate) struct InstallOp;
 
 impl LocalOp for InstallOp {
-    const NAME: &'static str = "netidx_admin_install";
+    const NAME: &'static str = crate::sig::netidx_admin_install::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_install::index::trigger;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let role = role_arg(args.value(0)).context("role")?;
-        let dry_run = bool_arg(args.value(1), "dry_run")?;
+        use crate::sig::netidx_admin_install::index as a;
+        let role = role_arg(args.value(a::role)).context("role")?;
+        let dry_run = bool_arg(args.value(a::dry_run), "dry_run")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let common = InstallCommon {
@@ -190,10 +191,12 @@ pub(crate) type Install = LocalCeremony<InstallOp>;
 pub(crate) struct JoinOp;
 
 impl LocalOp for JoinOp {
-    const NAME: &'static str = "netidx_admin_join";
+    const NAME: &'static str = crate::sig::netidx_admin_join::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_join::index::trigger;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let dry_run = bool_arg(args.value(0), "dry_run")?;
+        let at = crate::sig::netidx_admin_join::index::dry_run;
+        let dry_run = bool_arg(args.value(at), "dry_run")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let input = WorkstationJoinInput {
@@ -220,46 +223,26 @@ struct ParentCandidateV {
     base: String,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct ParentCandidatesEv;
-
-impl EvalCachedAsync for ParentCandidatesEv {
-    type Args = PathBuf;
-
-    const NAME: &str = "netidx_admin_parent_candidates";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let root = PathBuf::from(cached.get::<String>(0)?);
-        cached.value(1)?;
-        Some(root)
-    }
-
-    fn eval(root: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match delegation::parent_candidates(&root).await {
-                Ok(cs) => crate::rows_value::<_, ParentCandidateV>(
-                    cs.into_iter()
-                        .map(|c| ParentCandidateV {
-                            admin: c.admin.to_string(),
-                            resolver: c.resolver.addr.to_string(),
-                            base: c.base,
-                        })
-                        .collect(),
-                ),
-                Err(e) => admin_err(e),
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_parent_candidates(
+    config_root: ArcStr,
+    trigger: Value,
+) -> Value {
+    let _ = trigger;
+    let root = PathBuf::from(config_root.as_str());
+    match delegation::parent_candidates(&root).await {
+        Ok(cs) => crate::rows_value::<_, ParentCandidateV>(
+            cs.into_iter()
+                .map(|c| ParentCandidateV {
+                    admin: c.admin.to_string(),
+                    resolver: c.resolver.addr.to_string(),
+                    base: c.base,
+                })
+                .collect(),
+        ),
+        Err(e) => admin_err(e),
     }
 }
-
-unit_image_state!(
-    ParentCandidatesEv,
-    InstallServiceEv,
-    EscalateCommandEv,
-    VerifySystemServiceEv
-);
-
-pub(crate) type ParentCandidates = CachedArgsAsync<ParentCandidatesEv>;
 
 #[derive(Debug, Clone, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -271,16 +254,18 @@ struct AddParentOutcomeV {
 pub(crate) struct AddParentOp;
 
 impl LocalOp for AddParentOp {
-    const NAME: &'static str = "netidx_admin_add_parent";
+    const NAME: &'static str = crate::sig::netidx_admin_add_parent::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_add_parent::index::trigger;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let root = path_arg(args.value(0), "config_root")?;
-        let parent = string_arg(args.value(1), "parent")?;
-        let resolvers = match args.value(2) {
+        use crate::sig::netidx_admin_add_parent::index as a;
+        let root = path_arg(args.value(a::config_root), "config_root")?;
+        let parent = string_arg(args.value(a::parent), "parent")?;
+        let resolvers = match args.value(a::resolvers) {
             None | Some(Value::Null) => None,
             Some(v) => Some(Vec::<String>::from_value(v.clone()).context("resolvers")?),
         };
-        let path = string_arg(args.value(3), "path")?;
+        let path = string_arg(args.value(a::path), "path")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let rpath = paths::discover_resolver_config()?;
@@ -401,10 +386,12 @@ enum RestoreStagedV {
 pub(crate) struct RestoreStageOp;
 
 impl LocalOp for RestoreStageOp {
-    const NAME: &'static str = "netidx_admin_restore_stage";
+    const NAME: &'static str = crate::sig::netidx_admin_restore_stage::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_restore_stage::index::trigger;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let bundle_dir = opt_path(args.value(0))?;
+        let at = crate::sig::netidx_admin_restore_stage::index::bundle;
+        let bundle_dir = opt_path(args.value(at))?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let input = RestoreInput { bundle: bundle_dir, ..Default::default() };
@@ -437,14 +424,16 @@ pub(crate) type RestoreStage = LocalCeremony<RestoreStageOp>;
 pub(crate) struct RestoreFinishOp;
 
 impl LocalOp for RestoreFinishOp {
-    const NAME: &'static str = "netidx_admin_restore_finish";
+    const NAME: &'static str = crate::sig::netidx_admin_restore_finish::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_restore_finish::index::staged;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let staged = match args.value(0) {
-            Some(Value::Abstract(a)) => a.downcast_ref::<StagedValue>().cloned(),
-            _ => None,
-        }
-        .context("a staged restore is required")?;
+        let staged =
+            match args.value(crate::sig::netidx_admin_restore_finish::index::staged) {
+                Some(Value::Abstract(a)) => a.downcast_ref::<StagedValue>().cloned(),
+                _ => None,
+            }
+            .context("a staged restore is required")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let staged = staged
@@ -518,12 +507,14 @@ enum UninstallOutcomeV {
 pub(crate) struct UninstallOp;
 
 impl LocalOp for UninstallOp {
-    const NAME: &'static str = "netidx_admin_uninstall";
+    const NAME: &'static str = crate::sig::netidx_admin_uninstall::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_uninstall::index::trigger;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let scope = ScopeV::from_value(args.value(0).cloned().context("scope")?)?;
-        let config_dir = path_arg(args.value(1), "config_dir")?;
-        let remove_ca = bool_arg(args.value(2), "remove_ca")?;
+        use crate::sig::netidx_admin_uninstall::index as a;
+        let scope = ScopeV::from_value(args.value(a::scope).cloned().context("scope")?)?;
+        let config_dir = path_arg(args.value(a::config_dir), "config_dir")?;
+        let remove_ca = bool_arg(args.value(a::remove_ca), "remove_ca")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let input = UninstallInput {
@@ -609,38 +600,25 @@ fn install_service(
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct InstallServiceEv;
-
-impl EvalCachedAsync for InstallServiceEv {
-    type Args = (ServiceScope, Option<String>, Option<String>);
-
-    const NAME: &str = "netidx_admin_install_service";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let scope = ScopeV::from_value(cached.value(0)?.clone()).ok()?;
-        let name = opt_string(cached.value(1)).ok()?;
-        let for_user = opt_string(cached.value(2)).ok()?;
-        cached.value(3)?;
-        Some((scope.into(), name, for_user))
-    }
-
-    fn eval((scope, name, for_user): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match tokio::task::spawn_blocking(move || {
-                install_service(scope, name, for_user)
-            })
-            .await
-            {
-                Ok(Ok(r)) => r.into(),
-                Ok(Err(e)) => admin_err(e),
-                Err(e) => admin_err(e.into()),
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_install_service(
+    scope: ScopeV,
+    name: Option<ArcStr>,
+    for_user: Option<ArcStr>,
+    trigger: Value,
+) -> Value {
+    let _ = trigger;
+    let scope = ServiceScope::from(scope);
+    let name = name.map(|s| s.to_string());
+    let for_user = for_user.map(|s| s.to_string());
+    match tokio::task::spawn_blocking(move || install_service(scope, name, for_user))
+        .await
+    {
+        Ok(Ok(r)) => r.into(),
+        Ok(Err(e)) => admin_err(e),
+        Err(e) => admin_err(e.into()),
     }
 }
-
-pub(crate) type InstallService = CachedArgsAsync<InstallServiceEv>;
 
 #[derive(Debug, Clone, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -649,67 +627,38 @@ struct CommandV {
     args: Vec<String>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct EscalateCommandEv;
-
-impl EvalCachedAsync for EscalateCommandEv {
-    type Args = Vec<String>;
-
-    const NAME: &str = "netidx_admin_escalate_command";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let args = cached.get::<Vec<String>>(0)?;
-        cached.value(1)?;
-        Some(args)
-    }
-
-    fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let built = privileged::current_exe()
-                .and_then(|exe| privileged::privileged_command(&exe, &args));
-            match built {
-                Ok((program, args)) => CommandV { program, args }.into(),
-                Err(e) => admin_err(e),
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_escalate_command(
+    args: Vec<String>,
+    trigger: Value,
+) -> Value {
+    let _ = trigger;
+    let built = privileged::current_exe()
+        .and_then(|exe| privileged::privileged_command(&exe, &args));
+    match built {
+        Ok((program, args)) => CommandV { program, args }.into(),
+        Err(e) => admin_err(e),
     }
 }
 
-pub(crate) type EscalateCommand = CachedArgsAsync<EscalateCommandEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct VerifySystemServiceEv;
-
-impl EvalCachedAsync for VerifySystemServiceEv {
-    type Args = (String, String, i64);
-
-    const NAME: &str = "netidx_admin_verify_system_service";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let name = cached.get::<String>(0)?;
-        let for_user = cached.get::<String>(1)?;
-        let code = cached.get::<i64>(2)?;
-        Some((name, for_user, code))
-    }
-
-    fn eval((name, for_user, code): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let ran = if code == 0 {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!("the privileged step exited with status {code}"))
-            };
-            match tokio::task::spawn_blocking(move || {
-                privileged::verify_system_service(&name, &for_user, ran)
-            })
-            .await
-            {
-                Ok(Ok(line)) => Value::from(line),
-                Ok(Err(e)) => admin_err(e),
-                Err(e) => admin_err(e.into()),
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_verify_system_service(
+    name: ArcStr,
+    for_user: ArcStr,
+    code: i64,
+) -> Value {
+    let ran = if code == 0 {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("the privileged step exited with status {code}"))
+    };
+    match tokio::task::spawn_blocking(move || {
+        privileged::verify_system_service(&name, &for_user, ran)
+    })
+    .await
+    {
+        Ok(Ok(line)) => Value::from(line),
+        Ok(Err(e)) => admin_err(e),
+        Err(e) => admin_err(e.into()),
     }
 }
-
-pub(crate) type VerifySystemService = CachedArgsAsync<VerifySystemServiceEv>;

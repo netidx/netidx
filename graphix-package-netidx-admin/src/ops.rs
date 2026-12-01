@@ -24,6 +24,7 @@ use graphix_compiler::{
     Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
     errf, expr::ExprId, image::ImageBuf, typ::FnType,
 };
+use graphix_derive::builtin;
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, EvalCachedAsync, unit_image_state,
 };
@@ -660,8 +661,8 @@ impl TargetValue {
 
 pub(crate) trait RemoteOp: Debug + Send + Sync + 'static {
     const NAME: &'static str;
-    /// How many leading config args precede the trailing target.
-    const NCFG: usize;
+    /// Where the builtin `NAME` takes its `Target`, the trigger.
+    const TARGET: usize;
     /// Build the ceremony's op from the latest config values. An error
     /// becomes the mint site's error value.
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp>;
@@ -712,10 +713,10 @@ impl<R: Rt, T: RemoteOp> Apply<R> for RemoteCeremony<T> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let Some(args) = self.trigger.tick(ctx, from) else {
+        let Some(args) = self.trigger.tick(ctx, from, T::TARGET) else {
             return self.out.ride();
         };
-        let Some(target) = target_arg(args.value(T::NCFG)) else {
+        let Some(target) = target_arg(args.value(T::TARGET)) else {
             return self.out.ride();
         };
         let (conn, fp) = match target.remote() {
@@ -739,8 +740,8 @@ impl<R: Rt, T: RemoteOp> Apply<R> for RemoteCeremony<T> {
 pub(crate) struct ListQueueOp;
 
 impl RemoteOp for ListQueueOp {
-    const NAME: &'static str = "netidx_admin_list_queue";
-    const NCFG: usize = 0;
+    const NAME: &'static str = crate::sig::netidx_admin_list_queue::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_list_queue::index::t;
 
     fn op(_cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
         Ok(Box::new(move |ans| {
@@ -763,13 +764,14 @@ impl RemoteOp for ListQueueOp {
 pub(crate) struct ApproveOp;
 
 impl RemoteOp for ApproveOp {
-    const NAME: &'static str = "netidx_admin_approve";
-    const NCFG: usize = 3;
+    const NAME: &'static str = crate::sig::netidx_admin_approve::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_approve::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let groups = string_list(cfg.value(0))?;
-        let no_id_map = opt_bool(cfg.value(1), false)?;
-        let code = req_string(cfg.value(2), "the request code")?;
+        use crate::sig::netidx_admin_approve::index as a;
+        let groups = string_list(cfg.value(a::groups))?;
+        let no_id_map = opt_bool(cfg.value(a::no_id_map), false)?;
+        let code = req_string(cfg.value(a::code), "the request code")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let out = ops::queue::approve(
@@ -793,8 +795,8 @@ impl RemoteOp for ApproveOp {
 pub(crate) struct ApproveRenewalsOp;
 
 impl RemoteOp for ApproveRenewalsOp {
-    const NAME: &'static str = "netidx_admin_approve_renewals";
-    const NCFG: usize = 0;
+    const NAME: &'static str = crate::sig::netidx_admin_approve_renewals::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_approve_renewals::index::t;
 
     fn op(_cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
         Ok(Box::new(move |ans| {
@@ -817,12 +819,13 @@ impl RemoteOp for ApproveRenewalsOp {
 pub(crate) struct DenyOp;
 
 impl RemoteOp for DenyOp {
-    const NAME: &'static str = "netidx_admin_deny";
-    const NCFG: usize = 2;
+    const NAME: &'static str = crate::sig::netidx_admin_deny::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_deny::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let reason = opt_string(cfg.value(0))?;
-        let code = req_string(cfg.value(1), "the request code")?;
+        use crate::sig::netidx_admin_deny::index as a;
+        let reason = opt_string(cfg.value(a::reason))?;
+        let code = req_string(cfg.value(a::code), "the request code")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let denied = ops::queue::deny(
@@ -845,12 +848,13 @@ impl RemoteOp for DenyOp {
 pub(crate) struct IssuedOp;
 
 impl RemoteOp for IssuedOp {
-    const NAME: &'static str = "netidx_admin_issued";
-    const NCFG: usize = 2;
+    const NAME: &'static str = crate::sig::netidx_admin_issued::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_issued::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let include_revoked = opt_bool(cfg.value(0), false)?;
-        let name_filter = opt_string(cfg.value(1))?;
+        use crate::sig::netidx_admin_issued::index as a;
+        let include_revoked = opt_bool(cfg.value(a::include_revoked), false)?;
+        let name_filter = opt_string(cfg.value(a::name_filter))?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let rows = ops::revoke::issued(
@@ -873,17 +877,20 @@ impl RemoteOp for IssuedOp {
 pub(crate) struct RevokeOp;
 
 impl RemoteOp for RevokeOp {
-    const NAME: &'static str = "netidx_admin_revoke";
-    const NCFG: usize = 3;
+    const NAME: &'static str = crate::sig::netidx_admin_revoke::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_revoke::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let glyph = match opt_string(cfg.value(0))? {
+        use crate::sig::netidx_admin_revoke::index as a;
+        let glyph = match opt_string(cfg.value(a::glyph))? {
             Some(g) => Some(Fingerprint::parse_text(&g)?),
             None => None,
         };
-        let reason = opt_string(cfg.value(1))?;
-        let selector =
-            ops::revoke::parse_selector(&req_string(cfg.value(2), "the selector")?);
+        let reason = opt_string(cfg.value(a::reason))?;
+        let selector = ops::revoke::parse_selector(&req_string(
+            cfg.value(a::selector),
+            "the selector",
+        )?);
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let out = ops::revoke::revoke(
@@ -907,8 +914,8 @@ impl RemoteOp for RevokeOp {
 pub(crate) struct ListPendingDelegationsOp;
 
 impl RemoteOp for ListPendingDelegationsOp {
-    const NAME: &'static str = "netidx_admin_list_pending_delegations";
-    const NCFG: usize = 0;
+    const NAME: &'static str = crate::sig::netidx_admin_list_pending_delegations::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_list_pending_delegations::index::t;
 
     fn op(_cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
         Ok(Box::new(move |ans| {
@@ -931,11 +938,12 @@ impl RemoteOp for ListPendingDelegationsOp {
 pub(crate) struct ApproveDelegationOp;
 
 impl RemoteOp for ApproveDelegationOp {
-    const NAME: &'static str = "netidx_admin_approve_delegation";
-    const NCFG: usize = 1;
+    const NAME: &'static str = crate::sig::netidx_admin_approve_delegation::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_approve_delegation::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let code = req_string(cfg.value(0), "the request code")?;
+        use crate::sig::netidx_admin_approve_delegation::index as a;
+        let code = req_string(cfg.value(a::code), "the request code")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let out = ops::delegation::approve_delegation(
@@ -957,12 +965,13 @@ impl RemoteOp for ApproveDelegationOp {
 pub(crate) struct DenyDelegationOp;
 
 impl RemoteOp for DenyDelegationOp {
-    const NAME: &'static str = "netidx_admin_deny_delegation";
-    const NCFG: usize = 2;
+    const NAME: &'static str = crate::sig::netidx_admin_deny_delegation::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_deny_delegation::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let reason = opt_string(cfg.value(0))?;
-        let code = req_string(cfg.value(1), "the request code")?;
+        use crate::sig::netidx_admin_deny_delegation::index as a;
+        let reason = opt_string(cfg.value(a::reason))?;
+        let code = req_string(cfg.value(a::code), "the request code")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let out = ops::delegation::deny_delegation(
@@ -985,8 +994,8 @@ impl RemoteOp for DenyDelegationOp {
 pub(crate) struct ListServersOp;
 
 impl RemoteOp for ListServersOp {
-    const NAME: &'static str = "netidx_admin_list_servers";
-    const NCFG: usize = 0;
+    const NAME: &'static str = crate::sig::netidx_admin_list_servers::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_list_servers::index::t;
 
     fn op(_cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
         Ok(Box::new(move |ans| {
@@ -1003,11 +1012,11 @@ impl RemoteOp for ListServersOp {
 pub(crate) struct RemoveServerOp;
 
 impl RemoteOp for RemoveServerOp {
-    const NAME: &'static str = "netidx_admin_remove_server";
-    const NCFG: usize = 1;
+    const NAME: &'static str = crate::sig::netidx_admin_remove_server::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_remove_server::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let id = server_id(cfg.value(0))?;
+        let id = server_id(cfg.value(crate::sig::netidx_admin_remove_server::index::id))?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let out = ops::servers::remove_server(
@@ -1029,8 +1038,8 @@ impl RemoteOp for RemoveServerOp {
 pub(crate) struct ListServiceServersOp;
 
 impl RemoteOp for ListServiceServersOp {
-    const NAME: &'static str = "netidx_admin_list_service_servers";
-    const NCFG: usize = 0;
+    const NAME: &'static str = crate::sig::netidx_admin_list_service_servers::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_list_service_servers::index::t;
 
     fn op(_cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
         Ok(Box::new(move |ans| {
@@ -1047,13 +1056,15 @@ impl RemoteOp for ListServiceServersOp {
 pub(crate) struct ServiceControlOp;
 
 impl RemoteOp for ServiceControlOp {
-    const NAME: &'static str = "netidx_admin_service_control";
-    const NCFG: usize = 3;
+    const NAME: &'static str = crate::sig::netidx_admin_service_control::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_service_control::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let units = string_list(cfg.value(0))?;
-        let op = ServiceOpV::from_value(cfg.value(1).cloned().unwrap_or(Value::Null))?;
-        let server = server_id(cfg.value(2))?;
+        use crate::sig::netidx_admin_service_control::index as a;
+        let units = string_list(cfg.value(a::units))?;
+        let op =
+            ServiceOpV::from_value(cfg.value(a::op).cloned().unwrap_or(Value::Null))?;
+        let server = server_id(cfg.value(a::server))?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let units = ops::service::control_remote(
@@ -1077,13 +1088,14 @@ impl RemoteOp for ServiceControlOp {
 pub(crate) struct SetReadGateOp;
 
 impl RemoteOp for SetReadGateOp {
-    const NAME: &'static str = "netidx_admin_set_read_gate";
-    const NCFG: usize = 2;
+    const NAME: &'static str = crate::sig::netidx_admin_set_read_gate::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_set_read_gate::index::t;
 
     fn op(cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
-        let server = server_id(cfg.value(0))?;
+        use crate::sig::netidx_admin_set_read_gate::index as a;
+        let server = server_id(cfg.value(a::server))?;
         let gate =
-            GateRequestV::from_value(cfg.value(1).cloned().unwrap_or(Value::Null))?;
+            GateRequestV::from_value(cfg.value(a::gate).cloned().unwrap_or(Value::Null))?;
         let gate = ReadGate::try_from(gate)?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
@@ -1107,8 +1119,8 @@ impl RemoteOp for SetReadGateOp {
 pub(crate) struct ReconcileCaOp;
 
 impl RemoteOp for ReconcileCaOp {
-    const NAME: &'static str = "netidx_admin_reconcile_ca";
-    const NCFG: usize = 0;
+    const NAME: &'static str = crate::sig::netidx_admin_reconcile_ca::NAME;
+    const TARGET: usize = crate::sig::netidx_admin_reconcile_ca::index::t;
 
     fn op(_cfg: &CachedVals, conn: ConnInfo) -> Result<BoxOp> {
         Ok(Box::new(move |ans| {
@@ -1160,7 +1172,7 @@ pub(crate) struct ChangePassword {
 
 impl<R: Rt> BuiltIn<R> for ChangePassword {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "netidx_admin_change_password";
+    const NAME: &str = crate::sig::netidx_admin_change_password::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -1194,13 +1206,14 @@ impl<R: Rt> Apply<R> for ChangePassword {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let Some(args) = self.trigger.tick(ctx, from) else {
+        use crate::sig::netidx_admin_change_password::index as a;
+        let Some(args) = self.trigger.tick(ctx, from, a::t) else {
             return self.out.ride();
         };
-        let Some(target) = target_arg(args.value(1)) else {
+        let Some(target) = target_arg(args.value(a::t)) else {
             return self.out.ride();
         };
-        let new_password = match opt_string(args.value(0)) {
+        let new_password = match opt_string(args.value(a::new_password)) {
             Ok(p) => p.map(Secret),
             Err(e) => return self.out.set(TagValue::fired(errf!("Admin", "{e:#}"))),
         };
@@ -1220,7 +1233,7 @@ impl<R: Rt> Apply<R> for ChangePassword {
 // ── plain target-based builtins ──────────────────────────────────
 
 macro_rules! target_op {
-    ($ty:ident, $name:literal, $args:ty, $prepare:expr, $run:expr) => {
+    ($ty:ident, $sig:ident as $a:ident, $args:ty, $prepare:expr, $run:expr) => {
         #[derive(Debug, Default)]
         pub(crate) struct $ty;
 
@@ -1229,10 +1242,11 @@ macro_rules! target_op {
         impl EvalCachedAsync for $ty {
             type Args = (TargetValue, $args);
 
-            const NAME: &str = $name;
+            const NAME: &str = crate::sig::$sig::NAME;
 
             fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-                let t = get_target(cached, cached.len() - 1)?;
+                use crate::sig::$sig::index as $a;
+                let t = get_target(cached, $a::t)?;
                 let extra = ($prepare)(cached)?;
                 Some((t, extra))
             }
@@ -1251,7 +1265,7 @@ macro_rules! target_op {
 
 target_op!(
     ListResolverClustersEv,
-    "netidx_admin_list_resolver_clusters",
+    netidx_admin_list_resolver_clusters as a,
     (),
     |_c: &CachedVals| Some(()),
     |t: TargetValue, _: ()| async move {
@@ -1262,9 +1276,9 @@ target_op!(
 
 target_op!(
     ShowPermsEv,
-    "netidx_admin_show_perms",
+    netidx_admin_show_perms as a,
     String,
-    |c: &CachedVals| c.get::<String>(0),
+    |c: &CachedVals| c.get::<String>(a::at),
     |t: TargetValue, at: String| async move {
         let p = ops::perms::show_perms(&t.0, &at).await?;
         Ok::<_, anyhow::Error>(perm_entries(&p))
@@ -1273,13 +1287,13 @@ target_op!(
 
 target_op!(
     SetPermEv,
-    "netidx_admin_set_perm",
+    netidx_admin_set_perm as a,
     (String, String, String, String),
     |c: &CachedVals| Some((
-        c.get::<String>(0)?,
-        c.get::<String>(1)?,
-        c.get::<String>(2)?,
-        c.get::<String>(3)?
+        c.get::<String>(a::at)?,
+        c.get::<String>(a::path)?,
+        c.get::<String>(a::entity)?,
+        c.get::<String>(a::bits)?
     )),
     |t: TargetValue, (at, path, entity, bits): (String, String, String, String)| async move {
         let e = ops::perms::set_entry(&t.0, &at, &path, &entity, &bits).await?;
@@ -1289,12 +1303,12 @@ target_op!(
 
 target_op!(
     RemovePermEv,
-    "netidx_admin_remove_perm",
+    netidx_admin_remove_perm as a,
     (String, String, String),
     |c: &CachedVals| Some((
-        c.get::<String>(0)?,
-        c.get::<String>(1)?,
-        c.get::<String>(2)?
+        c.get::<String>(a::at)?,
+        c.get::<String>(a::path)?,
+        c.get::<String>(a::entity)?
     )),
     |t: TargetValue, (at, path, entity): (String, String, String)| async move {
         let e = ops::perms::remove_entry(&t.0, &at, &path, &entity).await?;
@@ -1304,7 +1318,7 @@ target_op!(
 
 target_op!(
     ShowIdMapEv,
-    "netidx_admin_show_id_map",
+    netidx_admin_show_id_map as a,
     (),
     |_c: &CachedVals| Some(()),
     |t: TargetValue, _: ()| async move {
@@ -1315,9 +1329,9 @@ target_op!(
 
 target_op!(
     IdMapAddGroupEv,
-    "netidx_admin_id_map_add_group",
+    netidx_admin_id_map_add_group as a,
     String,
-    |c: &CachedVals| c.get::<String>(0),
+    |c: &CachedVals| c.get::<String>(a::name),
     |t: TargetValue, name: String| async move {
         let e = ops::id_map::add_group(&t.0, &name).await?;
         Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
@@ -1326,9 +1340,9 @@ target_op!(
 
 target_op!(
     IdMapRemoveGroupEv,
-    "netidx_admin_id_map_remove_group",
+    netidx_admin_id_map_remove_group as a,
     String,
-    |c: &CachedVals| c.get::<String>(0),
+    |c: &CachedVals| c.get::<String>(a::name),
     |t: TargetValue, name: String| async move {
         let e = ops::id_map::remove_group(&t.0, &name).await?;
         Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
@@ -1337,11 +1351,11 @@ target_op!(
 
 target_op!(
     IdMapAddUserEv,
-    "netidx_admin_id_map_add_user",
+    netidx_admin_id_map_add_user as a,
     (Vec<String>, String, String),
     |c: &CachedVals| {
-        let groups = string_list(c.value(0)).ok()?;
-        Some((groups, c.get::<String>(1)?, c.get::<String>(2)?))
+        let groups = string_list(c.value(a::groups)).ok()?;
+        Some((groups, c.get::<String>(a::san)?, c.get::<String>(a::primary_group)?))
     },
     |t: TargetValue, (groups, san, primary): (Vec<String>, String, String)| async move {
         let e = ops::id_map::add_user(&t.0, &san, &primary, &groups).await?;
@@ -1351,9 +1365,9 @@ target_op!(
 
 target_op!(
     IdMapRemoveUserEv,
-    "netidx_admin_id_map_remove_user",
+    netidx_admin_id_map_remove_user as a,
     String,
-    |c: &CachedVals| c.get::<String>(0),
+    |c: &CachedVals| c.get::<String>(a::san),
     |t: TargetValue, san: String| async move {
         let e = ops::id_map::remove_user(&t.0, &san).await?;
         Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
@@ -1362,9 +1376,9 @@ target_op!(
 
 target_op!(
     IdMapAddMemberEv,
-    "netidx_admin_id_map_add_member",
+    netidx_admin_id_map_add_member as a,
     (String, String),
-    |c: &CachedVals| Some((c.get::<String>(0)?, c.get::<String>(1)?)),
+    |c: &CachedVals| Some((c.get::<String>(a::san)?, c.get::<String>(a::group)?)),
     |t: TargetValue, (san, group): (String, String)| async move {
         let e = ops::id_map::add_member(&t.0, &san, &group).await?;
         Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
@@ -1373,9 +1387,9 @@ target_op!(
 
 target_op!(
     IdMapRemoveMemberEv,
-    "netidx_admin_id_map_remove_member",
+    netidx_admin_id_map_remove_member as a,
     (String, String),
-    |c: &CachedVals| Some((c.get::<String>(0)?, c.get::<String>(1)?)),
+    |c: &CachedVals| Some((c.get::<String>(a::san)?, c.get::<String>(a::group)?)),
     |t: TargetValue, (san, group): (String, String)| async move {
         let e = ops::id_map::remove_member(&t.0, &san, &group).await?;
         Ok::<_, anyhow::Error>(RecordedEditV::from(e).into())
@@ -1384,9 +1398,9 @@ target_op!(
 
 target_op!(
     AddRoleAdminEv,
-    "netidx_admin_add_role_admin",
+    netidx_admin_add_role_admin as a,
     (String, PolicyV),
-    |c: &CachedVals| Some((c.get::<String>(0)?, c.get::<PolicyV>(1)?)),
+    |c: &CachedVals| Some((c.get::<String>(a::name)?, c.get::<PolicyV>(a::policy)?)),
     |t: TargetValue, (name, policy): (String, PolicyV)| async move {
         let policy = Policy::try_from(policy)?;
         let pw = ops::roster::add_role_admin(&t.0, &name, policy).await?;
@@ -1396,9 +1410,9 @@ target_op!(
 
 target_op!(
     ResetPasswordEv,
-    "netidx_admin_reset_password",
+    netidx_admin_reset_password as a,
     String,
-    |c: &CachedVals| c.get::<String>(0),
+    |c: &CachedVals| c.get::<String>(a::name),
     |t: TargetValue, name: String| async move {
         let pw = ops::roster::reset_password(&t.0, &name).await?;
         Ok::<_, anyhow::Error>(Value::String(ArcStr::from(pw.as_str())))
@@ -1407,9 +1421,9 @@ target_op!(
 
 target_op!(
     SetAdminPolicyEv,
-    "netidx_admin_set_admin_policy",
+    netidx_admin_set_admin_policy as a,
     (String, PolicyV),
-    |c: &CachedVals| Some((c.get::<String>(0)?, c.get::<PolicyV>(1)?)),
+    |c: &CachedVals| Some((c.get::<String>(a::name)?, c.get::<PolicyV>(a::policy)?)),
     |t: TargetValue, (name, policy): (String, PolicyV)| async move {
         let policy = Policy::try_from(policy)?;
         ops::roster::set_admin_policy(&t.0, &name, policy).await?;
@@ -1419,9 +1433,9 @@ target_op!(
 
 target_op!(
     RemoveAdminEv,
-    "netidx_admin_remove_admin",
+    netidx_admin_remove_admin as a,
     String,
-    |c: &CachedVals| c.get::<String>(0),
+    |c: &CachedVals| c.get::<String>(a::name),
     |t: TargetValue, name: String| async move {
         ops::roster::remove_admin(&t.0, &name).await?;
         Ok::<_, anyhow::Error>(Value::Null)
@@ -1446,37 +1460,19 @@ pub(crate) type RemoveAdmin = CachedArgsAsync<RemoveAdminEv>;
 
 // ── discover ─────────────────────────────────────────────────────
 
-#[derive(Debug, Default)]
-pub(crate) struct DiscoverEv;
-
-impl EvalCachedAsync for DiscoverEv {
-    type Args = Duration;
-
-    const NAME: &str = "netidx_admin_discover";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let timeout = match cached.value(0)? {
-            Value::Null => Duration::from_secs(2),
-            Value::Duration(d) => **d,
-            _ => return None,
-        };
-        cached.value(1)?;
-        Some(timeout)
-    }
-
-    fn eval(timeout: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match discovery::browse(timeout).await {
-                Ok(rows) => rows_value::<_, DiscoveredV>(rows),
-                Err(e) => admin_err(e),
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_discover(
+    timeout: Option<Duration>,
+    trigger: Value,
+) -> Value {
+    let _ = trigger;
+    match discovery::browse(timeout.unwrap_or(Duration::from_secs(2))).await {
+        Ok(rows) => rows_value::<_, DiscoveredV>(rows),
+        Err(e) => admin_err(e),
     }
 }
 
-unit_image_state!(DiscoverEv, DiscoverDomainsEv, IdentityAtEv, LocalDomainEv);
-
-pub(crate) type Discover = CachedArgsAsync<DiscoverEv>;
+unit_image_state!(IdentityAtEv);
 
 // ── verified discovery, identity fetch, this host's domain ───────
 
@@ -1504,44 +1500,31 @@ fn opt_timeout(v: Option<&Value>, default: Duration) -> Option<Duration> {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct DiscoverDomainsEv;
-
-impl EvalCachedAsync for DiscoverDomainsEv {
-    type Args = Duration;
-
-    const NAME: &str = "netidx_admin_discover_domains";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let timeout = opt_timeout(cached.value(0), discovery::DISCOVERY_TIMEOUT)?;
-        cached.value(1)?;
-        Some(timeout)
-    }
-
-    fn eval(timeout: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let reports = enroll::discover_admin_domains(
-                timeout,
-                netidx_admin_proto::NodeKind::Client,
-                None,
-            )
-            .await;
-            let diagnosis = enroll::discovery_diagnosis(&reports).unwrap_or_default();
-            let domains = reports
-                .into_iter()
-                .map(|r| DomainReportV {
-                    domain: r.domain,
-                    servers: r.admin_servers.iter().map(|a| a.to_string()).collect(),
-                    identity: r.identity.as_ref().ok().map(ceremony::CaIdentityV::from),
-                    error: r.identity.err(),
-                })
-                .collect();
-            DiscoveryV { domains, diagnosis }.into()
-        }
-    }
+#[builtin]
+pub(crate) async fn netidx_admin_discover_domains(
+    timeout: Option<Duration>,
+    trigger: Value,
+) -> Value {
+    let _ = trigger;
+    let timeout = timeout.unwrap_or(discovery::DISCOVERY_TIMEOUT);
+    let reports = enroll::discover_admin_domains(
+        timeout,
+        netidx_admin_proto::NodeKind::Client,
+        None,
+    )
+    .await;
+    let diagnosis = enroll::discovery_diagnosis(&reports).unwrap_or_default();
+    let domains = reports
+        .into_iter()
+        .map(|r| DomainReportV {
+            domain: r.domain,
+            servers: r.admin_servers.iter().map(|a| a.to_string()).collect(),
+            identity: r.identity.as_ref().ok().map(ceremony::CaIdentityV::from),
+            error: r.identity.err(),
+        })
+        .collect();
+    DiscoveryV { domains, diagnosis }.into()
 }
-
-pub(crate) type DiscoverDomains = CachedArgsAsync<DiscoverDomainsEv>;
 
 /// How long one identity fetch may take before the address counts as
 /// unreachable — a down or firewalled server must not stall a screen.
@@ -1553,11 +1536,12 @@ pub(crate) struct IdentityAtEv;
 impl EvalCachedAsync for IdentityAtEv {
     type Args = (Duration, SocketAddr);
 
-    const NAME: &str = "netidx_admin_identity_at";
+    const NAME: &str = crate::sig::netidx_admin_identity_at::NAME;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let timeout = opt_timeout(cached.value(0), IDENTITY_TIMEOUT)?;
-        let addr = cached.get::<String>(1)?.parse().ok()?;
+        use crate::sig::netidx_admin_identity_at::index as a;
+        let timeout = opt_timeout(cached.value(a::timeout), IDENTITY_TIMEOUT)?;
+        let addr = cached.get::<String>(a::server)?.parse().ok()?;
         Some((timeout, addr))
     }
 
@@ -1587,36 +1571,18 @@ struct LocalDomainV {
     addr: Option<String>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct LocalDomainEv;
-
-impl EvalCachedAsync for LocalDomainEv {
-    type Args = ();
-
-    const NAME: &str = "netidx_admin_local_domain";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.value(0)?;
-        Some(())
+#[builtin]
+pub(crate) async fn netidx_admin_local_domain(trigger: Value) -> Value {
+    let _ = trigger;
+    let record =
+        paths::discover_install_record().ok().and_then(|p| InstallRecord::load(&p).ok());
+    let Some(record) = record else { return Value::Null };
+    let Some(net) = record.admin_domain else { return Value::Null };
+    let addr = ops::local_admin_server_listen().or(record.admin_servers.first().copied());
+    LocalDomainV {
+        domain: net.domain,
+        fingerprint: net.ca_fingerprint,
+        addr: addr.map(|a| a.to_string()),
     }
-
-    fn eval(_: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let record = paths::discover_install_record()
-                .ok()
-                .and_then(|p| InstallRecord::load(&p).ok());
-            let Some(record) = record else { return Value::Null };
-            let Some(net) = record.admin_domain else { return Value::Null };
-            let addr = ops::local_admin_server_listen()
-                .or(record.admin_servers.first().copied());
-            LocalDomainV {
-                domain: net.domain,
-                fingerprint: net.ca_fingerprint,
-                addr: addr.map(|a| a.to_string()),
-            }
-            .into()
-        }
-    }
+    .into()
 }
-
-pub(crate) type LocalDomain = CachedArgsAsync<LocalDomainEv>;

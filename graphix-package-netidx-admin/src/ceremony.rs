@@ -708,10 +708,10 @@ async fn forward(
 /// Wire up a ceremony: the event channel, the parked op (spawned on
 /// first observation), and the cancel guard. Returns the wrapped
 /// `Ceremony` value.
-/// The argument discipline every ceremony builtin shares: the trailing
-/// positional is the trigger, and a start waits for every argument to
-/// be present — a trigger that fires while another argument is still
-/// undelivered (or bottom) starts the ceremony when that one arrives.
+/// The argument discipline every ceremony builtin shares: one argument
+/// is the trigger, and a start waits for every argument to be present —
+/// a trigger that fires while another argument is still undelivered (or
+/// bottom) starts the ceremony when that one arrives.
 #[derive(Debug)]
 pub(crate) struct Trigger {
     args: CachedVals,
@@ -734,16 +734,17 @@ impl Trigger {
         Ok(Trigger { args, pending })
     }
 
-    /// Update the argument slots; `Some` when the ceremony starts this
-    /// cycle, holding every argument's value.
+    /// Update the argument slots, `trigger` the trigger's position;
+    /// `Some` when the ceremony starts this cycle, holding every
+    /// argument's value.
     pub(crate) fn tick<R: Rt>(
         &mut self,
         ctx: &mut ExecCtx<'_, R>,
         from: &mut [Node<R>],
+        trigger: usize,
     ) -> Option<&CachedVals> {
         self.args.update_full(ctx, from);
-        let last = from.len() - 1;
-        self.pending |= self.args.tag(last).is_some_and(|t| t.is_fired());
+        self.pending |= self.args.tag(trigger).is_some_and(|t| t.is_fired());
         if self.pending && !self.args.any_bottom() {
             self.pending = false;
             Some(&self.args)
@@ -797,7 +798,7 @@ pub(crate) struct Events {
 
 impl<R: Rt> BuiltIn<R> for Events {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "netidx_admin_events";
+    const NAME: &str = crate::sig::netidx_admin_events::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -854,7 +855,8 @@ impl<R: Rt> Apply<R> for Events {
             return self.out.set_bottom(fresh);
         }
         if invocation == Invocation::Fired {
-            if let Some(c) = get_ceremony(&self.cached, 0) {
+            let at = crate::sig::netidx_admin_events::index::c;
+            if let Some(c) = get_ceremony(&self.cached, at) {
                 if self.bind_id != Some(c.bind_id) {
                     if let Some(old) = self.bind_id.take() {
                         ctx.unref_var(old, self.top_id);
@@ -908,12 +910,13 @@ pub(crate) struct AnswerEv;
 
 impl<R: Rt> EvalCached<R> for AnswerEv {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "netidx_admin_answer";
+    const NAME: &str = crate::sig::netidx_admin_answer::NAME;
     const ORDERED: bool = true;
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        let qid = get_question_id(cached, 0)?;
-        let a = cached.value(1)?;
+        use crate::sig::netidx_admin_answer::index as i;
+        let qid = get_question_id(cached, i::id)?;
+        let a = cached.value(i::a)?;
         if std::env::var_os("GXDBG_ANSWER").is_some() {
             eprintln!("ANSWER seq={} a={a}", qid.seq);
         }

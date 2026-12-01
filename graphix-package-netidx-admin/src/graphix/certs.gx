@@ -1,6 +1,6 @@
-let list_queue = |t: Target| -> Result<Ceremony<Array<QueueItem>>, AdminError> 'netidx_admin_list_queue;
-let approve = |#groups: [Array<string>, null] = null, #no_id_map: [bool, null] = null, #code: string, t: Target| -> Result<Ceremony<ApproveOutcome>, AdminError> 'netidx_admin_approve;
-let approve_renewals = |t: Target| -> Result<Ceremony<Array<RenewalResult>>, AdminError> 'netidx_admin_approve_renewals;
-let deny = |#reason: [string, null] = null, #code: string, t: Target| -> Result<Ceremony<string>, AdminError> 'netidx_admin_deny;
-let issued = |#include_revoked: [bool, null] = null, #name_filter: [string, null] = null, t: Target| -> Result<Ceremony<Array<IssuedEntry>>, AdminError> 'netidx_admin_issued;
-let revoke = |#glyph: [string, null] = null, #reason: [string, null] = null, selector: string, t: Target| -> Result<Ceremony<RevokeOutcome>, AdminError> 'netidx_admin_revoke
+let list_queue = 'netidx_admin_list_queue;
+let approve = |#groups = null, #no_id_map = null, #code, t| 'netidx_admin_approve;
+let approve_renewals = 'netidx_admin_approve_renewals;
+let deny = |#reason = null, #code, t| 'netidx_admin_deny;
+let issued = |#include_revoked = null, #name_filter = null, t| 'netidx_admin_issued;
+let revoke = |#glyph = null, #reason = null, selector, t| 'netidx_admin_revoke

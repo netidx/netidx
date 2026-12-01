@@ -10,14 +10,13 @@ use crate::{
     ops::opt_string,
 };
 use anyhow::{Context, Result, bail};
+use arcstr::ArcStr;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, FastCall, Node, Rt, Scope, TagValue,
-    effects::Effect, errf, expr::ExprId, image::ImageBuf, typ::FnType,
+    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
+    errf, expr::ExprId, image::ImageBuf, typ::FnType,
 };
-use graphix_package_core::{
-    CachedArgs, CachedArgsAsync, CachedVals, EvalCached, EvalCachedAsync, fast_eval,
-    unit_image_state,
-};
+use graphix_derive::builtin;
+use graphix_package_core::CachedVals;
 use netidx_activation::control::{ControlOp, UnitState};
 use netidx_admin::{
     activation::{
@@ -246,46 +245,16 @@ fn detect() -> Vec<InstallV> {
     out
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct InstallsEv;
-
-impl EvalCachedAsync for InstallsEv {
-    type Args = ();
-
-    const NAME: &str = "netidx_admin_installs";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.value(0)?;
-        Some(())
-    }
-
-    fn eval(_: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match tokio::task::spawn_blocking(detect).await {
-                Ok(installs) => Value::Array(ValArray::from_iter_exact(
-                    installs.into_iter().map(Value::from),
-                )),
-                Err(e) => errf!("Admin", "detecting installs: {e}"),
-            }
+#[builtin]
+pub(crate) async fn netidx_admin_installs(trigger: Value) -> Value {
+    let _ = trigger;
+    match tokio::task::spawn_blocking(detect).await {
+        Ok(installs) => {
+            Value::Array(ValArray::from_iter_exact(installs.into_iter().map(Value::from)))
         }
+        Err(e) => errf!("Admin", "detecting installs: {e}"),
     }
 }
-
-unit_image_state!(
-    InstallsEv,
-    SyncCheckEv,
-    CaCredentialsEv,
-    UnitsDirEv,
-    LocalResolverBaseEv,
-    InstallableRolesEv,
-    ListUnitsEv,
-    ControlUnitsEv,
-    InstallUnitEv,
-    RemoveUnitEv,
-    UnitTemplateEv,
-);
-
-pub(crate) type Installs = CachedArgsAsync<InstallsEv>;
 
 // ── the admin-domain sync check ──────────────────────────────────
 
@@ -318,34 +287,21 @@ pub(crate) fn role_arg(v: Option<&Value>) -> Option<InstallRole> {
     InstallRoleV::from_value(v?.clone()).ok().map(InstallRole::from)
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct SyncCheckEv;
-
-impl EvalCachedAsync for SyncCheckEv {
-    type Args = (PathBuf, InstallRole);
-
-    const NAME: &str = "netidx_admin_sync_check";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let root = PathBuf::from(cached.get::<String>(0)?);
-        Some((root, role_arg(cached.value(1))?))
-    }
-
-    fn eval((root, role): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match sync::plan_for(role, Some(&root)).await {
-                Ok(plan) if plan.edits.is_empty() => SyncV::InSync.into(),
-                Ok(plan) => SyncV::OutOfSync(
-                    plan.edits.changes().into_iter().map(ChangeV::from).collect(),
-                )
-                .into(),
-                Err(e) => admin_err(e),
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_sync_check(
+    config_root: ArcStr,
+    role: InstallRoleV,
+) -> Value {
+    let root = PathBuf::from(config_root.as_str());
+    match sync::plan_for(role.into(), Some(&root)).await {
+        Ok(plan) if plan.edits.is_empty() => SyncV::InSync.into(),
+        Ok(plan) => SyncV::OutOfSync(
+            plan.edits.changes().into_iter().map(ChangeV::from).collect(),
+        )
+        .into(),
+        Err(e) => admin_err(e),
     }
 }
-
-pub(crate) type SyncCheck = CachedArgsAsync<SyncCheckEv>;
 
 // ── the CA credential probe ──────────────────────────────────────
 
@@ -363,127 +319,76 @@ pub(crate) fn opt_path(v: Option<&Value>) -> Result<Option<PathBuf>> {
     Ok(opt_string(v)?.map(PathBuf::from))
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct CaCredentialsEv;
-
-impl EvalCachedAsync for CaCredentialsEv {
-    type Args = (Option<PathBuf>, PathBuf);
-
-    const NAME: &str = "netidx_admin_ca_credentials";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let cfg = opt_path(cached.value(0)).ok()?;
-        Some((cfg, PathBuf::from(cached.get::<String>(1)?)))
+#[cfg(unix)]
+#[builtin]
+pub(crate) async fn netidx_admin_ca_credentials(
+    cfg: Option<ArcStr>,
+    ca_dir: ArcStr,
+) -> Value {
+    use netidx_admin::ops::slots;
+    let cfg = cfg.map(|s| PathBuf::from(s.as_str()));
+    let ca_dir = PathBuf::from(ca_dir.as_str());
+    let probed = async {
+        let access = slots::CaAccess::open(&ca_dir, cfg).await?;
+        slots::local_ca_status(&access, &ca_dir).await
     }
-
-    #[cfg(unix)]
-    fn eval((cfg, ca_dir): Self::Args) -> impl Future<Output = Value> + Send {
-        use netidx_admin::ops::slots;
-        async move {
-            let probed = async {
-                let access = slots::CaAccess::open(&ca_dir, cfg).await?;
-                slots::local_ca_status(&access, &ca_dir).await
-            }
-            .await;
-            match probed {
-                Ok(s) => CaCredentialsV {
-                    auto_approve_present: s.auto_approve.slot_present,
-                    auto_approve_wired: s.auto_approve.wired_in_config,
-                    recovery_present: s.recovery.slot_present,
-                    external_signed: s.external.externally_signed,
-                    external_installed: s.external.cert_installed,
-                }
-                .into(),
-                Err(e) => admin_err(e),
-            }
+    .await;
+    match probed {
+        Ok(s) => CaCredentialsV {
+            auto_approve_present: s.auto_approve.slot_present,
+            auto_approve_wired: s.auto_approve.wired_in_config,
+            recovery_present: s.recovery.slot_present,
+            external_signed: s.external.externally_signed,
+            external_installed: s.external.cert_installed,
         }
-    }
-
-    #[cfg(not(unix))]
-    fn eval(_: Self::Args) -> impl Future<Output = Value> + Send {
-        async move { errf!("Unsupported", "a local CA is unix-only") }
+        .into(),
+        Err(e) => admin_err(e),
     }
 }
 
-pub(crate) type CaCredentials = CachedArgsAsync<CaCredentialsEv>;
+#[cfg(not(unix))]
+#[builtin]
+pub(crate) async fn netidx_admin_ca_credentials(
+    cfg: Option<ArcStr>,
+    ca_dir: ArcStr,
+) -> Value {
+    let _ = (cfg, ca_dir);
+    errf!("Unsupported", "a local CA is unix-only")
+}
 
 // ── the activation supervisor's unit directory ───────────────────
 
-#[derive(Debug, Default)]
-pub(crate) struct UnitsDirEv;
-
-impl EvalCachedAsync for UnitsDirEv {
-    type Args = ();
-
-    const NAME: &str = "netidx_admin_units_dir";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.value(0)?;
-        Some(())
-    }
-
-    fn eval(_: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match netidx_activation::runtime::default_units_dir() {
-                Some(p) => Value::from(p.display().to_string()),
-                None => Value::Null,
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_units_dir(trigger: Value) -> Value {
+    let _ = trigger;
+    match netidx_activation::runtime::default_units_dir() {
+        Some(p) => Value::from(p.display().to_string()),
+        None => Value::Null,
     }
 }
-
-pub(crate) type UnitsDir = CachedArgsAsync<UnitsDirEv>;
 
 // ── this host's own resolver base ────────────────────────────────
 
-#[derive(Debug, Default)]
-pub(crate) struct LocalResolverBaseEv;
-
-impl EvalCachedAsync for LocalResolverBaseEv {
-    type Args = ();
-
-    const NAME: &str = "netidx_admin_local_resolver_base";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.value(0)?;
-        Some(())
-    }
-
-    fn eval(_: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match netidx_admin::resolver::ResolverConfig::load_default() {
-                Ok(c) => Value::from(c.base_path()),
-                Err(_) => Value::Null,
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_local_resolver_base(trigger: Value) -> Value {
+    let _ = trigger;
+    match netidx_admin::resolver::ResolverConfig::load_default() {
+        Ok(c) => Value::from(c.base_path()),
+        Err(_) => Value::Null,
     }
 }
-
-pub(crate) type LocalResolverBase = CachedArgsAsync<LocalResolverBaseEv>;
 
 // ── the roles this platform can install (sync, pure) ─────────────
 
-fn fc_installable_roles(_: &[Value]) -> Option<Value> {
-    Some(Value::Array(ValArray::from_iter_exact(
+#[builtin]
+pub(crate) fn netidx_admin_installable_roles(trigger: &Value) -> Value {
+    let _ = trigger;
+    Value::Array(ValArray::from_iter_exact(
         netidx_admin::plan::install::installable_roles()
             .iter()
             .map(|r| InstallRoleV::from(*r).into()),
-    )))
+    ))
 }
-
-#[derive(Debug, Default)]
-pub(crate) struct InstallableRolesEv;
-
-impl<R: Rt> EvalCached<R> for InstallableRolesEv {
-    const EFFECT: Effect = Effect::Stateless(Some(FastCall::Plain(fc_installable_roles)));
-    const NAME: &str = "netidx_admin_installable_roles";
-
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
-        fast_eval(ctx, fc_installable_roles, from)
-    }
-}
-
-pub(crate) type InstallableRoles = CachedArgs<InstallableRolesEv>;
 
 // ── this host's activation units ─────────────────────────────────
 
@@ -520,7 +425,7 @@ enum UnitEnvironmentV {
 /// on-disk unit, none of them a rendered string.
 #[derive(Debug, Clone, FromValue, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
-struct UnitDefV {
+pub(crate) struct UnitDefV {
     exe: String,
     args: Vec<String>,
     trigger: UnitTriggerV,
@@ -656,161 +561,93 @@ async fn local_units(units_dir: &Path) -> Result<Value> {
     }))))
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct ListUnitsEv;
-
-impl EvalCachedAsync for ListUnitsEv {
-    type Args = PathBuf;
-
-    const NAME: &str = "netidx_admin_list_units";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let dir = PathBuf::from(cached.get::<String>(0)?);
-        cached.value(1)?;
-        Some(dir)
-    }
-
-    fn eval(dir: Self::Args) -> impl Future<Output = Value> + Send {
-        async move { local_units(&dir).await.unwrap_or_else(admin_err) }
-    }
+#[builtin]
+pub(crate) async fn netidx_admin_list_units(units_dir: ArcStr, trigger: Value) -> Value {
+    let _ = trigger;
+    let dir = PathBuf::from(units_dir.as_str());
+    local_units(&dir).await.unwrap_or_else(admin_err)
 }
-
-pub(crate) type ListUnits = CachedArgsAsync<ListUnitsEv>;
 
 #[derive(Debug, Clone, FromValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
-enum LocalOpV {
+pub(crate) enum LocalOpV {
     Start,
     Stop,
     Restart,
     Status,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct ControlUnitsEv;
-
-impl EvalCachedAsync for ControlUnitsEv {
-    type Args = (PathBuf, Option<String>, ControlOp);
-
-    const NAME: &str = "netidx_admin_control_units";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let dir = PathBuf::from(cached.get::<String>(0)?);
-        let unit = opt_string(cached.value(1)).ok()?;
-        let op = match LocalOpV::from_value(cached.value(2)?.clone()).ok()? {
-            LocalOpV::Start => ControlOp::Start,
-            LocalOpV::Stop => ControlOp::Stop,
-            LocalOpV::Restart => ControlOp::Restart,
-            LocalOpV::Status => ControlOp::Status,
-        };
-        Some((dir, unit, op))
-    }
-
-    fn eval((dir, unit, op): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match activation::control_local(&dir, op, unit.into_iter().collect()).await {
-                Ok(states) => {
-                    Value::Array(ValArray::from_iter_exact(states.into_iter().map(|u| {
-                        Value::from(LocalUnitV {
-                            name: u.unit,
-                            state: Some(u.state.into()),
-                            definition: None,
-                        })
-                    })))
-                }
-                Err(e) => admin_err(e),
-            }
+#[builtin]
+pub(crate) async fn netidx_admin_control_units(
+    units_dir: ArcStr,
+    unit: Option<ArcStr>,
+    op: LocalOpV,
+) -> Value {
+    let dir = PathBuf::from(units_dir.as_str());
+    let unit = unit.map(|u| u.to_string());
+    let op = match op {
+        LocalOpV::Start => ControlOp::Start,
+        LocalOpV::Stop => ControlOp::Stop,
+        LocalOpV::Restart => ControlOp::Restart,
+        LocalOpV::Status => ControlOp::Status,
+    };
+    match activation::control_local(&dir, op, unit.into_iter().collect()).await {
+        Ok(states) => {
+            Value::Array(ValArray::from_iter_exact(states.into_iter().map(|u| {
+                Value::from(LocalUnitV {
+                    name: u.unit,
+                    state: Some(u.state.into()),
+                    definition: None,
+                })
+            })))
         }
+        Err(e) => admin_err(e),
     }
 }
 
-pub(crate) type ControlUnits = CachedArgsAsync<ControlUnitsEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct InstallUnitEv;
-
-impl EvalCachedAsync for InstallUnitEv {
-    type Args = (PathBuf, String, Result<Unit>);
-
-    const NAME: &str = "netidx_admin_install_unit";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let dir = PathBuf::from(cached.get::<String>(0)?);
-        let name = cached.get::<String>(1)?;
-        let def = UnitDefV::from_value(cached.value(2)?.clone()).ok()?;
-        Some((dir, name, Unit::try_from(def)))
+#[builtin]
+pub(crate) async fn netidx_admin_install_unit(
+    units_dir: ArcStr,
+    name: ArcStr,
+    def: UnitDefV,
+) -> Value {
+    let dir = PathBuf::from(units_dir.as_str());
+    let unit = Unit::try_from(def);
+    let installed = async {
+        let unit = unit?;
+        ActivationDir::open(Some(&dir))?.install(&name, &unit).await
     }
-
-    fn eval((dir, name, unit): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let installed = async {
-                let unit = unit?;
-                ActivationDir::open(Some(&dir))?.install(&name, &unit).await
-            }
-            .await;
-            match installed {
-                Ok(reloaded) => Value::Bool(reloaded),
-                Err(e) => admin_err(e),
-            }
-        }
+    .await;
+    match installed {
+        Ok(reloaded) => Value::Bool(reloaded),
+        Err(e) => admin_err(e),
     }
 }
 
-pub(crate) type InstallUnit = CachedArgsAsync<InstallUnitEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct RemoveUnitEv;
-
-impl EvalCachedAsync for RemoveUnitEv {
-    type Args = (PathBuf, String);
-
-    const NAME: &str = "netidx_admin_remove_unit";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let dir = PathBuf::from(cached.get::<String>(0)?);
-        Some((dir, cached.get::<String>(1)?))
-    }
-
-    fn eval((dir, name): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let removed =
-                async { ActivationDir::open(Some(&dir))?.uninstall(&name).await }.await;
-            match removed {
-                Ok(reloaded) => Value::Bool(reloaded),
-                Err(e) => admin_err(e),
-            }
-        }
+#[builtin]
+pub(crate) async fn netidx_admin_remove_unit(units_dir: ArcStr, name: ArcStr) -> Value {
+    let dir = PathBuf::from(units_dir.as_str());
+    let removed = async { ActivationDir::open(Some(&dir))?.uninstall(&name).await }.await;
+    match removed {
+        Ok(reloaded) => Value::Bool(reloaded),
+        Err(e) => admin_err(e),
     }
 }
 
-pub(crate) type RemoveUnit = CachedArgsAsync<RemoveUnitEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct UnitTemplateEv;
-
-impl EvalCachedAsync for UnitTemplateEv {
-    type Args = ();
-
-    const NAME: &str = "netidx_admin_unit_template";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.value(0)?;
-        Some(())
-    }
-
-    fn eval(_: Self::Args) -> impl Future<Output = Value> + Send {
-        async move { UnitDefV::from(activation::template_unit()).into() }
-    }
+#[builtin]
+pub(crate) async fn netidx_admin_unit_template(trigger: Value) -> Value {
+    let _ = trigger;
+    UnitDefV::from(activation::template_unit()).into()
 }
-
-pub(crate) type UnitTemplate = CachedArgsAsync<UnitTemplateEv>;
 
 // ── the local-ceremony builtin family ────────────────────────────
 
 /// A ceremony over this host's own files and daemons: no target, no
-/// pre-confirmed glyph. The trailing positional is the trigger.
+/// pre-confirmed glyph.
 pub(crate) trait LocalOp: Debug + Send + Sync + 'static {
     const NAME: &'static str;
+    /// Where the builtin `NAME` takes its trigger.
+    const TRIGGER: usize;
     /// Build the ceremony's op from the argument values, every one
     /// present. An error becomes the mint site's error value.
     fn op(args: &CachedVals) -> Result<BoxOp>;
@@ -861,7 +698,7 @@ impl<R: Rt, T: LocalOp> Apply<R> for LocalCeremony<T> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let Some(args) = self.trigger.tick(ctx, from) else {
+        let Some(args) = self.trigger.tick(ctx, from, T::TRIGGER) else {
             return self.out.ride();
         };
         match T::op(args) {
@@ -921,7 +758,8 @@ struct RenewReportV {
 pub(crate) struct RenewOp;
 
 impl LocalOp for RenewOp {
-    const NAME: &'static str = "netidx_admin_renew";
+    const NAME: &'static str = crate::sig::netidx_admin_renew::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_renew::index::trigger;
 
     fn op(_args: &CachedVals) -> Result<BoxOp> {
         Ok(Box::new(|_ans| {
@@ -961,11 +799,13 @@ enum UpdateOutcomeV {
 pub(crate) struct UpdateOp;
 
 impl LocalOp for UpdateOp {
-    const NAME: &'static str = "netidx_admin_update";
+    const NAME: &'static str = crate::sig::netidx_admin_update::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_update::index::role;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let root = path_arg(args.value(0), "config_root")?;
-        let role = role_arg(args.value(1)).context("role")?;
+        use crate::sig::netidx_admin_update::index as a;
+        let root = path_arg(args.value(a::config_root), "config_root")?;
+        let role = role_arg(args.value(a::role)).context("role")?;
         Ok(Box::new(move |_ans| {
             Box::pin(async move {
                 let plan = sync::plan_for(role, Some(&root)).await?;
@@ -1014,12 +854,14 @@ fn component_name(c: &Component) -> &'static str {
 pub(crate) struct BackupOp;
 
 impl LocalOp for BackupOp {
-    const NAME: &'static str = "netidx_admin_backup";
+    const NAME: &'static str = crate::sig::netidx_admin_backup::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_backup::index::scope;
 
     fn op(args: &CachedVals) -> Result<BoxOp> {
-        let root = path_arg(args.value(0), "config_root")?;
-        let target = opt_path(args.value(1))?;
-        let scope = ScopeV::from_value(args.value(2).cloned().context("scope")?)?;
+        use crate::sig::netidx_admin_backup::index as a;
+        let root = path_arg(args.value(a::config_root), "config_root")?;
+        let target = opt_path(args.value(a::target))?;
+        let scope = ScopeV::from_value(args.value(a::scope).cloned().context("scope")?)?;
         let scope = match ServiceScope::from(scope) {
             ServiceScope::User => BundleScope::User,
             ServiceScope::System => BundleScope::System,
@@ -1103,16 +945,18 @@ fn unix_only(what: &str) -> Result<BoxOp> {
 pub(crate) struct AutoApproveOp;
 
 impl LocalOp for AutoApproveOp {
-    const NAME: &'static str = "netidx_admin_auto_approve";
+    const NAME: &'static str = crate::sig::netidx_admin_auto_approve::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_auto_approve::index::ca_dir;
 
     #[cfg(unix)]
     fn op(args: &CachedVals) -> Result<BoxOp> {
+        use crate::sig::netidx_admin_auto_approve::index as a;
         use netidx_admin::ops::slots::{
             AutoApproveOutcome, AutorenewWiring, CaAccess, auto_approve,
         };
-        let rotate = bool_arg(args.value(0), "rotate")?;
-        let cfg = opt_path(args.value(1))?;
-        let ca_dir = path_arg(args.value(2), "ca_dir")?;
+        let rotate = bool_arg(args.value(a::rotate), "rotate")?;
+        let cfg = opt_path(args.value(a::cfg))?;
+        let ca_dir = path_arg(args.value(a::ca_dir), "ca_dir")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let access = CaAccess::open(&ca_dir, cfg).await?;
@@ -1154,15 +998,17 @@ pub(crate) type AutoApprove = LocalCeremony<AutoApproveOp>;
 pub(crate) struct RecoveryRotateOp;
 
 impl LocalOp for RecoveryRotateOp {
-    const NAME: &'static str = "netidx_admin_recovery_rotate";
+    const NAME: &'static str = crate::sig::netidx_admin_recovery_rotate::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_recovery_rotate::index::ca_dir;
 
     #[cfg(unix)]
     fn op(args: &CachedVals) -> Result<BoxOp> {
+        use crate::sig::netidx_admin_recovery_rotate::index as a;
         use netidx_admin::ops::slots::{
             CaAccess, RecoveryRotateOutcome, recovery_rotate,
         };
-        let cfg = opt_path(args.value(0))?;
-        let ca_dir = path_arg(args.value(1), "ca_dir")?;
+        let cfg = opt_path(args.value(a::cfg))?;
+        let ca_dir = path_arg(args.value(a::ca_dir), "ca_dir")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let access = CaAccess::open(&ca_dir, cfg).await?;
@@ -1191,12 +1037,14 @@ pub(crate) type RecoveryRotate = LocalCeremony<RecoveryRotateOp>;
 pub(crate) struct ExternalCsrOp;
 
 impl LocalOp for ExternalCsrOp {
-    const NAME: &'static str = "netidx_admin_external_csr";
+    const NAME: &'static str = crate::sig::netidx_admin_external_csr::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_external_csr::index::ca_dir;
 
     #[cfg(unix)]
     fn op(args: &CachedVals) -> Result<BoxOp> {
         use netidx_admin::ops::slots::{CaAccess, external_csr};
-        let ca_dir = path_arg(args.value(0), "ca_dir")?;
+        let at = crate::sig::netidx_admin_external_csr::index::ca_dir;
+        let ca_dir = path_arg(args.value(at), "ca_dir")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let access = CaAccess::open(&ca_dir, None).await?;
@@ -1219,17 +1067,19 @@ pub(crate) type ExternalCsr = LocalCeremony<ExternalCsrOp>;
 pub(crate) struct ExternalInstallOp;
 
 impl LocalOp for ExternalInstallOp {
-    const NAME: &'static str = "netidx_admin_external_install";
+    const NAME: &'static str = crate::sig::netidx_admin_external_install::NAME;
+    const TRIGGER: usize = crate::sig::netidx_admin_external_install::index::ca_dir;
 
     #[cfg(unix)]
     fn op(args: &CachedVals) -> Result<BoxOp> {
+        use crate::sig::netidx_admin_external_install::index as a;
         use netidx_admin::{
             answer::{Answerer, Field},
             ops::slots::{CaAccess, ExternalInstallOutcome, external_install},
         };
-        let signed = opt_path(args.value(0))?;
-        let root = opt_path(args.value(1))?;
-        let ca_dir = path_arg(args.value(2), "ca_dir")?;
+        let signed = opt_path(args.value(a::signed))?;
+        let root = opt_path(args.value(a::root))?;
+        let ca_dir = path_arg(args.value(a::ca_dir), "ca_dir")?;
         Ok(Box::new(move |ans| {
             Box::pin(async move {
                 let signed = match signed {
