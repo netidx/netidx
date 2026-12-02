@@ -42,11 +42,11 @@ let hash = style(#bg: gray, #fg: `Rgb({ r: 0, g: 0, b: 150 }), #add_modifier: [`
 let glyph = style(#bg: black);
 
 let panel = |
-  #title: string,
-  #title_style: Style = heading,
-  #legend: [string, null] = null,
-  content: Tui
-| -> Tui block(
+  #title,
+  #title_style = heading,
+  #legend = null,
+  content
+| block(
   #border: &`All,
   #style: &plain,
   #title: &line(#style: title_style, " [title] "),
@@ -54,7 +54,7 @@ let panel = |
   &content
 );
 
-let dialog = |#width: &Constraint, #height: &Constraint, content: Tui| -> Layer {
+let dialog = |#width, #height, content| {
   // a fixed size is the panel's, so the layer is one cell bigger to
   // hold the shadow
   let with_shadow = |c: Constraint| -> Constraint select c {
@@ -79,7 +79,7 @@ let dialog = |#width: &Constraint, #height: &Constraint, content: Tui| -> Layer 
   ]))
 };
 
-let progress_bar = |#width: i64, #tick: i64, ratio: [f64, null]| -> Tui {
+let progress_bar = |#width, #tick, ratio| {
   let trough = `Rgb({ r: 150, g: 150, b: 150 });
   select ratio {
     null as _ => {
@@ -103,7 +103,7 @@ let progress_bar = |#width: i64, #tick: i64, ratio: [f64, null]| -> Tui {
   }
 };
 
-let button = |label: string, focused: bool| -> Span span(
+let button = |label, focused| span(
   #style: select focused {
     true => selected,
     false => plain
@@ -112,12 +112,12 @@ let button = |label: string, focused: bool| -> Span span(
 );
 
 let form = |
-  #title: string,
-  #help: [string, null] = null,
-  #on_submit: fn(values: Array<string>) -> null,
-  #on_cancel: [fn(e: Any) -> null, null] = null,
-  fields: Array<Field>
-| -> Form tui::form::form(
+  #title,
+  #help = null,
+  #on_submit,
+  #on_cancel = null,
+  fields
+| tui::form::form(
   #title: " [title] ",
   #help: help,
   #on_submit: on_submit,

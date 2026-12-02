@@ -126,11 +126,11 @@ let discovered = |#toast: &mut [Report, null], known: Book, at: Any| -> Book {
 };
 
 let landing = |
-  #book_dir: [string, null],
-  #connected: &[Connected, null],
-  #on_connect: fn(c: Connect) -> null,
-  #on_manual: fn(e: Any) -> null
-| -> Landing {
+  #book_dir,
+  #connected,
+  #on_connect,
+  #on_manual
+| {
   // ── the bookmarks ──
   let notice: [string, null] = null;
   let edit = never();

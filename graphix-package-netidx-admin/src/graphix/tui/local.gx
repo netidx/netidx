@@ -448,7 +448,7 @@ let welcome = |pristine: bool| -> Array<Layer> {
   }
 };
 
-let local = |#q: &mut Question| {
+let local = |#q| {
   // the roles this platform can install, from the library; the rest
   // of the menu is the same everywhere
   let roles = install::installable_roles(true);

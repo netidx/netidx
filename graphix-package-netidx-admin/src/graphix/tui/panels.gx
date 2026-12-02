@@ -299,11 +299,11 @@ let outcome = |
 };
 
 let panels = |
-  #q: &mut Question,
-  #entry: Entry,
-  #on_close: fn(why: CloseReason) -> null,
-  target: Target
-| -> Panels {
+  #q,
+  #entry,
+  #on_close,
+  target
+| {
   let menu_legend = " ↑/↓ move · Enter open · L logout · Esc disconnect ";
   let pick_legend = " ↑/↓ move · Enter open · Esc back ";
   let at_entry: Screen = select entry {

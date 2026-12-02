@@ -17,7 +17,7 @@ use tui::{
 
 type Screen = [`Landing, `Connect, `Panels];
 
-let remote = |#q: &mut Question, #book_dir: [string, null], #server: string = ""| -> Remote {
+let remote = |#q, #book_dir, #server = ""| {
   // ── connection state ──
   let target = never<Target>();
   let screen: Screen = select server {

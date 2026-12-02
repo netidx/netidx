@@ -10,7 +10,7 @@ use tui::{
   text::text
 };
 
-let glyph = |fp: Fingerprint| -> Array<tui::Line> select identicon(fp)$ {
+let glyph = |fp| select identicon(fp)$ {
   { cells, color } => {
     let lit = {
       theme::glyph with fg: `Rgb({
@@ -33,7 +33,7 @@ let glyph = |fp: Fingerprint| -> Array<tui::Line> select identicon(fp)$ {
   }
 };
 
-let fingerprint_lines = |#alignment: tui::Alignment = `Center, fp: Fingerprint| -> Array<tui::Line> {
+let fingerprint_lines = |#alignment = `Center, fp| {
   let groups = str::split(#pat: " ", fp.code);
   let chunks = array::fold(groups, [], |acc, g| select acc {
     [] => [[g]],
@@ -49,7 +49,7 @@ let fingerprint_lines = |#alignment: tui::Alignment = `Center, fp: Fingerprint| 
   ))
 };
 
-let admin_text = |a: AdminError| -> string select a {
+let admin_text = |a| select a {
   `Admin(m) => m,
   `Cancelled(m) => m,
   `InstallIncomplete(m) => m,
@@ -58,7 +58,7 @@ let admin_text = |a: AdminError| -> string select a {
   `Unsupported(m) => "unsupported on this platform: [m]"
 };
 
-let conduct = |q: &mut Question, c: Result<Ceremony<'r>, AdminError>| -> Result<'r, AdminError> {
+let conduct = |q, c| {
   *q <- questions(c);
   let r = result(c);
   // the ceremony's end is a terminal progress note, so the pump drops
@@ -67,15 +67,15 @@ let conduct = |q: &mut Question, c: Result<Ceremony<'r>, AdminError>| -> Result<
   r
 };
 
-let identity_lines = |fp: Fingerprint| array::concat(glyph(fp), fingerprint_lines(fp));
+let identity_lines = |fp| array::concat(glyph(fp), fingerprint_lines(fp));
 
-let opt_len = |o: [Array<'a>, null]| select o {
+let opt_len = |o| select o {
   null as _ => 0,
   a => array::len(a)
 };
 
 // the row a cursor rests on, clamped to the list; null while there is none
-let selected = |rows: [Array<'a>, null], i: i64| -> ['a, null] select rows {
+let selected = |rows, i| select rows {
   null as _ => null,
   [] => null,
   rows => rows[min(i, array::len(rows) - 1)]$
@@ -119,7 +119,7 @@ let dialog_width = |cap: i64| -> i64 min(cap, tui::size.width - 4);
 let fitted = |width: i64, rows: i64, content: tui::Tui| -> Layer
   theme::dialog(#width: &`Length(width), #height: &`Length(rows + 2), content);
 
-let toast_layers = |t: &mut [Toast, null]| -> Array<Layer> {
+let toast_layers = |t| {
   let handle = |e: Event| {
     on_press(e, |k| select k.code {
       `Enter | `Esc | `Char(" ") => { *t <- k ~ null; `Stop },
@@ -145,7 +145,7 @@ let toast_layers = |t: &mut [Toast, null]| -> Array<Layer> {
   }
 };
 
-let confirm_layers = |#on_confirm: fn(a: 'a) -> null, c: &mut [Confirm<'a>, null]| -> Array<Layer> {
+let confirm_layers = |#on_confirm, c| {
   let handle = |e: Event| {
     on_press(e, |k| on k {
       select k.code {
@@ -188,7 +188,7 @@ let qid = |b: Blocking| select b {
   `OneTimeSecret({ id, .. }) => id
 };
 
-let pump = |q: Question| -> Pump {
+let pump = |q| {
   // ── presentation channels ──
   let notes = [];
   let progress: [{ stage: Stage, message: string, duration: [duration, null] }, null] = null;

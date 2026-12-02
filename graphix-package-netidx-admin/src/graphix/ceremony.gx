@@ -3,7 +3,7 @@ let started = |c: Result<Ceremony<'r>, AdminError>| -> Ceremony<'r> select c {
   error as _ => never(),
   c => c
 };
-let questions = |c: Result<Ceremony<'r>, AdminError>| -> Question select events(started(c)) {
+let questions = |c| select events(started(c)) {
   `Done(_) => never(),
   `Text(q) => `Text(q),
   `Secret(q) => `Secret(q),
@@ -20,7 +20,7 @@ let questions = |c: Result<Ceremony<'r>, AdminError>| -> Question select events(
   `Note(s) => `Note(s),
   `Warn(s) => `Warn(s)
 };
-let result = |c: Result<Ceremony<'r>, AdminError>| -> Result<'r, AdminError> any(
+let result = |c| any(
   select c { error as e => e, _ => never() },
   select events(started(c)) { `Done(r) => r, _ => never() }
 );

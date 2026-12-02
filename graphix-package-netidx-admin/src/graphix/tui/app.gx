@@ -10,7 +10,7 @@ use tui::{
   text::text
 };
 
-let app = |#server: string = ""| -> tui::Tui {
+let app = |#server = ""| {
   let q = never<Question>();
   let p = pump(q);
   let loc = local::local(#q: &mut q);
