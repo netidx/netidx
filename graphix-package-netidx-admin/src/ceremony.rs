@@ -3,7 +3,7 @@
 //! An interactive admin flow (a "ceremony") runs as a spawned task
 //! driving the real `netidx_admin` op with a [`GxAnswerer`]. Every
 //! question and progress report becomes a typed `Event` value delivered
-//! through `Rt::watch_var` to the ceremony's `BindId`; blocking
+//! through `GXRt::watch_var` to the ceremony's `BindId`; blocking
 //! questions carry an id and park on a oneshot that `answer(#id, c, a)`
 //! resolves. This is the `UiRequest`/oneshot protocol the ratatui TUI
 //! proved out, with the channel ends exposed to Graphix.
@@ -17,7 +17,7 @@ use crate::{FingerprintV, admin_err};
 use anyhow::{Error, Result, anyhow, bail};
 use futures::{SinkExt, channel::mpsc};
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
+    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue,
     effects::Effect,
     errf,
     expr::ExprId,
@@ -703,7 +703,7 @@ pub(crate) struct Trigger {
 }
 
 impl Trigger {
-    pub(crate) fn new<R: Rt>(from: &[Node<R>]) -> Self {
+    pub(crate) fn new(from: &[Node]) -> Self {
         Trigger { args: CachedVals::new(from), pending: false }
     }
 
@@ -721,10 +721,10 @@ impl Trigger {
     /// Update the argument slots, `trigger` the trigger's position;
     /// `Some` when the ceremony starts this cycle, holding every
     /// argument's value.
-    pub(crate) fn tick<R: Rt>(
+    pub(crate) fn tick(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        from: &mut [Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        from: &mut [Node],
         trigger: usize,
     ) -> Option<&CachedVals> {
         self.args.update_full(ctx, from);
@@ -738,8 +738,8 @@ impl Trigger {
     }
 }
 
-pub(crate) fn start_ceremony<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn start_ceremony(
+    ctx: &mut ExecCtx<'_>,
     accept_glyph: Option<netidx_admin_proto::fingerprint::Fingerprint>,
     op: BoxOp,
 ) -> Value {
@@ -780,18 +780,18 @@ pub(crate) struct Events {
     out: TagValue,
 }
 
-impl<R: Rt> BuiltIn<R> for Events {
+impl BuiltIn for Events {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::netidx_admin_events::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Events {
             top_id,
             cached: CachedVals::new(from),
@@ -802,10 +802,10 @@ impl<R: Rt> BuiltIn<R> for Events {
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let top_id = ExprId::decode(buf)?;
         let cached = CachedVals::image_decode(buf)?;
         Ok(Box::new(Events {
@@ -818,7 +818,7 @@ impl<R: Rt> BuiltIn<R> for Events {
     }
 }
 
-impl<R: Rt> Apply<R> for Events {
+impl Apply for Events {
     /// A bound id is a running ceremony's event channel, which only a
     /// cycle can attach.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -829,7 +829,7 @@ impl<R: Rt> Apply<R> for Events {
         self.cached.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         if let Some(id) = self.paused.take() {
             ctx.ref_var(id, self.top_id);
             self.bind_id = Some(id);
@@ -860,20 +860,20 @@ impl<R: Rt> Apply<R> for Events {
         }
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(id) = self.bind_id.take() {
             ctx.unref_var(id, self.top_id);
             self.paused = Some(id);
         }
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.paused = None;
         self.cached.clear();
         self.out = TagValue::phantom();
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(id) = self.bind_id.take() {
             ctx.unref_var(id, self.top_id);
         }
@@ -885,12 +885,12 @@ impl<R: Rt> Apply<R> for Events {
 #[derive(Debug, Default)]
 pub(crate) struct AnswerEv;
 
-impl<R: Rt> EvalCached<R> for AnswerEv {
+impl EvalCached for AnswerEv {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::netidx_admin_answer::NAME;
     const ORDERED: bool = true;
 
-    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_>, cached: &CachedVals) -> Option<Value> {
         use crate::sig::netidx_admin_answer::index as i;
         let qid = cached.get::<QuestionIdValue>(i::id)?;
         let a = cached.value(i::a)?;

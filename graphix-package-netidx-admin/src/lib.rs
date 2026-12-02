@@ -10,8 +10,8 @@ use anyhow::{Context, Error, Result};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
-    errf, expr::ExprId, image::ImageBuf, typ::FnType,
+    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue, effects::Effect, errf,
+    expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_derive::builtin;
 use graphix_package_core::CachedVals;
@@ -395,18 +395,18 @@ pub(crate) struct SessionCeremony<K: SessionKind> {
     ph: PhantomData<K>,
 }
 
-impl<R: Rt, K: SessionKind> BuiltIn<R> for SessionCeremony<K> {
+impl<K: SessionKind> BuiltIn for SessionCeremony<K> {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = K::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(SessionCeremony::<K> {
             trigger: ceremony::Trigger::new(from),
             out: TagValue::phantom(),
@@ -415,10 +415,10 @@ impl<R: Rt, K: SessionKind> BuiltIn<R> for SessionCeremony<K> {
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(SessionCeremony::<K> {
             trigger: ceremony::Trigger::image_decode(buf)?,
             out: TagValue::phantom(),
@@ -427,12 +427,12 @@ impl<R: Rt, K: SessionKind> BuiltIn<R> for SessionCeremony<K> {
     }
 }
 
-impl<R: Rt, K: SessionKind> Apply<R> for SessionCeremony<K> {
+impl<K: SessionKind> Apply for SessionCeremony<K> {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.trigger.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let Some(args) = self.trigger.tick(ctx, from, K::SERVER) else {
             return self.out.ride();
         };
@@ -457,7 +457,7 @@ impl<R: Rt, K: SessionKind> Apply<R> for SessionCeremony<K> {
         }))
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 /// Open an authenticated remote-admin session; `Done` carries the

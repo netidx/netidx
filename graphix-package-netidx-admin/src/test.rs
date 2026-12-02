@@ -139,9 +139,9 @@ async fn abstract_type_predicate_is_nominal() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "timing, run by hand"]
 async fn milestone_image() -> anyhow::Result<()> {
+    use graphix_compiler::rt::RegistrationImage;
     use graphix_compiler::{CFlag, expr::Load};
     use graphix_package_core::testing::{TestCtx, config};
-    use graphix_rt::RegistrationImage;
     let prog = arcstr::literal!("netidx_admin::tui::app::app(#server: \"127.0.0.1:1\")");
     let (tx, _rx) = tokio::sync::mpsc::channel(10);
     let (reg_tx, _reg_rx) = tokio::sync::oneshot::channel();
@@ -187,8 +187,8 @@ async fn milestone_image() -> anyhow::Result<()> {
 #[ignore = "timing, run by hand"]
 async fn milestone_image_fused() -> anyhow::Result<()> {
     use graphix_compiler::expr::Load;
+    use graphix_compiler::rt::RegistrationImage;
     use graphix_package_core::testing::{TestCtx, config};
-    use graphix_rt::RegistrationImage;
     let prog = arcstr::literal!("netidx_admin::tui::app::app(#server: \"127.0.0.1:1\")");
     let (tx, _rx) = tokio::sync::mpsc::channel(10);
     let (reg_tx, _reg_rx) = tokio::sync::oneshot::channel();

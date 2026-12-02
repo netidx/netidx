@@ -29,7 +29,6 @@ graphix-package-str = { workspace = true }
 graphix-package-json = { workspace = true }
 graphix-package-re = { workspace = true }
 graphix-package-tui = { workspace = true }
-graphix-rt = { workspace = true }
 chrono = { workspace = true }
 netidx = { path = "../netidx", version = "0.32.0", default-features = false }
 netidx-activation = { path = "../netidx-activation", version = "0.32.0" }
@@ -52,7 +51,6 @@ graphix-ast-pack = { workspace = true }
 [dev-dependencies]
 serde_json = { workspace = true }
 env_logger = { workspace = true }
-graphix-rt = { workspace = true }
 graphix-package-tui = { workspace = true, features = ["testing"] }
 netidx-admin = { path = "../netidx-admin", version = "0.32.0", features = ["testing"] }
 tempfile = { workspace = true }

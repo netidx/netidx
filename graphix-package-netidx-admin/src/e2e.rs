@@ -4,8 +4,8 @@
 //! otherwise silence the questions the first flow asserts).
 
 use anyhow::{Context, Result, bail};
+use graphix_compiler::rt::GXEvent;
 use graphix_package_core::testing;
-use graphix_rt::GXEvent;
 use netidx_admin::testing::TestAdminDomain;
 use netidx_derive::FromValue;
 use netidx_value::{FromValue, Value};
