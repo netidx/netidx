@@ -273,54 +273,10 @@ impl Clone for Value {
     }
 
     fn clone_from(&mut self, source: &Self) {
-        if source.is_copy() {
+        if source.is_copy() && self.is_copy() {
             unsafe { ptr::copy_nonoverlapping(source, self, 1) };
         } else {
-            match source {
-                Self::String(c) => {
-                    *self = Self::String(c.clone());
-                }
-                Self::Bytes(b) => {
-                    *self = Self::Bytes(b.clone());
-                }
-                Self::Error(e) => {
-                    *self = Self::Error(e.clone());
-                }
-                Self::Array(a) => {
-                    *self = Self::Array(a.clone());
-                }
-                Self::Map(m) => {
-                    *self = Self::Map(m.clone());
-                }
-                Value::Decimal(d) => {
-                    *self = Self::Decimal(d.clone());
-                }
-                Value::DateTime(d) => {
-                    *self = Self::DateTime(d.clone());
-                }
-                Value::Duration(d) => {
-                    *self = Self::Duration(d.clone());
-                }
-                Value::Abstract(v) => {
-                    *self = Self::Abstract(v.clone());
-                }
-                Value::I8(_)
-                | Value::U8(_)
-                | Value::U16(_)
-                | Value::I16(_)
-                | Value::U32(_)
-                | Value::V32(_)
-                | Value::I32(_)
-                | Value::Z32(_)
-                | Value::U64(_)
-                | Value::V64(_)
-                | Value::I64(_)
-                | Value::Z64(_)
-                | Value::F32(_)
-                | Value::F64(_)
-                | Value::Bool(_)
-                | Value::Null => unsafe { unreachable_unchecked() },
-            }
+            *self = source.clone();
         }
     }
 }

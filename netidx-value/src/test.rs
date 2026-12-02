@@ -1075,3 +1075,159 @@ fn mixed_numbers_order_exactly() {
     assert_eq!(f.cmp(&d), std::cmp::Ordering::Greater);
     assert_eq!(d.cmp(&f), std::cmp::Ordering::Less);
 }
+
+/// Overwriting any heap-backed `Value` through `Clone::clone_from` (including
+/// `slice::fill` and `Vec::clone_from`) drops the old value even when the
+/// source is a `Copy` variant, and stays sound if `Drop` panics.
+#[test]
+fn clone_from_drops_heap_values() {
+    use bytes::{Buf, BufMut};
+    use netidx_core::pack::{Pack, PackError};
+    use std::{
+        cmp::Ordering,
+        hash::{Hash, Hasher},
+        sync::atomic::{AtomicUsize, Ordering as AtomicOrd},
+    };
+    use uuid::Uuid;
+
+    #[derive(Debug)]
+    struct DropGuard {
+        id: u64,
+        drops: Arc<AtomicUsize>,
+        panic: bool,
+    }
+    impl PartialEq for DropGuard {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for DropGuard {}
+    impl PartialOrd for DropGuard {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for DropGuard {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.id.cmp(&other.id)
+        }
+    }
+    impl Hash for DropGuard {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, AtomicOrd::SeqCst);
+            if self.panic {
+                panic!("drop guard panic");
+            }
+        }
+    }
+    impl Pack for DropGuard {
+        fn encoded_len(&self) -> usize {
+            Pack::encoded_len(&self.id)
+        }
+        fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+            Pack::encode(&self.id, buf)
+        }
+        fn decode(_buf: &mut impl Buf) -> Result<Self, PackError> {
+            Err(PackError::InvalidFormat)
+        }
+    }
+
+    let wrapper =
+        Abstract::register::<DropGuard>(Uuid::from_u128(0x4f1d_a1c0_0201)).unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard =
+        |id: u64| wrapper.wrap(DropGuard { id, drops: drops.clone(), panic: false });
+
+    // Every heap-backed variant overwritten with a Copy variant via clone_from.
+    let s = ArcStr::from("heap-backed-string");
+    let mut v = Value::String(s.clone());
+    assert_eq!(ArcStr::strong_count(&s), Some(2));
+    v.clone_from(&Value::Null);
+    assert_eq!(v, Value::Null);
+    assert_eq!(ArcStr::strong_count(&s), Some(1));
+
+    let b = Bytes::from(vec![1u8, 2, 3, 4]);
+    let mut v = Value::Bytes(PBytes::from(b.clone()));
+    assert!(!b.is_unique());
+    v.clone_from(&Value::I64(7));
+    assert_eq!(v, Value::I64(7));
+    assert!(b.is_unique());
+
+    let dec = Arc::new(Decimal::from(12345));
+    let mut v = Value::Decimal(dec.clone());
+    assert_eq!(Arc::strong_count(&dec), 2);
+    v.clone_from(&Value::Null);
+    assert_eq!(v, Value::Null);
+    assert_eq!(Arc::strong_count(&dec), 1);
+
+    let dt = Arc::new(DateTime::<Utc>::MIN_UTC);
+    let mut v = Value::DateTime(dt.clone());
+    assert_eq!(Arc::strong_count(&dt), 2);
+    v.clone_from(&Value::Bool(true));
+    assert_eq!(v, Value::Bool(true));
+    assert_eq!(Arc::strong_count(&dt), 1);
+
+    let dur = Arc::new(Duration::from_secs(9));
+    let mut v = Value::Duration(dur.clone());
+    assert_eq!(Arc::strong_count(&dur), 2);
+    v.clone_from(&Value::F64(1.5));
+    assert_eq!(v, Value::F64(1.5));
+    assert_eq!(Arc::strong_count(&dur), 1);
+
+    // Abstract, Error, Array, and Map containing DropGuard via direct clone_from,
+    // slice::fill, and Vec::clone_from.
+    let mut v = guard(1);
+    v.clone_from(&Value::Null);
+    assert_eq!(v, Value::Null);
+    assert_eq!(drops.load(AtomicOrd::SeqCst), 1);
+
+    let mut v = Value::Error(ValError::new(guard(2)));
+    v.clone_from(&Value::U32(3));
+    assert_eq!(v, Value::U32(3));
+    assert_eq!(drops.load(AtomicOrd::SeqCst), 2);
+
+    let mut slots = vec![
+        guard(3),
+        Value::Array(ValArray::from_iter_exact([guard(4)].into_iter())),
+        Value::Map(Map::from_iter([(guard(5), guard(6))])),
+        Value::Error(ValError::new(guard(7))),
+    ];
+    slots.fill(Value::Null);
+    assert!(slots.iter().all(|v| *v == Value::Null));
+    assert_eq!(drops.load(AtomicOrd::SeqCst), 7);
+
+    let mut dst = vec![guard(8), guard(9)];
+    let src = vec![Value::I64(10), Value::Bool(false)];
+    dst.clone_from(&src);
+    assert_eq!(dst, src);
+    assert_eq!(drops.load(AtomicOrd::SeqCst), 9);
+
+    // Copy -> Copy, Copy -> Heap, and Heap -> Heap paths.
+    let mut v = Value::I64(1);
+    v.clone_from(&Value::I64(2));
+    assert_eq!(v, Value::I64(2));
+    v.clone_from(&Value::String(s.clone()));
+    assert_eq!(v, Value::String(s.clone()));
+    assert_eq!(ArcStr::strong_count(&s), Some(2));
+    v.clone_from(&guard(10));
+    assert_eq!(ArcStr::strong_count(&s), Some(1));
+    v.clone_from(&Value::Null);
+    assert_eq!(drops.load(AtomicOrd::SeqCst), 10);
+
+    // A panicking Drop during clone_from leaves *self valid and never double-drops.
+    let mut panicky =
+        wrapper.wrap(DropGuard { id: 11, drops: drops.clone(), panic: true });
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        panicky.clone_from(&Value::Null);
+    }));
+    assert!(res.is_err());
+    assert_eq!(panicky, Value::Null);
+    assert_eq!(drops.load(AtomicOrd::SeqCst), 11);
+    drop(panicky);
+    assert_eq!(drops.load(AtomicOrd::SeqCst), 11);
+}
