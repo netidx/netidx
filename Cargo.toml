@@ -61,7 +61,7 @@ hdrhistogram = "7"
 humantime = "2"
 humantime-serde = "1"
 if-addrs = "0.15"
-immutable-chunkmap = { version = "2.1.6", features = ["pool", "serde"] }
+immutable-chunkmap = { version = "2.1.7", features = ["pool", "serde"] }
 indexmap = "2"
 keyring = "3"
 log = "0.4"
@@ -76,7 +76,7 @@ packed_struct = "0.10"
 packed_struct_codegen = "0.10"
 parking_lot = "0.12.1"
 pin-project-lite = "0.2"
-poolshark = { version = "0.2.10" }
+poolshark = { version = "0.2.12" }
 pkcs8 = { version = "0.10", features = ["pem", "encryption", "getrandom"] }
 proc-macro2 = "1"
 proptest = "1"
