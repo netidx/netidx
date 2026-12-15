@@ -712,8 +712,11 @@ impl Trigger {
         self.pending.encode(buf)
     }
 
-    pub(crate) fn image_decode(buf: &mut &[u8]) -> Result<Self, PackError> {
-        let args = CachedVals::image_decode(buf)?;
+    pub(crate) fn image_decode(
+        from: &[Node],
+        buf: &mut &[u8],
+    ) -> Result<Self, PackError> {
+        let args = CachedVals::image_decode(from, buf)?;
         let pending = bool::decode(buf)?;
         Ok(Trigger { args, pending })
     }
@@ -803,11 +806,11 @@ impl BuiltIn for Events {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         let top_id = ExprId::decode(buf)?;
-        let cached = CachedVals::image_decode(buf)?;
+        let cached = CachedVals::image_decode(from, buf)?;
         Ok(Box::new(Events {
             top_id,
             cached,
@@ -835,8 +838,8 @@ impl Apply for Events {
             self.bind_id = Some(id);
         }
         let invocation = self.cached.update(ctx, from);
-        if let Invocation::Bottom { fresh } = invocation {
-            return self.out.set_bottom(fresh);
+        if let Invocation::Bottom(tag) = invocation {
+            return self.out.set_bottom_as(tag);
         }
         if invocation == Invocation::Fired {
             let at = crate::sig::netidx_admin_events::index::c;

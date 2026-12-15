@@ -416,11 +416,11 @@ impl<K: SessionKind> BuiltIn for SessionCeremony<K> {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(SessionCeremony::<K> {
-            trigger: ceremony::Trigger::image_decode(buf)?,
+            trigger: ceremony::Trigger::image_decode(from, buf)?,
             out: TagValue::phantom(),
             ph: PhantomData,
         }))

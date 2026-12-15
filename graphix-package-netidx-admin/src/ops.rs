@@ -688,11 +688,11 @@ impl<T: RemoteOp> BuiltIn for RemoteCeremony<T> {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(RemoteCeremony::<T> {
-            trigger: Trigger::image_decode(buf)?,
+            trigger: Trigger::image_decode(from, buf)?,
             out: TagValue::phantom(),
             ph: PhantomData,
         }))
@@ -1182,11 +1182,11 @@ impl BuiltIn for ChangePassword {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(ChangePassword {
-            trigger: Trigger::image_decode(buf)?,
+            trigger: Trigger::image_decode(from, buf)?,
             out: TagValue::phantom(),
         }))
     }
