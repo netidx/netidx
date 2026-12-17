@@ -292,6 +292,17 @@ async fn milestone_timing() -> anyhow::Result<()> {
 /// fusion (the check plus elaboration), the full build with fusion.
 /// `cargo test --profile quick -p graphix-package-netidx-admin check_vs_build_timing -- --ignored --nocapture`
 #[tokio::test]
+// CR claude for claude: [test-gap/low] This test fails before it times anything. Its
+// first loop checks the package's own source from its files through
+// `check_with_resolvers`, with flags of its own, so the check has neither
+// `CFlag::BindBuiltins` nor an editor session and refuses the first builtin binding:
+// 'builtin function netidx_admin_local can be bound only in the source of a package: a
+// program calls it by the name its package gives it'. Run with graphix at 7eb0c1084 and
+// this repository at 083b5c50: `cargo test --profile quick -p
+// graphix-package-netidx-admin check_vs_build_timing -- --ignored --nocapture`, 1
+// failed. The test is ignored by default, so no gate sees it; the package's other 47
+// tests pass. Fix: add `CFlag::BindBuiltins` to the flags of the loop that checks the
+// package's source, as `testing::Mode::flags` does for `run!`. (paper-15)
 #[ignore = "check vs build timing, run by hand"]
 async fn check_vs_build_timing() -> anyhow::Result<()> {
     use enumflags2::BitFlags;
