@@ -59,10 +59,12 @@ impl<T: Send + Sync + 'static> Drop for BatchReceiver<T> {
 
 impl<T: Send + Sync + 'static> BatchReceiver<T> {
     pub(crate) fn close(&self) {
-        let mut inner = self.0.lock();
-        inner.recv_closed = true;
-        inner.queue.clear();
-        inner.notify = None;
+        let pending = {
+            let mut inner = self.0.lock();
+            inner.recv_closed = true;
+            (mem::take(&mut *inner.queue), inner.notify.take())
+        };
+        drop(pending);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -112,4 +114,27 @@ pub(crate) fn channel<T: Send + Sync + 'static>() -> (BatchSender<T>, BatchRecei
     let sender = BatchSender(Arc::new(BatchSenderInner(inner.clone())));
     let receiver = BatchReceiver(inner);
     (sender, receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_releases_the_channel_before_dropping_queued_requests() {
+        struct Request(Arc<Mutex<BatchChannelInner<Request>>>);
+
+        impl Drop for Request {
+            fn drop(&mut self) {
+                let inner =
+                    self.0.try_lock().expect("channel locked during request drop");
+                assert!(inner.recv_closed);
+            }
+        }
+
+        let (sender, receiver) = channel();
+        assert!(sender.send(Request(receiver.0.clone())));
+        receiver.close();
+        assert_eq!(receiver.len(), 0);
+    }
 }
