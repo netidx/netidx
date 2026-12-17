@@ -268,6 +268,7 @@ mod tests {
                 broadcast: None,
             }),
             index: None,
+            mac_addr: None,
             oper_status: if_addrs::IfOperStatus::Up,
             is_p2p: false,
             #[cfg(windows)]

@@ -23,7 +23,7 @@
 //! On-disk: `<ca-dir>/vault.json`, mode 0600.
 
 use crate::{atomic, password::fold_if_one_time};
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, aead::Aead};
+use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
 use anyhow::{Context, Result, anyhow, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
@@ -1011,11 +1011,11 @@ fn derive_kek(
 
 /// AES-256-GCM seal with a fresh random 96-bit nonce.
 fn aead_seal(key: &[u8; 32], plaintext: &[u8]) -> Result<AeadBlob> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(key.into());
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .encrypt((&nonce).into(), plaintext)
         .map_err(|_| anyhow!("aes-gcm encrypt failed"))?;
     Ok(AeadBlob { nonce: b64e(&nonce), ct: b64e(&ct) })
 }
@@ -1023,13 +1023,13 @@ fn aead_seal(key: &[u8; 32], plaintext: &[u8]) -> Result<AeadBlob> {
 /// AES-256-GCM open. `Ok(None)` is a tag mismatch (wrong key); `Err` is
 /// structural corruption (bad base64 / nonce length).
 fn aead_try_open(key: &[u8; 32], blob: &AeadBlob) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    let nonce = b64d(&blob.nonce).context("vault: nonce")?;
-    if nonce.len() != 12 {
-        bail!("vault: bad nonce length {}", nonce.len());
-    }
+    let nonce: [u8; 12] = b64d(&blob.nonce)
+        .context("vault: nonce")?
+        .try_into()
+        .map_err(|v: Vec<u8>| anyhow!("vault: bad nonce length {}", v.len()))?;
     let ct = b64d(&blob.ct).context("vault: ciphertext")?;
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    match cipher.decrypt(Nonce::from_slice(&nonce), ct.as_ref()) {
+    let cipher = Aes256Gcm::new(key.into());
+    match cipher.decrypt((&nonce).into(), ct.as_ref()) {
         Ok(pt) => Ok(Some(Zeroizing::new(pt))),
         Err(_) => Ok(None),
     }

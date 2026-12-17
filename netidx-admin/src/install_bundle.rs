@@ -163,9 +163,11 @@ pub fn identity_files_usable(
         if roots.is_empty() {
             bail!("identity trust bundle is empty");
         }
-        let _ = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(certs, key)?;
+        let _ =
+            rustls::ClientConfig::builder_with_provider(netidx::tls::crypto_provider())
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_client_auth_cert(certs, key)?;
         Ok(())
     })()
     .is_ok()

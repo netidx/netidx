@@ -744,8 +744,8 @@ pub fn inspect_csr(csr_pem: &[u8]) -> Result<CsrSummary> {
     }
     let mut cn: Option<String> = None;
     for entry in req.subject_name().entries_by_nid(openssl::nid::Nid::COMMONNAME) {
-        if let Ok(s) = entry.data().as_utf8() {
-            cn = Some(s.to_string());
+        if let Ok(s) = entry.data().to_string() {
+            cn = Some(s);
             break;
         }
     }
@@ -1406,17 +1406,15 @@ mod tests {
             .next()
             .unwrap()
             .data()
-            .as_utf8()
-            .unwrap()
-            .to_string();
+            .to_string()
+            .unwrap();
         let iss_cn = issuer
             .entries_by_nid(openssl::nid::Nid::COMMONNAME)
             .next()
             .unwrap()
             .data()
-            .as_utf8()
-            .unwrap()
-            .to_string();
+            .to_string()
+            .unwrap();
         assert_eq!(subj_cn, "test-ca");
         assert_eq!(iss_cn, "test-ca");
     }

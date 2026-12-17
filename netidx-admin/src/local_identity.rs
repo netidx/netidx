@@ -35,7 +35,7 @@ pub fn current_user() -> Result<ArcStr> {
     let ok = unsafe {
         GetUserNameExW(NameSamCompatible, Some(PWSTR(buf.as_mut_ptr())), &mut len)
     };
-    if !ok {
+    if ok == 0 {
         bail!(
             "could not determine the current Windows user via \
              GetUserNameEx(NameSamCompatible)"

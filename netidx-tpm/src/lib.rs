@@ -376,7 +376,7 @@ mod ops {
     /// two TPM areas are TPM2Bs and so self-delimiting, which is what
     /// lets the envelope sit after them and still be parsed.
     pub fn seal(dev: &mut dyn Transport, secret: &[u8]) -> Result<Vec<u8>> {
-        use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, aead::Aead};
+        use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
         use rand::Rng;
         let mut key = Zeroizing::new([0u8; ENVELOPE_KEY_BYTES]);
         rand::rng().fill_bytes(&mut key[..]);
@@ -384,8 +384,8 @@ mod ops {
         // under one key however many secrets this host seals.
         let mut nonce = [0u8; ENVELOPE_NONCE_BYTES];
         rand::rng().fill_bytes(&mut nonce);
-        let ciphertext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]))
-            .encrypt(Nonce::from_slice(&nonce), secret)
+        let ciphertext = Aes256Gcm::new((&*key).into())
+            .encrypt((&nonce).into(), secret)
             .map_err(|_| anyhow!("encrypting the enveloped secret failed"))?;
         let mut blob = seal_key(dev, &key[..])?;
         blob.extend_from_slice(&nonce);
@@ -426,7 +426,7 @@ mod ops {
     }
 
     pub fn unseal(dev: &mut dyn Transport, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, aead::Aead};
+        use aes_gcm::{Aes256Gcm, Key, KeyInit, aead::Aead};
         let Some(body) = blob.strip_prefix(super::MAGIC) else {
             if blob.starts_with(super::SE_MAGIC) {
                 bail!(
@@ -437,21 +437,17 @@ mod ops {
             bail!("not a netidx TPM-sealed blob (bad magic)");
         };
         let (key, rest) = unseal_key(dev, body)?;
-        // `Key::from_slice` panics on a wrong length, and what the TPM
-        // hands back is only as long as whatever was sealed.
-        if key.len() != ENVELOPE_KEY_BYTES {
-            bail!(
+        let key: &Key<Aes256Gcm> = (&key[..]).try_into().map_err(|_| {
+            anyhow!(
                 "the sealed envelope key is {} bytes, not {ENVELOPE_KEY_BYTES}",
                 key.len()
-            );
-        }
-        if rest.len() < ENVELOPE_NONCE_BYTES {
-            bail!("sealed blob truncated inside the envelope");
-        }
-        let (nonce, ciphertext) = rest.split_at(ENVELOPE_NONCE_BYTES);
-        let plaintext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key))
-            .decrypt(Nonce::from_slice(nonce), ciphertext)
-            .map_err(|_| {
+            )
+        })?;
+        let (nonce, ciphertext) = rest
+            .split_first_chunk::<ENVELOPE_NONCE_BYTES>()
+            .ok_or_else(|| anyhow!("sealed blob truncated inside the envelope"))?;
+        let plaintext =
+            Aes256Gcm::new(key).decrypt(nonce.into(), ciphertext).map_err(|_| {
                 anyhow!(
                     "the enveloped secret failed authentication — the blob is corrupt"
                 )

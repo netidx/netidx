@@ -14,20 +14,20 @@ opt-level = "s"
 debug = false
 
 [workspace.dependencies]
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 anyhow = "1"
 arcstr = { version = "1", features = ["serde"] }
-argon2 = "0.5"
+argon2 = "0.6"
 async-trait = "0.1"
 arrayvec = "0.7.4"
-base64 = "0.22"
+base64 = "0.23"
 bitflags = "2"
 byteorder = "1"
 bytes = { version = "1", features = ["serde"] }
 cbindgen = "0.29"
 chrono = { version = "^0.4.24", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-compact_str = { version = "0.9", features = ["serde"] }
+compact_str = { version = "0.10", features = ["serde"] }
 crossbeam = "0.8"
 crossbeam-queue = "0.3"
 cross-krb5 = { version = "0.5", default-features = false }
@@ -36,7 +36,7 @@ daemonize = "0.5"
 derive_builder = "0.20"
 digest = "0.11"
 diligent-date-parser = "0.1.4"
-dirs = "6"
+dirs = "7"
 enumflags2 = { version = "0.7", features = ["serde"] }
 env_logger = "0.11"
 escaping = "0.2.3"
@@ -60,24 +60,24 @@ graphix-ast-pack = { version = "0.9.0", path = "../graphix/graphix-ast-pack" }
 hdrhistogram = "7"
 humantime = "2"
 humantime-serde = "1"
-if-addrs = "0.15"
+if-addrs = "0.16"
 immutable-chunkmap = { version = "2.1.8", features = ["pool", "serde"] }
 indexmap = "2"
-keyring = "3"
+keyring = "4"
 log = "0.4"
-mdns-sd = "0.20"
+mdns-sd = "0.23"
 memmap2 = "0.9"
-nix = { version = "0.31", features = ["process", "signal", "hostname", "user"] }
+nix = { version = "0.32", features = ["process", "signal", "hostname", "user"] }
 num_cpus = "1"
 once_cell = "1.17.2"
 openssl = "0.10"
 rpassword = "7"
-packed_struct = "0.10"
-packed_struct_codegen = "0.10"
-parking_lot = "0.12.1"
+packed_struct = "0.12"
+packed_struct_codegen = "0.12"
+parking_lot = "0.13"
 pin-project-lite = "0.2"
 poolshark = { version = "0.2.12" }
-pkcs8 = { version = "0.10", features = ["pem", "encryption", "getrandom"] }
+pkcs8 = { version = "0.11", features = ["pem", "encryption", "getrandom"] }
 proc-macro2 = "1"
 proptest = "1"
 quote = "1"
@@ -101,16 +101,16 @@ seq-macro = "0.3"
 serde_derive = "1"
 serde_json = "1"
 serde = { version = "1", features = ["rc"] }
-sha2 = "0.10"
-sha3 = "0.11"
+sha2 = "0.11"
+sha3 = "0.12"
 sled = { version = "0.34" }
 smallvec = { version = "1", features = ["const_generics", "union"] }
 stacker = "0.1"
-syn = "2"
+syn = "3"
 tempdir = "0.3.7"
 tempfile = "3"
 time = "0.3"
-tpm2-protocol = "=0.19.0"
+tpm2-protocol = "1"
 timer-grid = "0.1"
 tokio-rustls = "0.26"
 tokio = { version = "1", features = [
@@ -128,7 +128,7 @@ tokio = { version = "1", features = [
 triomphe = { version = "0.1.15" }
 uuid = { version = "1", features = ["v4", "serde"] }
 warp = { version = "0.3", features = ["tls"] }
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101", features = [
     "Win32",
     "Win32_Foundation",
     "Win32_Storage",
@@ -151,7 +151,7 @@ windows = { version = "0.62.2", features = [
 ] }
 x509-parser = "0.18"
 zeroize = "1"
-zstd = { version = "0.13", features = ["zstdmt"] }
+zstd = { version = "0.14", features = ["zstdmt"] }
 
 [workspace]
 resolver = "2"

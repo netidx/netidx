@@ -197,19 +197,19 @@ pub fn save_password_for_key(path: &str, password: &str) -> Result<()> {
 /// directly); the returned value is key material — hold it briefly.
 pub fn decrypt_private_key(enc_pem: &str, password: &str) -> Result<Zeroizing<String>> {
     use pkcs8::{
-        EncryptedPrivateKeyInfo, LineEnding, PrivateKeyInfo, SecretDocument,
+        EncryptedPrivateKeyInfoRef, LineEnding, PrivateKeyInfoRef, SecretDocument,
         der::pem::PemLabel,
     };
     let (label, doc) = SecretDocument::from_pem(enc_pem)
         .map_err(|e| anyhow!("parsing private key pem: {e}"))?;
-    if label != EncryptedPrivateKeyInfo::PEM_LABEL {
+    if label != EncryptedPrivateKeyInfoRef::PEM_LABEL {
         bail!("expected an encrypted PKCS#8 private key, got {label:?}");
     }
-    let enc = EncryptedPrivateKeyInfo::try_from(doc.as_bytes())
+    let enc = EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes())
         .map_err(|e| anyhow!("parsing encrypted PKCS#8: {e}"))?;
     let dec = enc.decrypt(password).map_err(|e| anyhow!("decrypting key: {e}"))?;
     let pem = dec
-        .to_pem(PrivateKeyInfo::PEM_LABEL, LineEnding::LF)
+        .to_pem(PrivateKeyInfoRef::PEM_LABEL, LineEnding::LF)
         .map_err(|e| anyhow!("encoding key pem: {e}"))?;
     Ok(pem)
 }
@@ -221,19 +221,19 @@ pub fn decrypt_private_key(enc_pem: &str, password: &str) -> Result<Zeroizing<St
 /// ([`sealed_password_path`]).
 pub fn encrypt_private_key(plain_pem: &str, password: &str) -> Result<String> {
     use pkcs8::{
-        EncryptedPrivateKeyInfo, LineEnding, PrivateKeyInfo, SecretDocument,
-        der::pem::PemLabel, rand_core::OsRng,
+        EncryptedPrivateKeyInfoRef, LineEnding, PrivateKeyInfoRef, SecretDocument,
+        der::pem::PemLabel,
     };
     let (label, doc) = SecretDocument::from_pem(plain_pem)
         .map_err(|e| anyhow!("parsing private key pem: {e}"))?;
-    if label != PrivateKeyInfo::PEM_LABEL {
+    if label != PrivateKeyInfoRef::PEM_LABEL {
         bail!("expected an unencrypted PKCS#8 private key, got {label:?}");
     }
-    let pki = PrivateKeyInfo::try_from(doc.as_bytes())
+    let pki = PrivateKeyInfoRef::try_from(doc.as_bytes())
         .map_err(|e| anyhow!("parsing PKCS#8 structure: {e}"))?;
-    let enc = pki.encrypt(OsRng, password).map_err(|e| anyhow!("encrypting key: {e}"))?;
+    let enc = pki.encrypt(password).map_err(|e| anyhow!("encrypting key: {e}"))?;
     let pem = enc
-        .to_pem(EncryptedPrivateKeyInfo::PEM_LABEL, LineEnding::LF)
+        .to_pem(EncryptedPrivateKeyInfoRef::PEM_LABEL, LineEnding::LF)
         .map_err(|e| anyhow!("encoding encrypted key pem: {e}"))?;
     Ok(pem.to_string())
 }
@@ -246,7 +246,7 @@ pub fn load_private_key(
     path: &str,
 ) -> Result<PrivateKeyDer<'static>> {
     use pkcs8::{
-        EncryptedPrivateKeyInfo, PrivateKeyInfo, SecretDocument, der::pem::PemLabel,
+        EncryptedPrivateKeyInfoRef, PrivateKeyInfoRef, SecretDocument, der::pem::PemLabel,
     };
     debug!("reading key from {}", path);
     let encoded = Zeroizing::new(std::fs::read_to_string(path)?);
@@ -255,8 +255,8 @@ pub fn load_private_key(
         Err(e) => bail!("failed to load pem {}, error: {}", path, e),
     };
     debug!("key label is {}", label);
-    if label == EncryptedPrivateKeyInfo::PEM_LABEL {
-        let doc = match EncryptedPrivateKeyInfo::try_from(doc.as_bytes()) {
+    if label == EncryptedPrivateKeyInfoRef::PEM_LABEL {
+        let doc = match EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()) {
             Ok(doc) => doc,
             Err(e) => bail!("failed to parse encrypted key {}", e),
         };
@@ -270,7 +270,7 @@ pub fn load_private_key(
             PrivateKeyDer::from_pem(SectionKind::PrivateKey, Vec::from(doc.as_bytes()))
                 .ok_or_else(|| anyhow!("invalid key"))?;
         Ok(key)
-    } else if label == PrivateKeyInfo::PEM_LABEL {
+    } else if label == PrivateKeyInfoRef::PEM_LABEL {
         let key =
             PrivateKeyDer::from_pem(SectionKind::PrivateKey, Vec::from(doc.as_bytes()))
                 .ok_or_else(|| anyhow!("invalid key"))?;
@@ -278,6 +278,14 @@ pub fn load_private_key(
     } else {
         bail!("expected a key in pem format")
     }
+}
+
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static DEFAULT: LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+        LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::clone(&DEFAULT))
 }
 
 pub(crate) fn create_tls_connector(
@@ -293,7 +301,9 @@ pub(crate) fn create_tls_connector(
     let certs = load_certs(certificate).context("loading user cert")?;
     let private_key =
         load_private_key(askpass, private_key).context("loading user private key")?;
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .context("building rustls client config")?
         .with_root_certificates(root_store)
         .with_client_auth_cert(certs, private_key)
         .context("building rustls client config")?;
@@ -335,7 +345,11 @@ pub(crate) fn create_tls_acceptor(
         for cert in load_certs(root_certificates)? {
             root_store.add(cert)?;
         }
-        let builder = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
+        let provider = crypto_provider();
+        let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            provider,
+        );
         // A `crl.pem` beside the trust bundle turns on revocation
         // checking: a serial on the list is refused at the handshake.
         // Unknown status stays permitted — a federated bundle may
@@ -354,7 +368,8 @@ pub(crate) fn create_tls_acceptor(
     debug!("loading server private key");
     let private_key = load_private_key(askpass, private_key)?;
     debug!("creating tls acceptor");
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(client_auth)
         .with_single_cert(certs, private_key)?;
     config.session_storage = rustls::server::ServerSessionMemoryCache::new(1024);
