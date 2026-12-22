@@ -44,7 +44,7 @@ use std::{
     sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
-use tokio::{net::TcpListener, task};
+use tokio::{net::TcpListener, task, time::Instant};
 
 /// Control how the publisher picks a bind address.
 ///
@@ -460,7 +460,12 @@ impl Update {
     }
 }
 
-type MsgQ = Sender<(Option<Duration>, Update)>;
+/// A batch of updates queued for a client, along with its deadline if
+/// it was committed with a timeout. A client that has not been sent
+/// the batch by its deadline is disconnected.
+type QueuedUpdate = (Option<Instant>, Update);
+
+type MsgQ = Sender<QueuedUpdate>;
 
 // The set of clients subscribed to a given value is hashconsed.
 // Instead of having a seperate hash table for each published value,
@@ -771,66 +776,36 @@ impl UpdateBatch {
         }
     }
 
+    /// true if committing this batch would do nothing
+    fn is_noop(&self) -> bool {
+        self.updates.is_empty()
+            && self.unsubscribes.as_ref().map(|v| v.len()).unwrap_or(0) == 0
+    }
+
     /// Commit this batch, triggering all queued values to be
     /// sent. Any subscriber that can't accept all the updates within
     /// `timeout` will be disconnected.
+    ///
+    /// The timeout is measured from the time of the commit, so it
+    /// includes any time the updates spend queued behind earlier
+    /// batches. A subscriber that is still accepting updates, but so
+    /// slowly that it has fallen more than `timeout` behind, will be
+    /// disconnected just like one that has stopped completely. The
+    /// timeout is checked about once per second.
+    ///
+    /// Once the batch is queued for every subscriber the returned
+    /// future waits for any subscriber that has fallen behind to
+    /// catch up, or be disconnected, which is how a slow subscriber
+    /// pushes back on the publisher. If you don't want to wait see
+    /// [`commit_without_pushback`](Self::commit_without_pushback).
     pub async fn commit(mut self, timeout: Option<Duration>) {
-        let empty = self.updates.is_empty()
-            && self.unsubscribes.as_ref().map(|v| v.len()).unwrap_or(0) == 0;
-        if empty {
+        if self.is_noop() {
             return;
         }
+        let deadline = deadline(timeout);
         let fut = {
-            let mut batch = BATCH.take();
             let mut pb = self.origin.0.lock();
-            for m in self.updates.drain(..) {
-                match m {
-                    BatchMsg::Update(None, id, v) => {
-                        if let Some(pbl) = pb.by_id.get_mut(&id) {
-                            for cl in pbl.subscribed.iter() {
-                                batch
-                                    .entry(*cl)
-                                    .or_insert_with(Update::new)
-                                    .updates
-                                    .push(publisher::From::Update(id, v.clone()));
-                            }
-                            pbl.current = v;
-                        }
-                    }
-                    BatchMsg::UpdateChanged(id, v) => {
-                        if let Some(pbl) = pb.by_id.get_mut(&id) {
-                            if pbl.current != v {
-                                for cl in pbl.subscribed.iter() {
-                                    batch
-                                        .entry(*cl)
-                                        .or_insert_with(Update::new)
-                                        .updates
-                                        .push(publisher::From::Update(id, v.clone()));
-                                }
-                                pbl.current = v;
-                            }
-                        }
-                    }
-                    BatchMsg::Update(Some(cl), id, v) => batch
-                        .entry(cl)
-                        .or_insert_with(Update::new)
-                        .updates
-                        .push(publisher::From::Update(id, v)),
-                }
-            }
-            if let Some(usubs) = &mut self.unsubscribes {
-                for (cl, id) in usubs.drain(..) {
-                    let update = batch.entry(cl).or_insert_with(Update::new);
-                    match &mut update.unsubscribes {
-                        Some(u) => u.push(id),
-                        None => {
-                            let mut u = UNSUBS.take();
-                            u.push(id);
-                            update.unsubscribes = Some(u);
-                        }
-                    }
-                }
-            }
+            let mut batch = pb.apply_batch(&mut self.updates, &mut self.unsubscribes);
             future::join_all(
                 batch
                     .drain()
@@ -838,12 +813,89 @@ impl UpdateBatch {
                         pb.clients.get(&cl).map(move |cl| (cl.msg_queue.clone(), batch))
                     })
                     .map(|(mut q, batch)| async move {
-                        let _: Result<_, _> = q.send((timeout, batch)).await;
+                        let _: Result<_, _> = q.send((deadline, batch)).await;
                     }),
             )
         };
         fut.await;
     }
+
+    /// Commit this batch without waiting for slow subscribers.
+    ///
+    /// This does the same thing as [`commit`](Self::commit), except
+    /// that it returns as soon as the batch has been queued for every
+    /// subscriber. It never waits for a subscriber that has fallen
+    /// behind to catch up. It does not block, and it may be called
+    /// from outside the async runtime.
+    ///
+    /// `timeout` means exactly what it does for `commit`, any
+    /// subscriber that has not accepted all the updates in this batch
+    /// within `timeout` of the commit will be disconnected.
+    ///
+    /// # Queues can grow without bound
+    ///
+    /// Since there is no pushback, nothing limits the number of
+    /// batches that can be queued for a subscriber that is consuming
+    /// them more slowly than you are committing them. It is your
+    /// responsibility to deal with that, either by limiting the rate
+    /// at which you commit, or by passing a `timeout` so that a
+    /// subscriber that falls too far behind is disconnected, which
+    /// frees everything queued for it. If `timeout` is `None` the
+    /// queue of a subscriber that has stopped reading will grow for
+    /// as long as you keep committing.
+    ///
+    /// # You must yield to the runtime
+    ///
+    /// Committing only queues the batch. It is sent to each
+    /// subscriber by a task running on the async runtime. `commit`
+    /// yields to the runtime whenever a subscriber falls behind, but
+    /// this function never does. If you call it in a loop from an
+    /// async task, then that loop must regularly await something
+    /// that really does yield, for example `tokio::task::yield_now`
+    /// or a sleep.
+    ///
+    /// This matters most on a single threaded runtime, where the
+    /// tasks that send to subscribers can't run at all until your
+    /// task yields. A loop that commits without yielding sends
+    /// nothing, and every batch it commits stays in memory. Since the
+    /// timeout is measured from the time of the commit, the batches
+    /// also keep getting older while they wait. When the loop finally
+    /// does yield, every subscriber with a queued batch older than
+    /// its `timeout` is disconnected, even though none of them were
+    /// slow.
+    ///
+    /// On a multi threaded runtime the sending tasks can run on
+    /// other worker threads, so this is much less likely. It can
+    /// still happen if every worker thread is busy with tasks that
+    /// don't yield.
+    pub fn commit_without_pushback(mut self, timeout: Option<Duration>) {
+        if self.is_noop() {
+            return;
+        }
+        let deadline = deadline(timeout);
+        let mut pb = self.origin.0.lock();
+        let mut batch = pb.apply_batch(&mut self.updates, &mut self.unsubscribes);
+        // we queue the updates before we release the lock so that
+        // when multiple threads are committing every client is sent
+        // their batches in the same order they were applied to the
+        // publisher.
+        for (cl, update) in batch.drain() {
+            if let Some(cl) = pb.clients.get(&cl) {
+                // every sender is guaranteed one slot in the queue
+                // regardless of how full it is, and a new clone of
+                // the sender has never used its slot, so this can
+                // only fail if the client has gone away.
+                let _: Result<_, _> = cl.msg_queue.clone().try_send((deadline, update));
+            }
+        }
+    }
+}
+
+/// The deadline of a batch committed now with the specified timeout.
+fn deadline(timeout: Option<Duration>) -> Option<Instant> {
+    // a timeout too large to represent as a deadline can never
+    // expire, which is the same as not having one.
+    timeout.and_then(|t| Instant::now().checked_add(t))
 }
 
 #[derive(Debug)]
@@ -905,6 +957,67 @@ struct PublisherInner {
 }
 
 impl PublisherInner {
+    /// Apply a batch of updates. Set the current value of everything
+    /// it updates and return, for each client, the updates it should
+    /// be sent as a result. `updates` and `unsubscribes` are left
+    /// empty.
+    fn apply_batch(
+        &mut self,
+        updates: &mut GPooled<Vec<BatchMsg>>,
+        unsubscribes: &mut Option<GPooled<Vec<(ClId, Id)>>>,
+    ) -> GPooled<IntMap<ClId, Update>> {
+        let mut batch = BATCH.take();
+        for m in updates.drain(..) {
+            match m {
+                BatchMsg::Update(None, id, v) => {
+                    if let Some(pbl) = self.by_id.get_mut(&id) {
+                        for cl in pbl.subscribed.iter() {
+                            batch
+                                .entry(*cl)
+                                .or_insert_with(Update::new)
+                                .updates
+                                .push(publisher::From::Update(id, v.clone()));
+                        }
+                        pbl.current = v;
+                    }
+                }
+                BatchMsg::UpdateChanged(id, v) => {
+                    if let Some(pbl) = self.by_id.get_mut(&id) {
+                        if pbl.current != v {
+                            for cl in pbl.subscribed.iter() {
+                                batch
+                                    .entry(*cl)
+                                    .or_insert_with(Update::new)
+                                    .updates
+                                    .push(publisher::From::Update(id, v.clone()));
+                            }
+                            pbl.current = v;
+                        }
+                    }
+                }
+                BatchMsg::Update(Some(cl), id, v) => batch
+                    .entry(cl)
+                    .or_insert_with(Update::new)
+                    .updates
+                    .push(publisher::From::Update(id, v)),
+            }
+        }
+        if let Some(usubs) = unsubscribes {
+            for (cl, id) in usubs.drain(..) {
+                let update = batch.entry(cl).or_insert_with(Update::new);
+                match &mut update.unsubscribes {
+                    Some(u) => u.push(id),
+                    None => {
+                        let mut u = UNSUBS.take();
+                        u.push(id);
+                        update.unsubscribes = Some(u);
+                    }
+                }
+            }
+        }
+        batch
+    }
+
     fn is_advertised(&self, path: &Path) -> bool {
         self.advertised
             .iter()

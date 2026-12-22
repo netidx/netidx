@@ -1,6 +1,6 @@
 use super::{
-    ClId, Client, Event, PublisherInner, PublisherWeak, SendResult, Update, WriteRequest,
-    BATCHES,
+    ClId, Client, Event, PublisherInner, PublisherWeak, QueuedUpdate, SendResult,
+    WriteRequest, BATCHES,
 };
 use crate::{
     channel::{self, Channel, K5CtxWrap, ReadChannel, WriteChannel},
@@ -28,7 +28,7 @@ use futures::{
     },
     prelude::*,
     select_biased,
-    stream::{FuturesUnordered, SelectAll},
+    stream::{FusedStream, FuturesUnordered, SelectAll},
 };
 use log::{debug, info};
 use nohash::IntMap;
@@ -283,6 +283,63 @@ enum BlockedWrite {
 type BlockedWriteFut =
     Pin<Box<dyn Future<Output = BlockedWrite> + Send + Sync + 'static>>;
 
+/// Fail if `deadline` has passed.
+fn check_deadline(deadline: Option<Instant>) -> Result<()> {
+    match deadline {
+        Some(deadline) if Instant::now() > deadline => bail!("client timed out"),
+        Some(_) | None => Ok(()),
+    }
+}
+
+/// The queue of update batches waiting to be sent to a client.
+///
+/// We can't process the next batch until the previous one has been
+/// flushed, however we still take it off the queue while we wait so
+/// that we can see its deadline. Otherwise a batch with no deadline
+/// that is stuck flushing would hide the deadline of the batch behind
+/// it, and the client would never time out.
+///
+/// We only read one batch ahead, reading more would defeat the push
+/// back on the publisher that comes from leaving batches in the
+/// queue. As a result one more batch than `slack` can be queued for a
+/// client before there is push back, and a deadline is still hidden
+/// if there are two or more batches with no deadline in front of it.
+struct UpdateQueue {
+    queue: Receiver<QueuedUpdate>,
+    next: Option<QueuedUpdate>,
+}
+
+impl UpdateQueue {
+    fn new(queue: Receiver<QueuedUpdate>) -> Self {
+        Self { queue, next: None }
+    }
+
+    /// The deadline of the batch we have read ahead, if there is
+    /// one and it has a deadline.
+    fn deadline(&self) -> Option<Instant> {
+        self.next.as_ref().and_then(|(deadline, _)| *deadline)
+    }
+
+    /// Wait for the next batch to process. Return None if there are
+    /// no more batches and there never will be because the publisher
+    /// has gone away.
+    ///
+    /// If `flushing` is true then we can't process a batch yet, so
+    /// this will read ahead one batch if it can and then wait
+    /// forever. A batch that has been read ahead is kept if this
+    /// future is dropped, and is returned by a later call.
+    async fn next(&mut self, flushing: bool) -> Option<QueuedUpdate> {
+        if self.next.is_none() && !self.queue.is_terminated() {
+            self.next = self.queue.next().await;
+        }
+        if flushing {
+            future::pending().await
+        } else {
+            self.next.take()
+        }
+    }
+}
+
 struct ClientCtx {
     desired_auth: DesiredAuth,
     client: ClId,
@@ -292,8 +349,11 @@ struct ClientCtx {
     write_batches:
         IntMap<ChanId, (GPooled<Vec<WriteRequest>>, Sender<GPooled<Vec<WriteRequest>>>)>,
     blocked_writes: FuturesUnordered<BlockedWriteFut>,
-    flushing_updates: Option<Instant>,
-    flush_timeout: Option<Duration>,
+    /// true if we have queued a batch of updates to the connection
+    /// that has not yet been flushed.
+    flushing_updates: bool,
+    /// the deadline of the batch we are flushing, if it has one.
+    flush_deadline: Option<Instant>,
     deferred_subs: DeferredSubs,
     deferred_subs_batch: Vec<(Path, Permissions)>,
     wait_write_res: Vec<(Id, WriteId, oneshot::Receiver<Value>)>,
@@ -321,8 +381,8 @@ impl ClientCtx {
             batch: Vec::new(),
             write_batches: HashMap::default(),
             blocked_writes: FuturesUnordered::new(),
-            flushing_updates: None,
-            flush_timeout: None,
+            flushing_updates: false,
+            flush_deadline: None,
             deferred_subs,
             deferred_subs_batch: Vec::new(),
             wait_write_res: Vec::new(),
@@ -603,9 +663,12 @@ impl ClientCtx {
     fn handle_updates(
         &mut self,
         con: &mut WriteChannel,
-        (timeout, mut up): (Option<Duration>, Update),
+        (deadline, mut up): QueuedUpdate,
     ) -> Result<()> {
         use publisher::To;
+        // the batch may have expired while it was waiting in the
+        // queue behind the batches we flushed before it.
+        check_deadline(deadline)?;
         for m in up.updates.drain(..) {
             con.queue_send(&m)?
         }
@@ -619,10 +682,8 @@ impl ClientCtx {
         }
         if con.bytes_queued() > 0 {
             self.msg_sent = true;
-            self.flush_timeout = timeout;
-            if self.flushing_updates.is_none() {
-                self.flushing_updates = Some(Instant::now());
-            }
+            self.flushing_updates = true;
+            self.flush_deadline = deadline;
         }
         Ok(())
     }
@@ -630,23 +691,13 @@ impl ClientCtx {
     async fn run(
         mut self,
         con: TcpStream,
-        mut updates: Receiver<(Option<Duration>, Update)>,
+        updates: Receiver<QueuedUpdate>,
     ) -> Result<()> {
         async fn flush(c: &mut WriteChannel) -> Result<()> {
             if c.bytes_queued() > 0 {
                 c.flush().await
             } else {
                 future::pending().await
-            }
-        }
-        async fn read_updates(
-            flushing: bool,
-            c: &mut Receiver<(Option<Duration>, Update)>,
-        ) -> Option<(Option<Duration>, Update)> {
-            if flushing {
-                future::pending().await
-            } else {
-                c.next().await
             }
         }
         async fn read_from_subscriber(
@@ -668,6 +719,7 @@ impl ClientCtx {
                 }
             }
         }
+        let mut updates = UpdateQueue::new(updates);
         let mut hb = time::interval(HB);
         let (mut read_con, mut write_con) =
             time::timeout(HELLO_TIMEOUT, self.hello(con)).await??.split();
@@ -675,19 +727,18 @@ impl ClientCtx {
             select_biased! {
                 r = flush(&mut write_con).fuse() => {
                     r?;
-                    self.flushing_updates = None;
-                    self.flush_timeout = None;
+                    self.flushing_updates = false;
+                    self.flush_deadline = None;
                 },
                 _ = hb.tick().fuse() => {
                     if !self.msg_sent {
                         write_con.queue_send(&publisher::From::Heartbeat)?;
                     }
                     self.msg_sent = false;
-                    if let (Some(ts), Some(timeout)) = (self.flushing_updates, self.flush_timeout) {
-                        if ts.elapsed() > timeout {
-                            bail!("client timed out")
-                        }
-                    }
+                    // the batch we are flushing, and the one waiting
+                    // behind it, must both make their deadlines
+                    check_deadline(self.flush_deadline)?;
+                    check_deadline(updates.deadline())?;
                 },
                 s = self.deferred_subs.next() =>
                     self.handle_deferred_sub(&mut write_con, s)?,
@@ -703,7 +754,7 @@ impl ClientCtx {
                         self.msg_sent = true;
                     },
                 },
-                u = read_updates(self.flushing_updates.is_some(), &mut updates).fuse() => {
+                u = updates.next(self.flushing_updates).fuse() => {
                     match u {
                         None => break Ok(()),
                         Some(u) => self.handle_updates(&mut write_con, u)?,
@@ -779,5 +830,66 @@ pub(super) async fn start(
     drop(serv);
     if let Some(stopped) = stopped {
         let _ = stopped.send(());
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::publisher::Update;
+
+    /// Poll the queue once, None means it is not ready.
+    fn poll(q: &mut UpdateQueue, flushing: bool) -> Option<Option<QueuedUpdate>> {
+        futures::future::FutureExt::now_or_never(q.next(flushing))
+    }
+
+    #[test]
+    fn check_deadline_expired() {
+        let now = Instant::now();
+        assert!(check_deadline(None).is_ok());
+        assert!(check_deadline(Some(now + Duration::from_secs(60))).is_ok());
+        assert!(check_deadline(Some(now - Duration::from_secs(1))).is_err());
+    }
+
+    #[test]
+    fn update_queue_reads_ahead_while_flushing() {
+        let (mut tx, rx) = channel(3);
+        let mut q = UpdateQueue::new(rx);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        tx.try_send((None, Update::new())).unwrap();
+        tx.try_send((Some(deadline), Update::new())).unwrap();
+        // we aren't flushing, so the first batch is ours to process
+        let (first, _) = poll(&mut q, false).unwrap().unwrap();
+        assert_eq!(first, None);
+        assert_eq!(q.deadline(), None);
+        // while the first batch, which has no deadline, is flushing we
+        // can't have the second one, but we must see its deadline
+        assert!(poll(&mut q, true).is_none());
+        assert_eq!(q.deadline(), Some(deadline));
+        // it is kept until we are able to process it
+        assert!(poll(&mut q, true).is_none());
+        assert_eq!(q.deadline(), Some(deadline));
+        let (second, _) = poll(&mut q, false).unwrap().unwrap();
+        assert_eq!(second, Some(deadline));
+        assert_eq!(q.deadline(), None);
+        // the queue is now empty, but it is not closed
+        assert!(poll(&mut q, false).is_none());
+    }
+
+    #[test]
+    fn update_queue_closed_while_flushing() {
+        let (mut tx, rx) = channel(3);
+        let mut q = UpdateQueue::new(rx);
+        tx.try_send((None, Update::new())).unwrap();
+        drop(tx);
+        // the publisher going away while we are flushing must not end
+        // the wait, or lose the batch we read ahead
+        assert!(poll(&mut q, true).is_none());
+        assert!(poll(&mut q, true).is_none());
+        assert!(poll(&mut q, false).unwrap().is_some());
+        // once it is processed there is nothing left
+        assert!(poll(&mut q, true).is_none());
+        assert!(poll(&mut q, false).unwrap().is_none());
+        assert!(poll(&mut q, false).unwrap().is_none());
     }
 }

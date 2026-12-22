@@ -704,6 +704,102 @@ mod publisher {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_consumer_without_pushback() -> Result<()> {
+        let _ = env_logger::try_init();
+        let resolver = {
+            use crate::resolver_server::config::{self, file};
+            let cfg = file::ConfigBuilder::default()
+                .member_servers(vec![file::MemberServerBuilder::default()
+                    .auth(file::Auth::Anonymous)
+                    .addr("127.0.0.1:0".parse()?)
+                    .bind_addr("127.0.0.1".parse()?)
+                    .build()?])
+                .build()?;
+            let cfg = config::Config::from_file(cfg)?;
+            crate::resolver_server::Server::new(cfg, false, 0).await?
+        };
+        let addr = *resolver.local_addr();
+        let cfg = {
+            use crate::config::{self, file, DefaultAuthMech};
+            let cfg = file::ConfigBuilder::default()
+                .addrs(vec![(addr, file::Auth::Anonymous)])
+                .default_auth(DefaultAuthMech::Anonymous)
+                .default_bind_config("local")
+                .build()?;
+            config::Config::from_file(cfg)?
+        };
+        let timeout = Duration::from_secs(10);
+        let publisher = PublisherBuilder::new(cfg.clone()).slack(3).build().await?;
+        let v = publisher.publish(Path::from("/local/foo"), Value::from(42))?;
+        let (ev_tx, mut ev_rx) = mpsc::unbounded();
+        publisher.events(ev_tx);
+        // the fast consumer subscribes first, and alone, so that we
+        // know which client it is.
+        let subscriber = SubscriberBuilder::new(cfg.clone()).build()?;
+        let s = subscriber.subscribe(Path::from("/local/foo"));
+        let (tx, mut rx) = mpsc::channel(3);
+        s.updates(UpdatesFlags::empty(), tx);
+        let fast = loop {
+            match time::timeout(timeout, ev_rx.next()).await? {
+                Some(PEvent::Subscribe(_, cl)) => break cl,
+                Some(PEvent::Unsubscribe(_, _)) | Some(PEvent::Destroyed(_)) => (),
+                None => bail!("publisher events ended"),
+            }
+        };
+        let slow_sub: JoinHandle<Result<()>> = task::spawn(async move {
+            let subscriber = SubscriberBuilder::new(cfg).build()?;
+            let s = subscriber.subscribe(Path::from("/local/foo"));
+            let (tx, rx) = mpsc::channel(3);
+            s.updates(UpdatesFlags::empty(), tx);
+            future::pending::<()>().await;
+            drop(rx);
+            Ok(())
+        });
+        let pb: JoinHandle<()> = task::spawn(async move {
+            loop {
+                let mut batch = publisher.start_batch();
+                for i in 0..1000 {
+                    v.update(&mut batch, Value::from(i));
+                }
+                batch.commit_without_pushback(Some(timeout));
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let start = Instant::now();
+        let mut last_update = Instant::now();
+        let mut hb = time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = hb.tick() => {
+                    // there is no pushback, so the slow consumer
+                    // should never hold up the fast one, even for the
+                    // time it takes to time out.
+                    if last_update.elapsed() > timeout / 2 {
+                        bail!("updates stopped, the slow consumer pushed back!")
+                    }
+                    if start.elapsed() > timeout * 5 {
+                        bail!("the slow consumer was never disconnected!")
+                    }
+                },
+                e = ev_rx.select_next_some() => match e {
+                    PEvent::Unsubscribe(_, cl) if cl == fast => {
+                        bail!("the fast consumer was disconnected!")
+                    }
+                    // the slow consumer timed out, we are done
+                    PEvent::Unsubscribe(_, _) => break,
+                    PEvent::Subscribe(_, _) | PEvent::Destroyed(_) => (),
+                },
+                _ = rx.select_next_some() => {
+                    last_update = Instant::now();
+                }
+            }
+        }
+        slow_sub.abort();
+        pb.abort();
+        Ok(())
+    }
+
     struct PTestPub(mpsc::UnboundedSender<(bool, oneshot::Sender<()>)>);
 
     impl PTestPub {
