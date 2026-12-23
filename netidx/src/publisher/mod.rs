@@ -647,7 +647,9 @@ impl fmt::Debug for ExtendedAuthWrap {
 
 /// A published value.
 ///
-/// When dropped, the value will be unpublished.
+/// When dropped, the value will be unpublished, and updates to it in batches
+/// that are not yet committed are discarded. Commit first if subscribers should
+/// see the last one.
 #[derive(Debug)]
 pub struct Val(Id);
 
@@ -676,6 +678,9 @@ impl Val {
     ///
     /// Clients that subscribe after an update is queued, but before
     /// the batch is committed will still receive the update.
+    ///
+    /// If the `Val` is dropped before the batch is committed the
+    /// update is discarded.
     pub fn update<T: Into<Value>>(&self, batch: &mut UpdateBatch, v: T) {
         batch.updates.push(BatchMsg::Update(None, self.0, v.into()))
     }
