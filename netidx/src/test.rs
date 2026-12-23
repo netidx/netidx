@@ -3086,10 +3086,11 @@ mod errors {
         // the publisher stays up, it just stops publishing this
         drop(v);
         pb.flushed().await;
-        assert_eq!(
-            e.next(TO).await,
-            Some((d.id(), errs(&[SubscribeError::Unpublished])))
-        );
+        let (id, errors) = e.next(TO).await.unwrap();
+        assert_eq!(id, d.id());
+        // the first retry may have failed too by the time anyone is told
+        assert!(errors.contains(SubscribeError::Unpublished), "{errors}");
+        assert!(!errors.contains(SubscribeError::ConnectionLost), "{errors}");
         drop((pb, server));
         Ok(())
     }
@@ -4028,7 +4029,9 @@ mod errors {
 }
 
 mod server_review {
-    use super::errors::{anon_server, pmap, tls_client, tls_cluster, tls_member_id_map};
+    use super::errors::{anon_server, tls_client, tls_cluster};
+    #[cfg(unix)]
+    use super::errors::{pmap, tls_member_id_map};
     use crate::{
         channel::{self, Channel},
         config::{Config as ClientConfig, DefaultAuthMech, file as cfile},
@@ -4439,8 +4442,10 @@ mod server_review {
 
     /// An id map whose answer is the contents of a file, and which first
     /// sleeps for as long as another says.
+    #[cfg(unix)]
     struct IdMap(tempfile::TempDir);
 
+    #[cfg(unix)]
     impl IdMap {
         fn new(groups: &str) -> IdMap {
             use std::os::unix::fs::PermissionsExt;
@@ -4471,6 +4476,7 @@ mod server_review {
         }
     }
 
+    #[cfg(unix)]
     fn staff_cfg(port: u16, map: &IdMap, timeout: u64) -> sfile::Config {
         let mut m = tls_member_id_map(port, map.cmd());
         m.id_map_timeout = Some(timeout);
@@ -4678,7 +4684,7 @@ mod server_review {
     }
 
     /// Memory held for connections that are gone.
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(unix, target_env = "gnu"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_closed_connection_leaves_nothing_behind() -> Result<()> {
         if !crate::test::alone(

@@ -290,6 +290,7 @@ mod tests {
         assert!(acceptable(&anonymous, &with_tls).is_err());
     }
 
+    #[cfg(unix)]
     fn json(addrs: &[&str]) -> String {
         let addrs =
             addrs.iter().map(|a| serde_json::json!([a, "Anonymous"])).collect::<Vec<_>>();

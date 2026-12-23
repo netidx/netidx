@@ -774,6 +774,7 @@ fn a_publisher_can_be_dropped_outside_the_runtime() {
     }
 }
 
+#[cfg(unix)]
 /// These two hold a process wide lock for ever, so run each alone
 fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
