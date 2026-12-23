@@ -188,6 +188,12 @@ mod resolver {
         }
 
         async fn new() -> Ctx {
+            Self::with_writer_ttl(120).await
+        }
+
+        /// The servers forget a publisher they have not heard from in `ttl`
+        /// seconds.
+        async fn with_writer_ttl(ttl: u64) -> Ctx {
             const CLUSTERS: [&str; 5] = ["local", "root", "huge0", "huge1", "huge1-sub"];
             let read = |cluster: &str, side: &str| {
                 std::fs::read_to_string(format!("../cfg/complex-{cluster}-{side}.json"))
@@ -208,8 +214,12 @@ mod resolver {
                     cfg.replace(&format!("\"{addr}\""), &format!("\"{free}\""))
                 })
             };
-            let servers =
-                CLUSTERS.map(|c| ServerConfig::parse(&read(c, "server")).unwrap());
+            let servers = CLUSTERS.map(|c| {
+                let ttl = format!("\"writer_ttl\": {ttl}");
+                let cfg = read(c, "server").replace("\"writer_ttl\": 120", &ttl);
+                assert!(cfg.contains(&ttl));
+                ServerConfig::parse(&cfg).unwrap()
+            });
             let [cfg_local, cfg_root, cfg_huge0, cfg_huge1, cfg_huge1_sub] =
                 CLUSTERS.map(|c| ClientConfig::parse(&read(c, "client")).unwrap());
             let mut listeners = listeners.into_iter().map(|(_, listener)| listener);
@@ -405,6 +415,57 @@ mod resolver {
                 assert_eq!(found, paths);
             }
         }
+    }
+
+    /// Asked for changes, a reader has to hear from every cluster above it,
+    /// or it says nothing changed when something did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_several_levels_down_hears_of_changes_in_every_cluster_above_it() {
+        let _ = env_logger::try_init();
+        let ctx = Ctx::new().await;
+        let addrs = ["127.0.0.1:5543".parse().unwrap()];
+        let w = ResolverWrite::new(
+            ctx.cfg_root.clone(),
+            DesiredAuth::Anonymous,
+            addrs[0],
+            PublisherPriority::Normal,
+        )
+        .unwrap();
+        let r = ResolverRead::new(ctx.cfg_local.clone(), DesiredAuth::Anonymous);
+        let mut trackers = [(); 8].map(|()| ChangeTracker::new(p("/")));
+        for i in 0..20 {
+            let path = Path::from(format!("/tmp/{i}"));
+            w.publish([path.clone()]).await.unwrap();
+            ctx.settled(&[path], &addrs).await;
+            let checks = trackers.iter_mut().map(|t| r.check_changed(t));
+            for changed in future::join_all(checks).await {
+                assert!(changed.unwrap());
+            }
+        }
+    }
+
+    /// Publishing something higher up must not cost a writer what it holds on
+    /// the clusters it passes on the way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_writer_several_levels_down_keeps_what_it_published_on_the_way_up() {
+        const TTL: u64 = 2;
+        let _ = env_logger::try_init();
+        let ctx = Ctx::with_writer_ttl(TTL).await;
+        let addrs = ["127.0.0.1:5543".parse().unwrap()];
+        let paths = [p("/app/huge1/sub/x"), p("/app/huge1/x"), p("/tmp/x")];
+        let w = ResolverWrite::new(
+            ctx.cfg_local.clone(),
+            DesiredAuth::Anonymous,
+            addrs[0],
+            PublisherPriority::Normal,
+        )
+        .unwrap();
+        for path in &paths {
+            w.publish([path.clone()]).await.unwrap();
+            ctx.settled(&[path.clone()], &addrs).await;
+        }
+        time::sleep(Duration::from_secs(3 * TTL)).await;
+        ctx.settled(&paths, &addrs).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

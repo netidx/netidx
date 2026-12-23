@@ -44,12 +44,9 @@ use std::{
     collections::{
         BTreeMap,
         Bound::{self, Included, Unbounded},
-        HashMap,
         hash_map::Entry,
     },
-    error,
-    fmt::{self, Debug},
-    hash::Hash,
+    error, fmt,
     iter::IntoIterator,
     marker::PhantomData,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -352,10 +349,6 @@ where
     /// True if dropping the connection loses nothing. A write connection
     /// holds what was published through it, so it is never dropped.
     const STATELESS: bool;
-    /// What makes two referrals the same cluster, to be reached by one
-    /// connection.
-    type Cluster: Hash + Eq + Debug;
-    fn cluster(referral: &Arc<Referral>) -> Self::Cluster;
     /// `deadline` is the budget for the whole request, referrals included.
     fn send(
         &mut self,
@@ -366,13 +359,6 @@ where
 
 impl Connection<ToRead, FromRead> for ReadClient {
     const STATELESS: bool = true;
-    /// The same members. Every parent is referred to as `/`, so on the way up
-    /// from a cluster several levels down the path is the same for each.
-    type Cluster = Arc<Referral>;
-
-    fn cluster(referral: &Arc<Referral>) -> Arc<Referral> {
-        referral.clone()
-    }
 
     fn new(
         resolver: watch::Receiver<Arc<Referral>>,
@@ -397,13 +383,6 @@ impl Connection<ToRead, FromRead> for ReadClient {
 
 impl Connection<ToWrite, FromWrite> for WriteClient {
     const STATELESS: bool = false;
-    /// The same mount point. When a referral to it names other members the
-    /// connection goes to them, and takes what it has published along.
-    type Cluster = Path;
-
-    fn cluster(referral: &Arc<Referral>) -> Path {
-        referral.path.clone()
-    }
 
     fn new(
         resolver: watch::Receiver<Arc<Referral>>,
@@ -436,24 +415,31 @@ impl Connection<ToWrite, FromWrite> for WriteClient {
     }
 }
 
+/// A server is a member of one cluster, so two referrals that share a member
+/// are to the same one. Their paths don't tell: a server refers to its parent
+/// as `/` whichever cluster that is, and a cluster is `/` to its children and
+/// its mount point to its parent.
+fn same_cluster(a: &Referral, b: &Referral) -> bool {
+    a.addrs.iter().any(|(a, _)| b.addrs.iter().any(|(b, _)| a == b))
+}
+
 #[derive(Debug)]
 struct ResolverWrapInner<C, T, F>
 where
-    C: Connection<T, F>,
-    T: ToPath + Send + Sync + 'static,
-    F: ToReferral + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    F: Send + Sync + 'static,
 {
     router: Router,
     desired_auth: DesiredAuth,
     /// The local cluster, which can change under us as members are added and
     /// removed. Its members come from the config, through this watch, so its
-    /// connection is kept apart from `by_server`.
+    /// connection is kept apart from `referred`.
     default: watch::Receiver<Arc<Referral>>,
     default_con: Option<C>,
-    /// The referred clusters. A referral naming other members of one reaches
-    /// its connection through the watch, so the connection follows the
-    /// cluster and keeps what it holds.
-    by_server: HashMap<C::Cluster, (watch::Sender<Arc<Referral>>, C)>,
+    /// The clusters referrals have led to, see `same_cluster`. When one names
+    /// other members its connection hears of it through the watch, so the
+    /// connection follows the cluster and keeps what it holds.
+    referred: Vec<(watch::Sender<Arc<Referral>>, C)>,
     writer_addr: SocketAddr,
     priority: PublisherPriority,
     secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
@@ -513,7 +499,11 @@ where
                 }
                 self.default_con.as_mut().unwrap().send(deadline, batch)
             }
-            Some(r) => match self.by_server.get_mut(&C::cluster(&r)) {
+            Some(r) => match self
+                .referred
+                .iter_mut()
+                .find(|(known, _)| same_cluster(&known.borrow(), &r))
+            {
                 Some((referral, con)) => {
                     if **referral.borrow() != *r {
                         referral.send_replace(r);
@@ -521,9 +511,9 @@ where
                     con.send(deadline, batch)
                 }
                 None => {
-                    if self.by_server.len() >= MAX_REFERRALS {
+                    if self.referred.len() >= MAX_REFERRALS {
                         if C::STATELESS {
-                            self.by_server.clear()
+                            self.referred.clear()
                         } else {
                             warn!(
                                 "a writer referred to more than {MAX_REFERRALS} clusters; \
@@ -541,7 +531,7 @@ where
                         self.tls.clone(),
                         self.events.clone(),
                     );
-                    self.by_server.insert(C::cluster(&r), (referral, con.clone()));
+                    self.referred.push((referral, con.clone()));
                     con.send(deadline, batch)
                 }
             },
@@ -552,9 +542,8 @@ where
 #[derive(Debug, Clone)]
 struct ResolverWrap<C, T, F>(Arc<Mutex<ResolverWrapInner<C, T, F>>>)
 where
-    C: Connection<T, F>,
-    T: ToPath + Send + Sync + 'static,
-    F: ToReferral + Send + Sync + 'static;
+    T: Send + Sync + 'static,
+    F: Send + Sync + 'static;
 
 impl<C, T, F> ResolverWrap<C, T, F>
 where
@@ -586,7 +575,7 @@ where
             desired_auth,
             default: rx,
             default_con: None,
-            by_server: HashMap::new(),
+            referred: Vec::new(),
             writer_addr,
             priority,
             secrets,
@@ -616,7 +605,7 @@ where
             let mut batch = inner.ti_pool.take();
             batch.push((0, msg.clone()));
             waiters.push(inner.send_to_server(deadline, None, batch));
-            for (_, con) in inner.by_server.values_mut() {
+            for (_, con) in inner.referred.iter_mut() {
                 let mut batch = inner.ti_pool.take();
                 batch.push((0, msg.clone()));
                 waiters.push(con.send(deadline, batch));
