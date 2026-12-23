@@ -785,6 +785,9 @@ impl Store {
         // check_changed_hears_of_every_replaced_row,
         // check_changed_hears_of_a_replaced_path, a_change_number_is_not_used_again. Fix
         // (tried): one counter per shard that only goes up. In 0.32.0. (rv-server-07)
+        // 2026-12-23 claude: Read, not tested: the numbers also start again when the
+        // resolver restarts, so check_changed can miss a change across a restart.
+        // Starting the counter from the clock would cover that.
         self.published_by_level
             .get(&Path::levels(path))
             .and_then(|l| l.get(path).map(|cn| *cn))

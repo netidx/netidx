@@ -863,6 +863,11 @@ impl Store {
         }))
         .await
         .into_iter()
+        // CR claude for claude: [risk/low] Panics if a shard task has died, and
+        // ClinfosInner::remove then leaves the address as CleaningUp for good. The next
+        // publisher from that address waits for it while holding the clinfos lock, which
+        // stops every other publisher's hello. Read, not tested. Fix: a dead shard should
+        // end the server, not one task. (rv-server-29)
         .flat_map(|s| s.unwrap().into_iter().map(ToWrite::Unpublish))
         .collect::<Vec<_>>();
         published_paths.shuffle(&mut rng());

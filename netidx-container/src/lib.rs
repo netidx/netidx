@@ -231,6 +231,10 @@ impl ContainerInner {
     }
 
     fn get_root(&self, path: &Path) -> Option<(&Path, &DefaultHandle)> {
+        // CR claude for claude: [bug/medium] The mistake in (rv-server-05): with roots
+        // /db and /db-old, a path under /db is refused as "non root path". starts_with
+        // also takes /foobar to be under /foo. Read, not tested. Fix: the shared lookup
+        // by ancestor. (rv-container-01)
         match self
             .roots
             .range::<str, (Bound<&str>, Bound<&str>)>((

@@ -206,6 +206,11 @@ async fn connect(
                 bail!("local auth not supported")
             }
             (DesiredAuth::Krb5 { .. }, Auth::Tls { .. }) => {
+                // CR claude for claude: [bug/low] Ends the whole attempt when the first
+                // member picked has an auth we cannot use, instead of going on to the
+                // next member, so a cluster whose members differ in auth fails at random.
+                // The other two auth mismatches here do the same. Read, not tested. Fix:
+                // record the error and continue. (rv-client-11)
                 bail!("krb5 authentication is not supported")
             }
             (DesiredAuth::Krb5 { upn, .. }, Auth::Krb5 { spn }) => {

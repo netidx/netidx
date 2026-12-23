@@ -99,6 +99,11 @@ impl Mapper {
         match &self {
             Mapper::DoNotMap => Ok((user.into(), vec![])),
             Mapper::Command(cmd) => {
+                // CR claude for claude: [risk/low] The user name is a bare argument, so a
+                // certificate name that starts with - is read as an option, and id may
+                // then answer for the resolver's own user. It needs a CA that would issue
+                // such a name. Read, not tested. Fix: refuse names that start with -.
+                // (rv-chan-22)
                 let out = Command::new(&**cmd).arg(user).output().await?;
                 // `id <user>` exits non-zero for an unknown user and
                 // writes nothing useful to stdout, so without this check

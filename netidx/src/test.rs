@@ -1838,6 +1838,10 @@ mod publisher {
     #[tokio::test(flavor = "multi_thread")]
     async fn tls_publish_subscribe() {
         let _ = env_logger::try_init();
+        // CR claude for claude: [test-gap/medium] The client, publisher and resolver
+        // certificates in cfg/tls expire on 2027-02-03, and every test that uses them
+        // fails after that. Fix: make them when the tests run, or issue ones that last as
+        // long as the CA (2045). (rv-test-01)
         #[cfg(unix)]
         let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver.json")
             .expect("load tls server config");

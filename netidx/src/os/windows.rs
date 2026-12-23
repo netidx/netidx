@@ -173,6 +173,9 @@ fn pipe_name(seed: &str) -> Result<String> {
 fn local_groups(user: &str) -> Result<Vec<ArcStr>> {
     // For a local-machine query, the SAM account name (the part after any
     // `DOMAIN\`) is what NetUserGetLocalGroups expects.
+    // CR claude for claude: [bug/medium] Dropping the domain means a domain user is not
+    // found, or gets the groups of a local account with the same name. Read, not tested.
+    // Fix: ask with the full name. (rv-chan-23)
     let sam = user.rsplit('\\').next().unwrap_or(user);
     let wuser = wide(sam);
     let mut buf: *mut u8 = std::ptr::null_mut();

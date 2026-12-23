@@ -526,6 +526,10 @@ impl Config {
     pub fn load_default_or_local_only() -> Result<Config> {
         match Self::load_default() {
             Ok(cfg) => Ok(cfg),
+            // CR claude for claude: [bug/medium] Any error counts as "no config", so a
+            // typo in an existing config makes a program use this machine's own resolver,
+            // where nobody else sees what it publishes, and says nothing. Read, not
+            // tested. Fix: fall back only when there is no config file. (rv-chan-19)
             Err(_) => Config::local_only(),
         }
     }
@@ -542,6 +546,9 @@ impl Config {
     /// want to change the port you can set the environment variable
     /// NETIDX_LOCAL_ONLY_RESOLVER_PORT.
     pub fn local_only() -> Result<Config> {
+        // CR claude for claude: [bug/low] block_on panics when this is called from inside
+        // a runtime, as from a #[tokio::main] function, and the docs do not say so. Read,
+        // not tested. (rv-chan-20)
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

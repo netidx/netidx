@@ -174,6 +174,9 @@ impl UserDb {
         match user {
             None => Ok(ANONYMOUS.clone()),
             Some(user) => match self.users.get(user) {
+                // CR claude for claude: [risk/low] Wall clock time, so setting the clock
+                // back keeps old groups for that much longer. Read, not tested. Fix: use
+                // Instant for the age. (rv-server-31)
                 Some(user) if now - user.timestamp < self.timeout => Ok(user.clone()),
                 Some(_) | None => {
                     let (primary_group_s, groups_s) = self.mapper.groups(user).await?;

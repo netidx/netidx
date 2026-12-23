@@ -144,6 +144,10 @@ async fn poll(mut current: Config, path: Arc<FsPath>, tx: watch::Sender<Arc<Refe
             }
             Ok(Err(e)) => {
                 last = now;
+                // CR claude for claude: [bug/low] Set again on every failure, so a broken
+                // config is read and warned about at every poll, where the comment above
+                // promises one retry. Read, not tested. Fix: retry only if the failure is
+                // new. (rv-chan-21)
                 retry = true;
                 warn!("{}: keeping the current resolvers: {e:#}", path.display())
             }

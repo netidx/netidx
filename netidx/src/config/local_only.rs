@@ -130,6 +130,9 @@ fn start_local_resolver(l: TcpListener) -> Result<()> {
     let stderr = Stdio::from(open_out(&td, "stderr")?);
     Command::new(exe)
         .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
+        // CR claude for claude: [bug/low] Stdio takes ownership of the handle and closes
+        // it, and l closes it again when it is dropped. Read, not tested. Fix:
+        // into_raw_socket. (rv-chan-24)
         .stdin(unsafe { Stdio::from_raw_handle(raw_handle) })
         .env(VAR_WE_ARE_RESOLVER, "true")
         .env(VAR_RESOLVER_TMPDIR, &td)

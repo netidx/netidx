@@ -478,6 +478,11 @@ where
         server: Option<Arc<Referral>>,
         batch: GPooled<Vec<(usize, T)>>,
     ) -> ResponseChan<F> {
+        // CR claude for claude: [risk/low] Reads the default again after refresh_default
+        // routed the batch. If the config watcher changes it in between, the old default
+        // is no longer ptr_eq and is taken for a referred cluster, with a connection of
+        // its own. The window is very narrow. Read, not tested. Fix: pass down the
+        // referral that refresh_default returned. (rv-client-13)
         let default = self.default.borrow().clone();
         let r = match server {
             None => None,
@@ -794,6 +799,10 @@ impl ResolverRead {
                 m => bail!("unexpected result from list {:?}", m),
             };
             from_server.sort();
+            // CR claude for claude: [bug/low] Includes referrals whose ttl has passed,
+            // which are only dropped when something under them is asked for, so a child
+            // cluster that was removed can stay in list and table. Read, not tested. Fix:
+            // skip the expired ones here, in list_matching and in table. (rv-client-12)
             for p in (self.0).0.lock().router.cached.keys() {
                 if Path::is_immediate_parent(&path, p) {
                     if let Err(i) = from_server.binary_search(p) {

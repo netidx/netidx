@@ -369,6 +369,11 @@ async fn client_loop_write(
                         None => unreachable!("bug, con is none and we received a batch"),
                     };
                     trace!("{:?} checking batch of len {} for clear", connection_id, batch.len());
+                    // CR claude for claude: [bug/low] The ? exits in this loop skip
+                    // clinfos.remove, so a connection lost while a Clear is being
+                    // answered leaves its entry and its secret behind until the same
+                    // address says hello again. The paths themselves are usually cleared
+                    // already. Read, not tested. (rv-server-30)
                     while let Some((i, _)) =
                         batch.iter().enumerate().find(|(_, m)| *m == &ToWrite::Clear)
                     {
@@ -1271,6 +1276,8 @@ impl Server {
     /// When this future is resolved the server will be running. If
     /// the returned `Server` is dropped the server will stop.
     pub async fn new(cfg: Config, delay_reads: bool, id: usize) -> Result<Server> {
+        // CR claude for claude: [doc-drift/low] The doc above says reads are delayed for
+        // 2x the writer timeout. server_loop and the book use 1x. (rv-server-33)
         Self::start(cfg, delay_reads, id, None).await
     }
 
@@ -1390,6 +1397,10 @@ impl Server {
             &self.member_addrs,
         )
         .context("validating referrals")?;
+        // CR claude for claude: [bug/low] A changed parent path is not reported here.
+        // set_referrals gives it to the store, but the permissions keep the root they
+        // were built with, so the two disagree until a restart. Read, not tested. Fix:
+        // report it, and keep the old path in the store. (rv-server-32)
         let not_applied = NotApplied {
             children_added: children
                 .keys()

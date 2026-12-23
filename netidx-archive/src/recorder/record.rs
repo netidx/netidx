@@ -38,6 +38,10 @@ impl CTS {
         let mut btm = BTreeMap::new();
         for glob in globs {
             let base = glob.base();
+            // CR claude for claude: [perf/low] The lookup in (rv-server-05) again. Here
+            // it only costs an extra ChangeTracker, and so an extra query at each poll,
+            // when a similar name sorts between a base and one inside it. Read, not
+            // tested. (rv-archive-01)
             match btm
                 .range::<str, (Bound<&str>, Bound<&str>)>((
                     Bound::Unbounded,
