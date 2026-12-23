@@ -13,6 +13,7 @@ mod resolver {
         resolver_server::{Server, config::Config as ServerConfig},
     };
     use arcstr::literal;
+    use futures::future;
     use netidx_netproto::resolver::{PublisherPriority, TargetAuth};
     use rand::{RngExt, rng};
     use std::{iter, net::SocketAddr, time::Duration};
@@ -371,6 +372,39 @@ mod resolver {
             i += 1
         }
         assert_eq!(i, paths.len());
+    }
+
+    /// `/local` is below `/app/huge1/sub`, which is below `/app/huge1`, which
+    /// is below the root, and each refers to the one above it as `/`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_several_levels_down_asks_every_cluster_above_it() {
+        let _ = env_logger::try_init();
+        let ctx = Ctx::new().await;
+        let addrs = ["127.0.0.1:5543".parse().unwrap()];
+        let paths = [p("/app/huge0/x"), p("/app/huge1/x"), p("/tmp/x")];
+        let w = ResolverWrite::new(
+            ctx.cfg_root.clone(),
+            DesiredAuth::Anonymous,
+            addrs[0],
+            PublisherPriority::Normal,
+        )
+        .unwrap();
+        w.publish(paths.iter().cloned()).await.unwrap();
+        ctx.settled(&paths, &addrs).await;
+        let r = ResolverRead::new(ctx.cfg_local.clone(), DesiredAuth::Anonymous);
+        let all = Glob::new(literal!("/**")).unwrap();
+        let all = GlobSet::new(true, iter::once(all)).unwrap();
+        for _ in 0..50 {
+            for found in future::join_all((0..8).map(|_| r.list_matching(&all))).await {
+                let mut found = found.unwrap();
+                let mut found = found
+                    .drain(..)
+                    .flat_map(|mut b| b.drain(..).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                found.sort();
+                assert_eq!(found, paths);
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
