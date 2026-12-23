@@ -16,7 +16,7 @@ mod resolver {
     use netidx_netproto::resolver::{PublisherPriority, TargetAuth};
     use rand::{RngExt, rng};
     use std::{iter, net::SocketAddr, time::Duration};
-    use tokio::time;
+    use tokio::{net::TcpListener, time};
 
     fn p(p: &'static str) -> Path {
         Path::from(p)
@@ -165,12 +165,9 @@ mod resolver {
         drop(server)
     }
 
+    /// The clusters in `../cfg/complex-*.json`.
     struct Ctx {
-        _local: Server,
-        _root: (Server, Server),
-        _huge0: (Server, Server),
-        _huge1: (Server, Server),
-        _huge1_sub: (Server, Server),
+        _servers: Vec<Server>,
         cfg_local: ClientConfig,
         cfg_root: ClientConfig,
         cfg_huge0: ClientConfig,
@@ -190,62 +187,83 @@ mod resolver {
         }
 
         async fn new() -> Ctx {
-            let server_cfg_local = ServerConfig::load("../cfg/complex-local-server.json")
-                .expect("local server config");
-            let cfg_local = ClientConfig::load("../cfg/complex-local-client.json")
-                .expect("local client config");
-            let server_cfg_root = ServerConfig::load("../cfg/complex-root-server.json")
-                .expect("root server config");
-            let cfg_root = ClientConfig::load("../cfg/complex-root-client.json")
-                .expect("root client config");
-            let server_cfg_huge0 = ServerConfig::load("../cfg/complex-huge0-server.json")
-                .expect("huge0 server config");
-            let cfg_huge0 = ClientConfig::load("../cfg/complex-huge0-client.json")
-                .expect("huge0 client config");
-            let server_cfg_huge1 = ServerConfig::load("../cfg/complex-huge1-server.json")
-                .expect("huge1 server config");
-            let cfg_huge1 = ClientConfig::load("../cfg/complex-huge1-client.json")
-                .expect("huge1 client config");
-            let server_cfg_huge1_sub =
-                ServerConfig::load("../cfg/complex-huge1-sub-server.json")
-                    .expect("huge1 sub server config");
-            let cfg_huge1_sub =
-                ClientConfig::load("../cfg/complex-huge1-sub-client.json")
-                    .expect("huge1 sub client config");
-            let server_local =
-                Server::new(server_cfg_local, false, 0).await.expect("local server");
-            let server0_root = Server::new(server_cfg_root.clone(), false, 0)
-                .await
-                .expect("root server 0");
-            let server1_root =
-                Server::new(server_cfg_root, false, 1).await.expect("root server 1");
-            let server0_huge0 = Server::new(server_cfg_huge0.clone(), false, 0)
-                .await
-                .expect("huge0 server0");
-            let server1_huge0 =
-                Server::new(server_cfg_huge0, false, 1).await.expect("huge0 server1");
-            let server0_huge1 = Server::new(server_cfg_huge1.clone(), false, 0)
-                .await
-                .expect("huge1 server0");
-            let server1_huge1 =
-                Server::new(server_cfg_huge1, false, 1).await.expect("huge1 server0");
-            let server0_huge1_sub = Server::new(server_cfg_huge1_sub.clone(), false, 0)
-                .await
-                .expect("huge1 sub server0");
-            let server1_huge1_sub = Server::new(server_cfg_huge1_sub, false, 1)
-                .await
-                .expect("huge1 sub server0");
-            Ctx {
-                _local: server_local,
-                _root: (server0_root, server1_root),
-                _huge0: (server0_huge0, server1_huge0),
-                _huge1: (server0_huge1, server1_huge1),
-                _huge1_sub: (server0_huge1_sub, server1_huge1_sub),
-                cfg_local,
-                cfg_root,
-                cfg_huge0,
-                cfg_huge1,
-                cfg_huge1_sub,
+            const CLUSTERS: [&str; 5] = ["local", "root", "huge0", "huge1", "huge1-sub"];
+            let read = |cluster: &str, side: &str| {
+                std::fs::read_to_string(format!("../cfg/complex-{cluster}-{side}.json"))
+                    .unwrap()
+            };
+            // each address the files give a server, and the free one it gets
+            let mut listeners = vec![];
+            for cluster in CLUSTERS {
+                let cfg = ClientConfig::parse(&read(cluster, "client")).unwrap();
+                for (addr, _) in cfg.addrs {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    listeners.push((addr, listener));
+                }
+            }
+            let read = |cluster: &str, side: &str| {
+                listeners.iter().fold(read(cluster, side), |cfg, (addr, listener)| {
+                    let free = listener.local_addr().unwrap();
+                    cfg.replace(&format!("\"{addr}\""), &format!("\"{free}\""))
+                })
+            };
+            let servers =
+                CLUSTERS.map(|c| ServerConfig::parse(&read(c, "server")).unwrap());
+            let [cfg_local, cfg_root, cfg_huge0, cfg_huge1, cfg_huge1_sub] =
+                CLUSTERS.map(|c| ClientConfig::parse(&read(c, "client")).unwrap());
+            let mut listeners = listeners.into_iter().map(|(_, listener)| listener);
+            let mut _servers = vec![];
+            for cfg in servers {
+                for id in 0..cfg.member_servers.len() {
+                    let listener = listeners.next();
+                    _servers.push(
+                        Server::start(cfg.clone(), false, id, listener).await.unwrap(),
+                    );
+                }
+            }
+            Ctx { _servers, cfg_local, cfg_root, cfg_huge0, cfg_huge1, cfg_huge1_sub }
+        }
+
+        /// Wait until every server that holds one of `paths` has it published
+        /// by exactly `addrs`. Publishing returns once one of them has it.
+        async fn settled(&self, paths: &[Path], addrs: &[SocketAddr]) {
+            let deadline = time::Instant::now() + Duration::from_secs(20);
+            for path in paths {
+                let cluster = [
+                    &self.cfg_local,
+                    &self.cfg_root,
+                    &self.cfg_huge0,
+                    &self.cfg_huge1,
+                    &self.cfg_huge1_sub,
+                ]
+                .into_iter()
+                .filter(|c| Path::is_parent(&c.base, path))
+                .max_by_key(|c| c.base.len())
+                .unwrap();
+                for member in &cluster.addrs {
+                    let mut cfg = cluster.clone();
+                    cfg.addrs = vec![member.clone()];
+                    let r = ResolverRead::new(cfg, DesiredAuth::Anonymous);
+                    loop {
+                        let (publishers, res) = r.resolve([path.clone()]).await.unwrap();
+                        let res = res[0].as_ref().unwrap();
+                        let mut have = res
+                            .publishers
+                            .iter()
+                            .map(|p| {
+                                publishers[&PublisherKey::new(res.resolver, p.id)].addr
+                            })
+                            .collect::<Vec<_>>();
+                        have.sort();
+                        if have == addrs {
+                            break;
+                        }
+                        if time::Instant::now() >= deadline {
+                            panic!("{} has {path} at {have:?}, not {addrs:?}", member.0)
+                        }
+                        time::sleep(Duration::from_millis(5)).await
+                    }
+                }
             }
         }
     }
@@ -410,7 +428,8 @@ mod resolver {
         )
         .unwrap();
         wl.publish(local_paths.iter().cloned()).await.unwrap();
-        time::sleep(Duration::from_millis(1000)).await;
+        ctx.settled(&paths, &waddrs[..1]).await;
+        ctx.settled(&local_paths, &waddrs[..1]).await;
         assert!(r_root.check_changed(&mut ct_root).await.unwrap());
         assert!(!r_root.check_changed(&mut ct_root).await.unwrap());
         assert!(r_root.check_changed(&mut ct_app).await.unwrap());
@@ -418,15 +437,11 @@ mod resolver {
         check_list(false, &r_root).await;
         check_resolve(&ctx, &r_root, &paths, &[waddrs[0]][..]).await;
         w1.publish(paths.iter().cloned()).await.unwrap();
-        time::sleep(Duration::from_millis(1000)).await;
+        ctx.settled(&paths, &waddrs).await;
         assert!(r_root.check_changed(&mut ct_root).await.unwrap());
         assert!(!r_root.check_changed(&mut ct_root).await.unwrap());
         assert!(r_root.check_changed(&mut ct_app).await.unwrap());
         assert!(!r_root.check_changed(&mut ct_app).await.unwrap());
-        // CR estokes: it is not strictly guaranteed that both servers
-        // in the cluster will have finished publishing all the paths
-        // when this method returns, as such this test could fail
-        // spuriously.
         check_list(false, &r_root).await;
         check_resolve(&ctx, &r_root, &paths, &waddrs).await;
         let r_local = ResolverRead::new(ctx.cfg_local.clone(), DesiredAuth::Anonymous);
@@ -440,12 +455,13 @@ mod resolver {
         check_list(false, &r_huge1).await;
         check_resolve(&ctx, &r_huge1, &paths, &waddrs).await;
         let r_huge1_sub =
-            ResolverRead::new(ctx.cfg_huge1.clone(), DesiredAuth::Anonymous);
+            ResolverRead::new(ctx.cfg_huge1_sub.clone(), DesiredAuth::Anonymous);
         check_list(false, &r_huge1_sub).await;
         check_resolve(&ctx, &r_huge1_sub, &paths, &waddrs).await;
         assert!(!r_root.check_changed(&mut ct_root).await.unwrap());
         assert!(!r_root.check_changed(&mut ct_app).await.unwrap());
         w0.unpublish(paths.iter().cloned()).await.unwrap();
+        ctx.settled(&paths, &waddrs[1..]).await;
         assert!(r_root.check_changed(&mut ct_root).await.unwrap());
         assert!(!r_root.check_changed(&mut ct_root).await.unwrap());
         assert!(r_root.check_changed(&mut ct_app).await.unwrap());
@@ -2202,6 +2218,13 @@ mod errors {
     /// long enough for many retries of a subscription that keeps failing
     const QUIET: Duration = Duration::from_secs(2);
 
+    /// A path only `test`, in this process, publishes. The port of a publisher
+    /// that shuts down may go to another test's, which must not have what the
+    /// first one's subscribers come back for.
+    fn own_path(test: &str) -> Path {
+        Path::from(format!("/app/{test}-{}", std::process::id()))
+    }
+
     fn errs(es: &[SubscribeError]) -> SubscribeErrors {
         let mut r = SubscribeErrors::default();
         for e in es {
@@ -2597,25 +2620,26 @@ mod errors {
     async fn a_dead_publisher_reports_each_reason_once() -> Result<()> {
         let _ = env_logger::try_init();
         let (server, cfg) = anon_server().await?;
+        let path = own_path("dead");
         let pb = publisher(&cfg, DesiredAuth::Anonymous).await?;
-        let v = pb.publish(Path::from("/app/v0"), 42i64)?;
+        let v = pb.publish(path.clone(), 42i64)?;
         pb.flushed().await;
         let subscriber = subscriber(&cfg, DesiredAuth::Anonymous)?;
-        let d = subscriber.subscribe(Path::from("/app/v0"));
+        let d = subscriber.subscribe(path);
         time::timeout(TO, d.wait_subscribed()).await??;
         assert_eq!(d.last_error(), None);
         let mut e = sub_errors(&subscriber);
         // the publisher goes away without unpublishing: had we dropped `v`
         // first that would be an unpublish, which is a different thing
         pb.shutdown().await;
-        assert_eq!(
-            e.next(TO).await,
-            Some((d.id(), errs(&[SubscribeError::ConnectionLost])))
-        );
+        // a report is everything known when it is sent, so a retry may already
+        // have added to it
+        let (id, mut last) = e.next(TO).await.unwrap();
+        assert_eq!(id, d.id());
+        assert!(last.contains(SubscribeError::ConnectionLost));
         drop(v);
         // the union grows as the retries discover more, and every new reason
         // is reported exactly once — the set never repeats itself
-        let mut last = errs(&[SubscribeError::ConnectionLost]);
         while !last.contains(SubscribeError::NotFound) {
             match e.next(TO).await {
                 None => panic!("the publisher is gone and it never said so: {last}"),
@@ -2663,21 +2687,21 @@ mod errors {
     async fn a_recovered_subscription_reports_the_empty_set() -> Result<()> {
         let _ = env_logger::try_init();
         let (server, cfg) = anon_server().await?;
+        let path = own_path("recovered");
         let pb = publisher(&cfg, DesiredAuth::Anonymous).await?;
-        let v = pb.publish(Path::from("/app/v0"), 42i64)?;
+        let v = pb.publish(path.clone(), 42i64)?;
         pb.flushed().await;
         let subscriber = subscriber(&cfg, DesiredAuth::Anonymous)?;
-        let d = subscriber.subscribe(Path::from("/app/v0"));
+        let d = subscriber.subscribe(path.clone());
         time::timeout(TO, d.wait_subscribed()).await??;
         let mut e = sub_errors(&subscriber);
         pb.shutdown().await;
-        assert_eq!(
-            e.next(TO).await,
-            Some((d.id(), errs(&[SubscribeError::ConnectionLost])))
-        );
+        let (id, errors) = e.next(TO).await.unwrap();
+        assert_eq!(id, d.id());
+        assert!(errors.contains(SubscribeError::ConnectionLost));
         drop(v);
         let pb = publisher(&cfg, DesiredAuth::Anonymous).await?;
-        let _v = pb.publish(Path::from("/app/v0"), 42i64)?;
+        let _v = pb.publish(path.clone(), 42i64)?;
         pb.flushed().await;
         time::timeout(TO, d.wait_subscribed()).await??;
         loop {
@@ -3324,15 +3348,16 @@ mod errors {
         const N: usize = 50;
         let _ = env_logger::try_init();
         let (server, cfg) = anon_server().await?;
+        let base = own_path("mass");
         let pb = publisher(&cfg, DesiredAuth::Anonymous).await?;
         let mut vals = Vec::new();
         for i in 0..N {
-            vals.push(pb.publish(Path::from(format!("/app/v{i}")), 42i64)?);
+            vals.push(pb.publish(base.append(&format!("v{i}")), 42i64)?);
         }
         pb.flushed().await;
         let subscriber = subscriber(&cfg, DesiredAuth::Anonymous)?;
         let dvals = (0..N)
-            .map(|i| subscriber.subscribe(Path::from(format!("/app/v{i}"))))
+            .map(|i| subscriber.subscribe(base.append(&format!("v{i}"))))
             .collect::<Vec<_>>();
         for d in dvals.iter() {
             time::timeout(TO, d.wait_subscribed()).await??;
@@ -3344,13 +3369,9 @@ mod errors {
             match e.next(TO).await {
                 None => panic!("only {} of {N} subscriptions reported", lost.len()),
                 Some((id, errors)) => {
-                    // the death itself is what every one of them reports
-                    // first; a retry may have found more by now
-                    if lost.insert(id) {
-                        assert_eq!(errors, errs(&[SubscribeError::ConnectionLost]))
-                    } else {
-                        assert!(errors.contains(SubscribeError::ConnectionLost))
-                    }
+                    // a retry may have found more by now
+                    assert!(errors.contains(SubscribeError::ConnectionLost));
+                    lost.insert(id);
                 }
             }
         }

@@ -1225,12 +1225,23 @@ impl Server {
     /// When this future is resolved the server will be running. If
     /// the returned `Server` is dropped the server will stop.
     pub async fn new(cfg: Config, delay_reads: bool, id: usize) -> Result<Server> {
+        Self::start(cfg, delay_reads, id, None).await
+    }
+
+    /// As `new`, but serving on `listener`, if given, in place of a socket
+    /// bound to the member's address.
+    pub(crate) async fn start(
+        cfg: Config,
+        delay_reads: bool,
+        id: usize,
+        listener: Option<TcpListener>,
+    ) -> Result<Server> {
         let (member_addr, member_addrs, child_paths) = startup_shape(&cfg, id);
         let (send_stop, recv_stop) = oneshot::channel();
         let (send_ready, recv_ready) = oneshot::channel();
         task::spawn(async move {
             let res =
-                server_loop(cfg, delay_reads, recv_stop, send_ready, id, None).await;
+                server_loop(cfg, delay_reads, recv_stop, send_ready, id, listener).await;
             match &res {
                 Ok(_) => info!("resolver server shutdown"),
                 Err(e) => error!("resolver server failed {}", e),
@@ -1273,32 +1284,7 @@ impl Server {
         if cfg.member_servers[0].addr != listener.local_addr()? {
             bail!("cfg addr does not match actual listen addr")
         }
-        let (member_addr, member_addrs, child_paths) = startup_shape(&cfg, 0);
-        let (send_stop, recv_stop) = oneshot::channel();
-        let (send_ready, recv_ready) = oneshot::channel();
-        task::spawn(async move {
-            let res =
-                server_loop(cfg, false, recv_stop, send_ready, 0, Some(listener)).await;
-            match &res {
-                Ok(_) => info!("resolver server shutdown"),
-                Err(e) => error!("resolver server failed {}", e),
-            }
-            res
-        });
-        let ready = match recv_ready.await {
-            Err(_) => bail!("resolver server shutdown"),
-            Ok(t) => t,
-        };
-        Ok(Server {
-            stop: Some(send_stop),
-            local_addr: ready.local_addr,
-            secctx: ready.secctx,
-            store: ready.store,
-            read_gate: ready.read_gate,
-            member_addr,
-            member_addrs,
-            child_paths,
-        })
+        Self::start(cfg, false, 0, Some(listener)).await
     }
 
     /// Get the local address this resolver server is bound to
