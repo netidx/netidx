@@ -33,8 +33,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use enumflags2::BitFlags;
+use netidx::testing::free_port;
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         LazyLock, OnceLock,
@@ -289,27 +290,7 @@ impl TestAdminDomain {
         let n = NEXT_DOMAIN.fetch_add(1, Ordering::Relaxed);
         let domain = format!("test{n}.netidx");
         let admin = "root".to_string();
-        // CR claude for claude: [bug/medium] The port is found by binding 127.0.0.1:0,
-        // reading the address and dropping the listener, and the daemon binds it again
-        // only after the CA and the config are written. In between the port is free and
-        // any process on the machine can be given it: another admin test's domain (each
-        // runs in a process of its own), or a client socket's source port. The daemon's
-        // bind then fails, `serve` returns, and `await_ready` reports "the admin server
-        // exited during startup" without the task's error, so the cause never reaches
-        // the output. Seen once, 2026-11-30, in graphix's gate, whose 54 test binaries
-        // run beside this package's tests: graphix-package-netidx-admin's
-        // tui_test::remote_tab_opens_the_services_and_perms_screens failed in its child
-        // after 1.4 s with that message. It passed alone three times and in every other
-        // run that day. The bind is the likely cause, not a confirmed one, because the
-        // message drops the evidence. Fix both: have `await_ready` take the finished
-        // task's result and put its error in the message, and keep the port held from
-        // the pick to the daemon (hand `serve` the bound listener, or let the daemon
-        // bind port 0 and report the address it got). Not reproduced on demand.
-        // (admin-test-port-race-01)
-        let listen: SocketAddr = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
-            l.local_addr()?
-        };
+        let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
         let root = paths::user_config_root()?;
         // the previous domain's daemon holds this lock until its aborted
         // task has unwound, which outlives that domain's drop
@@ -375,7 +356,7 @@ impl TestAdminDomain {
         // The daemon takes its own lock on the same root.
         drop(config_lock);
         let server = tokio::spawn(serve(cfg_path.clone()));
-        let t = TestAdminDomain {
+        let mut t = TestAdminDomain {
             ca_dir,
             cfg_path,
             listen,
@@ -436,10 +417,11 @@ impl TestAdminDomain {
     }
 
     /// Wait until the daemon accepts connections (or fails to start).
-    async fn await_ready(&self) -> Result<()> {
+    async fn await_ready(&mut self) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if self.server.is_finished() {
+                (&mut self.server).await?.context("starting the admin server")?;
                 bail!("the admin server exited during startup");
             }
             match TcpStream::connect(self.listen).await {

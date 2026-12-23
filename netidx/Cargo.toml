@@ -15,6 +15,8 @@ categories = ["network-programming"]
 [features]
 default = []
 krb5_iov = ["cross-krb5/iov"]
+# What tests of crates built on netidx share (`testing` module).
+testing = []
 
 [target.'cfg(unix)'.dependencies]
 daemonize = { workspace = true }

@@ -16,7 +16,7 @@ categories = ["network-programming"]
 default = []
 cloud-detect = ["dep:reqwest", "dep:if-addrs"]
 # The in-process admin-domain test harness (`testing` module).
-testing = []
+testing = ["netidx/testing"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -74,5 +74,6 @@ zstd = { workspace = true }
 windows = { workspace = true }
 
 [dev-dependencies]
+netidx = { path = "../netidx", version = "0.32.0", default-features = false, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 env_logger = { workspace = true }

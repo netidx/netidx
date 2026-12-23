@@ -164,6 +164,8 @@ pub mod resolver_server;
 pub mod subscriber;
 #[cfg(test)]
 mod test;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod tls;
 
 use anyhow::Result;

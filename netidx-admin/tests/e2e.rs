@@ -37,6 +37,7 @@ use netidx::{
     publisher::{PublisherBuilder, Value},
     resolver_server::{self, config as cfg_resolver},
     subscriber::{Event, SubscriberBuilder},
+    testing::free_port,
 };
 // `ca` (TLS test only) depends on openssl → unix-only. `id_map_engine` + the
 // id-map daemon are used only by the TLS test today, and `WorkstationParams`
@@ -112,17 +113,6 @@ fn test_config_lock() -> &'static ConfigDirLock {
 
 fn test_dir() -> Result<TempDir> {
     Ok(TempDir::new_in(test_config_lock().root())?)
-}
-
-/// Pick a likely-free local TCP port by binding to `127.0.0.1:0` and
-/// immediately releasing. There's a race between the release and the
-/// caller's bind, but for a single-process test runner with low
-/// concurrency it's fine — and beats hard-coding a port that would
-/// clash with concurrent test runs (or, e.g., a real netidx daemon on
-/// the dev machine).
-fn pick_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 /// Subscribe at `path`, wait for the subscription to come live, then
@@ -217,7 +207,7 @@ async fn resolver_template_anonymous_round_trip() -> Result<()> {
     let _ = env_logger::try_init();
     ensure_xdg_redirect();
     let dir = test_dir()?;
-    let port = pick_port();
+    let port = free_port();
 
     let rt = template::resolver::resolver(&anon_params(&dir, port))?;
     rt.apply(test_config_lock())?;
@@ -242,7 +232,7 @@ async fn resolver_template_anonymous_skips_perms_file() -> Result<()> {
     let _ = env_logger::try_init();
     ensure_xdg_redirect();
     let dir = test_dir()?;
-    let port = pick_port();
+    let port = free_port();
     let mut params = anon_params(&dir, port);
     params.with_perms_file = true;
     params.perms_path = Some(dir.path().join("perms.json"));
@@ -286,7 +276,7 @@ async fn workstation_template_local_round_trip() -> Result<()> {
     let _ = env_logger::try_init();
     ensure_xdg_redirect();
     let dir = test_dir()?;
-    let port = pick_port();
+    let port = free_port();
     // The test process IS the Local-auth principal — peer creds give
     // the resolver our actual uid, which it then maps to a username
     // via /bin/id. Seeding perms with that same username is the only
@@ -352,7 +342,7 @@ async fn resolver_template_tls_round_trip() -> Result<()> {
     let _ = env_logger::try_init();
     ensure_xdg_redirect();
     let dir = test_dir()?;
-    let port = pick_port();
+    let port = free_port();
 
     let ca_dir = dir.path().join("ca");
     let ca = ca::Ca::init(
@@ -466,7 +456,7 @@ async fn revoked_certificate_is_refused_by_a_running_resolver() -> Result<()> {
     let _ = env_logger::try_init();
     ensure_xdg_redirect();
     let dir = test_dir()?;
-    let port = pick_port();
+    let port = free_port();
 
     let ca_dir = dir.path().join("ca");
     let ca = ca::Ca::init(

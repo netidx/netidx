@@ -26,10 +26,10 @@
 
 #![allow(dead_code)]
 
+use crate::testing::free_port;
 use nix::unistd::setsid;
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -356,11 +356,6 @@ fn build_config(dir: &Path, port: u16, realm: &str) -> String {
         heimdal_mkey = dir.join("heimdal.mkey").display(),
         heimdal_log = dir.join("heimdal.log").display(),
     )
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().unwrap().port()
 }
 
 fn wait_for_port(port: u16) {

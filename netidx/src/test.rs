@@ -590,6 +590,7 @@ mod republish {
             Server,
             config::{Config as ServerConfig, ReadGate, file as sfile},
         },
+        testing::free_port,
     };
     use netidx_netproto::resolver::PublisherPriority;
     use std::{
@@ -611,13 +612,6 @@ mod republish {
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
-    }
-
-    /// Take a port the OS says is free and immediately hand it back. Racy in
-    /// principle, but a member that restarts has to come back on the address
-    /// its clients already know, so binding port 0 is not an option.
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
     fn members(ports: &[u16], writer_ttl: u64) -> Vec<sfile::MemberServer> {
@@ -694,9 +688,8 @@ mod republish {
     }
 
     /// Start member `id`, retrying while a previous incarnation's listener is
-    /// still winding down — `Server`'s stop is signalled from `Drop` and
-    /// completes on another task — or while another test is holding the port
-    /// we reserved.
+    /// still winding down: `Server`'s stop is signalled from `Drop` and
+    /// completes on another task.
     async fn start(cfg: sfile::Config, id: usize) -> Server {
         let cfg = ServerConfig::from_file(cfg).unwrap();
         let deadline = time::Instant::now() + Duration::from_secs(10);
@@ -2297,6 +2290,7 @@ mod errors {
         subscriber::{
             SubId, SubscribeError, SubscribeErrors, Subscriber, SubscriberBuilder,
         },
+        testing::free_port,
     };
     use anyhow::Result;
     use arcstr::{ArcStr, literal};
@@ -2346,12 +2340,6 @@ mod errors {
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
-    }
-
-    /// Take a port the OS says is free and hand it back, so a member can be
-    /// restarted on the address its clients already know.
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
     fn pmap(entries: &[(&str, &str)]) -> PMap {
