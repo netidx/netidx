@@ -676,6 +676,7 @@ impl ClientCtx {
         (timeout, mut up): (Option<Duration>, Update),
     ) -> Result<()> {
         use publisher::To;
+        let flush_first = timeout.is_some() || !up.updates.is_empty();
         for m in up.updates.drain(..) {
             con.queue_send(&m)?
         }
@@ -689,9 +690,11 @@ impl ClientCtx {
         }
         if con.bytes_queued() > 0 {
             self.msg_sent = true;
-            self.flush_timeout = timeout;
-            if self.flushing_updates.is_none() {
-                self.flushing_updates = Some(Instant::now());
+            if flush_first {
+                self.flush_timeout = timeout;
+                if self.flushing_updates.is_none() {
+                    self.flushing_updates = Some(Instant::now());
+                }
             }
         }
         Ok(())

@@ -615,6 +615,10 @@ impl Update {
     fn new() -> Self {
         Self { updates: UPDATES.take(), unsubscribes: None }
     }
+
+    fn unsubscribe(&mut self, id: Id) {
+        self.unsubscribes.get_or_insert_with(|| UNSUBS.take()).push(id)
+    }
 }
 
 type MsgQ = Sender<(Option<Duration>, Update)>;
@@ -984,15 +988,7 @@ impl UpdateBatch {
             }
             if let Some(usubs) = &mut self.unsubscribes {
                 for (cl, id) in usubs.drain(..) {
-                    let update = batch.entry(cl).or_insert_with(Update::new);
-                    match &mut update.unsubscribes {
-                        Some(u) => u.push(id),
-                        None => {
-                            let mut u = UNSUBS.take();
-                            u.push(id);
-                            update.unsubscribes = Some(u);
-                        }
-                    }
+                    batch.entry(cl).or_insert_with(Update::new).unsubscribe(id)
                 }
             }
             // CR claude for claude: [bug/high] The updates are put together under the
@@ -2228,25 +2224,20 @@ async fn publish_loop(
                 }
             }
             if to_unsubscribe.len() > 0 {
-                let mut usubs = RAWUNSUBS.take();
+                let mut batch = BATCH.take();
                 for (id, subs) in to_unsubscribe.drain() {
                     for cl in subs.iter() {
-                        usubs.push((*cl, id));
+                        batch.entry(*cl).or_insert_with(Update::new).unsubscribe(id)
                     }
                 }
-                let mut batch = publisher.start_batch();
-                batch.unsubscribes = Some(usubs);
-                // CR claude for claude: [bug/high] Waits for room in each client's queue
-                // with no timeout, and a batch without a timeout also turns off the
-                // timeout of the commits after it. So one stuck subscriber and a few
-                // dropped values stop the publisher for good: nothing is published or
-                // unpublished, flushed() and commit(Some(..)) hang, and dropping the
-                // publisher does not shut it down. Tests:
-                // a_stalled_subscriber_does_not_stop_publishing,
-                // a_commit_timeout_holds_after_a_value_is_dropped. Fix (tried): queue
-                // without waiting, and do not start the flush clock for a batch with no
-                // updates and no timeout. In 0.32.0. (rv-pub-07)
-                batch.commit(None).await;
+                let pb = publisher.0.lock();
+                for (cl, update) in batch.drain() {
+                    if let Some(cl) = pb.clients.get(&cl) {
+                        // A new clone always has room for one message, so this only
+                        // fails if the client is gone.
+                        let _ = cl.msg_queue.clone().try_send((None, update));
+                    }
+                }
             }
         }
         if let Some(reply) = reply {

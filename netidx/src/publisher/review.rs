@@ -1,4 +1,4 @@
-//! Tests from the 2026-12 review. Each one fails because of a bug.
+//! Tests from the 2026-12 review.
 use super::*;
 use crate::{
     InternalOnly,
@@ -224,29 +224,65 @@ async fn a_stalled_subscriber_does_not_stop_publishing() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = PublisherBuilder::new(env.cfg()).build().await?;
     let (_con, mut vals) = stalled(&pb, 20).await?;
-    let mut dropped = 0;
     while let Some(v) = vals.pop() {
         drop(v);
-        dropped += 1;
-        if time::timeout(TO, pb.flushed()).await.is_err() {
-            let v = pb.publish(p("/new"), 1)?;
-            let r = time::timeout(TO, pb.flushed()).await;
-            let (clients, resolver) = (pb.clients(), env.subscriber().resolver());
-            let n = publishers(&resolver, "/new").await;
-            let addr = pb.addr();
-            drop((v, vals, pb));
-            time::sleep(TO).await;
-            panic!(
-                "after dropping {dropped} values the publish loop is stuck: flushed \
-                 {r:?}, publishers of the new path {n}, clients {clients}; {TO:?} after \
-                 dropping the publisher, publishers of /big/0 {}, it accepts \
-                 connections {}",
-                publishers(&resolver, "/big/0").await,
-                TcpStream::connect(addr).await.is_ok(),
-            );
+        let r = time::timeout(TO, pb.flushed()).await;
+        assert!(r.is_ok(), "publishing is stuck with {} of 20 values left", vals.len());
+    }
+    let v = pb.publish(p("/new"), 1)?;
+    time::timeout(TO, pb.flushed()).await?;
+    let r = env.subscriber().resolver();
+    assert_eq!(publishers(&r, "/new").await, 1);
+    assert_eq!(publishers(&r, "/big/0").await, 0);
+    assert_eq!(pb.clients(), 1);
+    let weak = pb.downgrade();
+    drop((v, pb));
+    time::timeout(TO, async {
+        while weak.upgrade().is_some() {
+            time::sleep(Duration::from_millis(10)).await
         }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_value_is_unsubscribed_with_nothing_else_to_send() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher();
+    let v = pb.publish(p("/v"), 0)?;
+    pb.flushed().await;
+    let mut con = raw(pb, Hello::Anonymous).await?;
+    let id = subscribe_raw(&mut con, "/v").await?;
+    drop(v);
+    match next(&mut con).await? {
+        F::Unsubscribed(i) => assert_eq!(i, id),
+        m => bail!("unexpected {m:?}"),
     }
     Ok(())
+}
+
+/// Commit with a one second timeout until a client that stopped reading is gone
+async fn cuts_off_stalled(pb: &Publisher, val: &Val) -> Result<()> {
+    for i in 0..20 {
+        let mut b = pb.start_batch();
+        val.update(&mut b, i);
+        let r = time::timeout(TO, b.commit(Some(Duration::from_secs(1)))).await;
+        assert!(r.is_ok(), "commit {i} with a 1s timeout still waiting after {TO:?}");
+        if pb.clients() == 0 {
+            return Ok(());
+        }
+    }
+    time::sleep(SHORT).await;
+    assert_eq!(pb.clients(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_timeout_cuts_off_a_stalled_client() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let (_con, vals) = stalled(env.publisher(), 20).await?;
+    cuts_off_stalled(env.publisher(), &vals[0]).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -256,39 +292,7 @@ async fn a_commit_timeout_holds_after_a_value_is_dropped() -> Result<()> {
     let (_con, mut vals) = stalled(pb, 20).await?;
     drop(vals.pop());
     pb.flushed().await;
-    for i in 0..20 {
-        let mut b = pb.start_batch();
-        vals[0].update(&mut b, i);
-        let r = time::timeout(TO, b.commit(Some(Duration::from_secs(1)))).await;
-        assert!(
-            r.is_ok(),
-            "commit {i} with a 1s timeout still waiting after {TO:?}, clients {}",
-            pb.clients()
-        );
-        if pb.clients() == 0 {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// The same thing without the dropped value: the slow client is cut off
-#[tokio::test(flavor = "multi_thread")]
-async fn control_a_commit_timeout_cuts_off_a_stalled_client() -> Result<()> {
-    let env = InternalOnly::new().await?;
-    let pb = env.publisher();
-    let (_con, vals) = stalled(pb, 20).await?;
-    for i in 0..20 {
-        let mut b = pb.start_batch();
-        vals[0].update(&mut b, i);
-        time::timeout(TO, b.commit(Some(Duration::from_secs(1)))).await?;
-        if pb.clients() == 0 {
-            return Ok(());
-        }
-    }
-    time::sleep(SHORT).await;
-    assert_eq!(pb.clients(), 0);
-    Ok(())
+    cuts_off_stalled(pb, &vals[0]).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -774,8 +778,8 @@ fn a_publisher_can_be_dropped_outside_the_runtime() {
     }
 }
 
-#[cfg(unix)]
 /// These two hold a process wide lock for ever, so run each alone
+#[cfg(unix)]
 fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

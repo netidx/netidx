@@ -1,5 +1,12 @@
 # Unreleased
 
+- Fixed: one subscriber that stopped reading could stop a publisher. Dropping a
+  value it was subscribed to waited for it with no timeout, and turned off the
+  timeout of the commits after it, so nothing more was published or
+  unpublished and `commit` hung whatever its timeout. Dropping a value no
+  longer waits for its subscribers, and one that has stopped reading is
+  disconnected by the next `commit` with a timeout that has an update for it.
+
 - A connection's buffers start small and grow to fit what is sent, where each
   took 8 to 16 MB in each direction from the start and kept it. Up to ten
   buffers of at most 2 MB are kept for reuse in each direction, for all
