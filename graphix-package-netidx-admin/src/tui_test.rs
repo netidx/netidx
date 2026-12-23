@@ -65,7 +65,7 @@ use tui::layout::{{self, *}};
 use tui::overlay::{{self, *}};
 use tui::text::{{self, *}};
 
-let q: netidx_admin::ceremony::Question = never();
+let mut q: netidx_admin::ceremony::Question = never();
 let r = netidx_admin::tui::remote::remote(#q: &mut q, #book_dir: "{book}", #server: "{listen}");
 let p = netidx_admin::tui::pump(q);
 let handle = |e: Event| -> [`Stop, `Continue] r.handle(e);
@@ -158,7 +158,7 @@ use tui::paragraph::{{self, *}};
 
 let c = netidx_admin::connect(#admin: "{admin}", "{listen}");
 let p = netidx_admin::tui::pump(netidx_admin::ceremony::questions(c));
-let status = "waiting";
+let mut status = "waiting";
 {{
   catch(e) status <- e ~ "failed";
   let t = netidx_admin::ceremony::result(c)?;

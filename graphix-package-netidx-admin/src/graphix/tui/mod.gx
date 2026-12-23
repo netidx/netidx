@@ -190,18 +190,18 @@ let qid = |b: Blocking| select b {
 
 let pump = |q| {
   // ── presentation channels ──
-  let notes = [];
-  let progress: [{ stage: Stage, message: string, duration: [duration, null] }, null] = null;
-  let code: [{ purpose: string, fp: Fingerprint }, null] = null;
+  let mut notes = [];
+  let mut progress: [{ stage: Stage, message: string, duration: [duration, null] }, null] = null;
+  let mut code: [{ purpose: string, fp: Fingerprint }, null] = null;
   // ── the outstanding blocking question and its per-modal state ──
-  let active: [Blocking, null] = null;
+  let mut active: [Blocking, null] = null;
   // a question supersedes the progress note: the ceremony is waiting on
   // the operator, not working
   progress <- active ~ null;
-  let ed = line_edit::state("");
-  let sel = 0;
-  let yes = false;
-  let err: [string, null] = null;
+  let mut ed = line_edit::state("");
+  let mut sel = 0;
+  let mut yes = false;
+  let mut err: [string, null] = null;
   on q {
     select q {
       `Text(t) => {
@@ -274,7 +274,7 @@ let pump = |q| {
     `OneTimeSecret({ id, .. }) => { id, a: `Ack }
   };
   // ── submit: answer the question, close on success, show refusals ──
-  let submit = never<{ id: QuestionId, a: Answer }>();
+  let mut submit = never<{ id: QuestionId, a: Answer }>();
   seqq let s = submit {
     try {
       answer(s.id, s.a)?;
@@ -517,7 +517,7 @@ let pump = |q| {
   // the step under way and a bar that moves: filled over the step's
   // expected duration when it has one, bouncing when it does not
   let working = |pr: { stage: Stage, message: string, duration: [duration, null] }| {
-    let tick = 0;
+    let mut tick = 0;
     tick <- sys::time::timer(once(pr) ~ duration:100.ms, true) ~ tick + 1;
     let started = sys::time::now(pr);
     let now = sys::time::now(tick);

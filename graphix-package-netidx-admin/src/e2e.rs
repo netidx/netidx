@@ -138,7 +138,7 @@ async fn reset_password_routes_to_change_password_at() -> Result<()> {
   let c = netidx_admin::connect(#admin: "{admin}", #password: "{pw}", "{listen}")$;
   let ev = netidx_admin::ceremony::events(c);
   confirm(ev);
-  let glyph: [netidx_admin::Fingerprint, null] = null;
+  let mut glyph: [netidx_admin::Fingerprint, null] = null;
   glyph <- select ev {{
     `ConfirmIdentity(q) => q.identity.fingerprint,
     _ => never()
@@ -157,7 +157,7 @@ async fn reset_password_routes_to_change_password_at() -> Result<()> {
   let one_time = netidx_admin::admins::add("alice", policy, t)$;
   let refused = netidx_admin::connect(#admin: "alice", #password: one_time, "{listen}")$;
   confirm(netidx_admin::ceremony::events(refused));
-  let must_change: string = never();
+  let mut must_change: string = never();
   {{
     catch(e) select (e.0).error {{
       `PasswordChangeRequired(name) => must_change <- name,

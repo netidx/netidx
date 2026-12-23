@@ -14,3 +14,27 @@ pub(crate) async fn run_tui(shell: ShellBuilder, src: ArcStr) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use arcstr::literal;
+
+    /// Nothing else compiles them until someone runs them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_programs_built_in_check() -> Result<()> {
+        for src in [
+            literal!(include_str!("browser/browser.gx")),
+            literal!(include_str!("admin/tui.gx")),
+        ] {
+            ShellBuilder::default()
+                .add_packages(vec![Box::new(graphix_package_netidx_admin::P)])
+                .mode(Mode::Check(Load::Text(src)))
+                .no_init(true)
+                .build()?
+                .check()
+                .await?
+        }
+        Ok(())
+    }
+}

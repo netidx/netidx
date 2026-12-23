@@ -200,28 +200,28 @@ let read_def = |v: Array<string>| select str::trim(v[0]$) {
 };
 
 let services = |#units_dir, #on_close, open| {
-  let toast: [Toast, null] = null;
-  let confirm: [Confirm<Act>, null] = null;
+  let mut toast: [Toast, null] = null;
+  let mut confirm: [Confirm<Act>, null] = null;
   let fail = |title, a| {
     toast <- { title, lines: [admin_text(a)], error: true };
     null
   };
   // ── the rows: what is defined and what runs, re-listed after every
   // action and on demand ──
-  let load: Any = open;
-  let rows: [Array<LocalUnit>, null] = null;
+  let mut load: Any = open;
+  let mut rows: [Array<LocalUnit>, null] = null;
   {
     catch(e) fail("Listing the units failed", (e.0).error);
     rows <- units::list(#units_dir: units_dir, load)?
   };
-  let sel = 0;
+  let mut sel = 0;
   let last = max(0, opt_len(rows) - 1);
   let selected = super::selected(rows, sel);
-  let run = never<Act>();
+  let mut run = never<Act>();
   // ── the unit form: create seeds the template, edit the unit's own
   // definition ──
   let template = units::template(open);
-  let editing: [`Create(UnitDef), `Edit(string, UnitDef), null] = null;
+  let mut editing: [`Create(UnitDef), `Edit(string, UnitDef), null] = null;
   let bad_unit = |m| {
     toast <- { title: "Bad unit", lines: [m], error: true };
     null

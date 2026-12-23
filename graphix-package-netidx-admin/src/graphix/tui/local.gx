@@ -147,8 +147,8 @@ let rec pad = |s: string, n: i64| select str::len(s) {
 // the question a teardown asks of an install that owns a CA: up from each
 // `ask` until it is answered or cancelled
 let ca_question = |#on_answer: fn(remove_ca: bool) -> null, ask: Any| -> Array<Layer> {
-  let up = false;
-  let sel = 0;
+  let mut up = false;
+  let mut sel = 0;
   on ask { up <- true; sel <- 0 };
   let handle = |e: Event| {
     on_press(e, |k| on k {
@@ -188,7 +188,7 @@ let parent_picker = |
   #on_pick: fn(c: ParentChoice) -> null,
   root: string
 | -> Array<Layer> {
-  let cands: [Array<ParentCandidate>, null] = null;
+  let mut cands: [Array<ParentCandidate>, null] = null;
   {
     catch(e) *toast <- {
       title: "Listing the parent candidates failed",
@@ -197,13 +197,13 @@ let parent_picker = |
     };
     cands <- parent_candidates(#config_root: root, root)?
   };
-  let picking = false;
-  let sel = 0;
+  let mut picking = false;
+  let mut sel = 0;
   on root { picking <- true; sel <- 0 };
   // which candidates make up the referral: the first tick takes every
   // member of that candidate's cluster, and members are unticked one at
   // a time from there; a tick in another cluster starts over with it
-  let ticked: Array<bool> = [];
+  let mut ticked: Array<bool> = [];
   ticked <- select cands {
     null as _ => [],
     cs => array::map(cs, |_| false)
@@ -231,9 +231,9 @@ let parent_picker = |
       true => `Keep(c),
       false => null
     });
-  let resolvers: [Array<string>, null] = null;
-  let fields = never();
-  let filling = false;
+  let mut resolvers: [Array<string>, null] = null;
+  let mut fields = never();
+  let mut filling = false;
   let address_form = theme::form(
     #title: "Add a parent",
     #help: "The parent's admin server is a host or host:port; the subtree is the path this resolver will own under it.",
@@ -318,7 +318,7 @@ let parent_picker = |
 // the status card: everything known about one install, up from each
 // `open` until the next key
 let status_card = |row: [InstallRow, null], open: Any| -> Array<Layer> {
-  let show = false;
+  let mut show = false;
   show <- open ~ true;
   let kv = |label, value|
     line([span(#style: hint, "[pad(label, 17)]: "), span(value)]);
@@ -428,7 +428,7 @@ let status_card = |row: [InstallRow, null], open: Any| -> Array<Layer> {
 
 // the fresh-machine welcome, up until its first key
 let welcome = |pristine: bool| -> Array<Layer> {
-  let seen = false;
+  let mut seen = false;
   let handle = |e: Event| {
     on_press(e, |k| { seen <- k ~ true; `Stop });
     e ~ `Stop
@@ -456,15 +456,15 @@ let local = |#q| {
     `Install(r, _) => opt::is_some(array::find(roles, |x| x == r)),
     _ => true
   });
-  let toast: [Toast, null] = null;
+  let mut toast: [Toast, null] = null;
   let fail = |title, a| {
     toast <- { title, lines: [admin_text(a)], error: true };
     null
   };
   // ── detection: what is installed here, re-read on demand and after
   // every action ──
-  let refresh: Any = true;
-  let detected: [Array<Install>, null] = null;
+  let mut refresh: Any = true;
+  let mut detected: [Array<Install>, null] = null;
   {
     catch(e) fail("Detecting installs failed", (e.0).error);
     detected <- install::list(refresh)?
@@ -485,7 +485,7 @@ let local = |#q| {
         (null, _) => `NotApplicable,
         (_, `Ca) => `NotApplicable,
         _ => {
-          let st: SyncState = `Checking;
+          let mut st: SyncState = `Checking;
           {
             catch(e) st <- `Failed(admin_text((e.0).error));
             st <- select sync_check(#config_root: i.config_dir, i.role)? {
@@ -499,16 +499,16 @@ let local = |#q| {
       let probe: Probe = select i.local_ca {
         null as _ => `None,
         lca => {
-          let p: Probe = `Probing;
+          let mut p: Probe = `Probing;
           // every detection probes again; the daemon that answers for the
           // CA may not be up yet when the install has just finished, so a
           // failed probe is tried again, a few times, a few seconds apart
-          let tries = 0;
+          let mut tries = 0;
           tries <- lca ~ 0;
-          let retry_in: [duration, null] = null;
+          let mut retry_in: [duration, null] = null;
           let again = sys::time::timer(retry_in$, false);
           tries <- again ~ tries + 1;
-          let go: Any = never();
+          let mut go: Any = never();
           go <- lca;
           go <- again;
           {
@@ -527,7 +527,7 @@ let local = |#q| {
       { install: i, sync, probe }
     })
   };
-  let sel = 0;
+  let mut sel = 0;
   let row = selected(rows, sel);
   let current = opt::map(row, |r| r.install);
   let lca = select current {
@@ -620,14 +620,14 @@ let local = |#q| {
   let n_items = array::len(items);
   let offered = |a| opt::is_some(array::find(items, |it| it.act == a));
   // ── ui state ──
-  let menu_sel = 0;
+  let mut menu_sel = 0;
   let menu_item = selected(items, menu_sel);
-  let role_sel = 0;
-  let screen: Screen = `Home;
-  let confirm: [Confirm<Act>, null] = null;
+  let mut role_sel = 0;
+  let mut screen: Screen = `Home;
+  let mut confirm: [Confirm<Act>, null] = null;
   // an action the operator chose: confirmed first when destructive
-  let chosen = never<Act>();
-  let run = never<Act>();
+  let mut chosen = never<Act>();
+  let mut run = never<Act>();
   select chosen {
     a => select confirm_text(a) {
       null as _ => run <- a,
@@ -635,7 +635,7 @@ let local = |#q| {
     }
   };
   // a restore parked until its CA's service runs; F finishes it
-  let restore_staged: [Staged, null] = null;
+  let mut restore_staged: [Staged, null] = null;
   let finish_restore = |t| on t {
     select restore_staged {
       null as _ => toast <- { title: "No restore to finish", lines: ["No staged restore is waiting."], error: true },
@@ -694,7 +694,7 @@ let local = |#q| {
   };
   // ── the local admin server's panels: the roster, and this host's
   // own permissions ──
-  let admin_req = never();
+  let mut admin_req = never();
   admin_req <- select run {
     x@ `Admins | x@ `Perms => {
       cfg: (x ~ lca)$.cfg$,
@@ -702,8 +702,8 @@ let local = |#q| {
     },
     _ => never()
   };
-  let admin_target = never();
-  let admin_entry = never();
+  let mut admin_target = never();
+  let mut admin_entry = never();
   let admin_r = local_target(#cfg_path: admin_req.cfg, admin_req);
   {
     catch(e) fail("Opening this host's admin server failed", (e.0).error);
@@ -724,7 +724,7 @@ let local = |#q| {
     admin_target
   );
   // ── this host's services, over its activation supervisor ──
-  let svc_open = never();
+  let mut svc_open = never();
   let svc = services::services(
     #units_dir: units$,
     #on_close: |e| { screen <- e ~ `Home; null },
@@ -756,7 +756,7 @@ let local = |#q| {
     let x = select run { x@ `ExternalCsr => x, _ => never() };
     external_csr((x ~ lca)$.ca_dir)
   });
-  let svc_req = never<{ scope: Scope, name: [string, null], for_user: [string, null] }>();
+  let mut svc_req = never<{ scope: Scope, name: [string, null], for_user: [string, null] }>();
   let need_service = |t, scope: [Scope, null]| {
     svc_req <- { scope: (t ~ scope)$, name: null, for_user: null };
     null
@@ -938,8 +938,8 @@ let local = |#q| {
     }
   };
   // ── navigation, and the questions a teardown asks first ──
-  let ca_ask = never();
-  let parent_root = never();
+  let mut ca_ask = never();
+  let mut parent_root = never();
   on run {
     select run {
       x@ `Services => { svc_open <- x; screen <- `Services },
@@ -955,11 +955,11 @@ let local = |#q| {
   // scope; at system scope the invocation runs privileged on the
   // released terminal and the service manager's state judges it ──
   let svc_r = install_service(#scope: svc_req.scope, #name: svc_req.name, #for_user: svc_req.for_user, svc_req);
-  let svc_ok = never();
+  let mut svc_ok = never();
   // a privileged step: what it is, the netidx invocation, and what
   // follows its exit
   type Then = [`VerifyService({ name: string, for_user: string }), `UninstallAgain(bool), `Nothing];
-  let priv_req = never<{ what: string, argv: Array<string>, then: Then }>();
+  let mut priv_req = never<{ what: string, argv: Array<string>, then: Then }>();
   {
     catch(e) fail("Registering the OS service failed", (e.0).error);
     seq svc_r {
@@ -975,8 +975,8 @@ let local = |#q| {
   };
   toast <- { title: "OS service registered", lines: [svc_ok], error: false };
   refresh <- svc_ok;
-  let suspended = false;
-  let priv_exit = never();
+  let mut suspended = false;
+  let mut priv_exit = never();
   {
     catch(e) {
       select (e.0).error {
@@ -1004,7 +1004,7 @@ let local = |#q| {
       }
     }
   };
-  let verify_req = never();
+  let mut verify_req = never();
   select priv_exit.then {
     `VerifyService({ name, for_user }) => verify_req <- { name, for_user, code: priv_exit.code },
     `UninstallAgain(remove_ca) => run <- `UninstallWith(remove_ca),

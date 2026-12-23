@@ -37,7 +37,7 @@ let upsert = |book: Book, domain: string, addr: string, fp: string| -> Book
 // until the load is done, so an edit computed from it waits for the load
 let saved_domains = |#notice: &mut [string, null], dir: [string, null], edit: Book| -> Book {
   let path = sys::join_path(dir$, "admin-domains.json");
-  let known: Book = seq {
+  let mut known: Book = seq {
     let blank: Book = { domains: [] };
     let book = select dir {
       null as _ => blank,
@@ -78,9 +78,9 @@ let saved_domains = |#notice: &mut [string, null], dir: [string, null], edit: Bo
 // its row. Checked a quarter second after `known` settles and on every
 // `recheck`; `polling` is true while a check runs
 let reachable = |#polling: &mut bool, known: Book, recheck: Any| {
-  let verify: Any = known;
+  let mut verify: Any = known;
   verify <- recheck;
-  let visible = [];
+  let mut visible = [];
   seqq sys::time::after_idle(duration:250.ms, verify) {
     *polling <- true;
     visible <- array::filter_map(known.domains, |k| {
@@ -132,23 +132,23 @@ let landing = |
   #on_manual
 | {
   // ── the bookmarks ──
-  let notice: [string, null] = null;
-  let edit = never();
+  let mut notice: [string, null] = null;
+  let mut edit = never();
   let known = saved_domains(#notice: &mut notice, book_dir, edit);
   // ── verification ──
-  let polling = true;
-  let recheck = never();
+  let mut polling = true;
+  let mut recheck = never();
   let visible = reachable(#polling: &mut polling, known, recheck);
   // ── a session the tab established is remembered, and re-checked ──
   seq let session = (*connected)$ {
     edit <- upsert(known, session.domain, session.server, session.fingerprint)
   };
   // ── discovery: what verified is recorded ──
-  let toast: [Report, null] = null;
-  let discover_at = never();
+  let mut toast: [Report, null] = null;
+  let mut discover_at = never();
   edit <- discovered(#toast: &mut toast, known, discover_at);
   // ── keys ──
-  let sel = 0;
+  let mut sel = 0;
   let row = selected(visible, sel);
   let handle = |e: Event| on_press(e, |k| on k {
     select k.code {

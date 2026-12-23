@@ -19,21 +19,21 @@ type Screen = [`Landing, `Connect, `Panels];
 
 let remote = |#q, #book_dir, #server = ""| {
   // ── connection state ──
-  let target = never<Target>();
-  let screen: Screen = select server {
+  let mut target = never<Target>();
+  let mut screen: Screen = select server {
     "" => `Landing,
     _ => `Connect
   };
-  let ed = line_edit::state(server);
+  let mut ed = line_edit::state(server);
   // a connect request. A domain the landing screen verified against its
   // saved fingerprint brings that glyph and connects without the gesture
-  let connect_req = never<{ server: string, glyph: [Fingerprint, null] }>();
-  let conn_err: [string, null] = null;
+  let mut connect_req = never<{ server: string, glyph: [Fingerprint, null] }>();
+  let mut conn_err: [string, null] = null;
   conn_err <- connect_req ~ null;
   let connect_c = connect(#glyph: connect_req.glyph, connect_req.server);
   *q <- questions(connect_c);
   // ── the landing screen: known admin domains ──
-  let connected: [Connected, null] = null;
+  let mut connected: [Connected, null] = null;
   let land = landing::landing(
     #book_dir: book_dir,
     #connected: &connected,
@@ -47,7 +47,7 @@ let remote = |#q, #book_dir, #server = ""| {
   );
   // the CA fingerprint the operator confirmed during this connect, so
   // a follow-on ceremony against the same server skips the gesture
-  let glyph: [Fingerprint, null] = null;
+  let mut glyph: [Fingerprint, null] = null;
   glyph <- connect_req ~ null;
   glyph <- select questions(connect_c) {
     `ConfirmIdentity({ identity, .. }) => identity.fingerprint,
@@ -55,7 +55,7 @@ let remote = |#q, #book_dir, #server = ""| {
   };
   // a reset password authorizes nothing but its own replacement: the
   // CA refuses the session and names the admin, and that routes here
-  let must_change = never<string>();
+  let mut must_change = never<string>();
   let connect_r = result(connect_c);
   {
     catch(e) select (e.0).error {
@@ -73,7 +73,7 @@ let remote = |#q, #book_dir, #server = ""| {
       }
     }
   };
-  let toast: [Toast, null] = null;
+  let mut toast: [Toast, null] = null;
   let chpw_at_c = on must_change {
     change_password_at(#admin: must_change, #glyph: glyph, connect_req.server)
   };

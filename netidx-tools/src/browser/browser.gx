@@ -5,13 +5,13 @@ use tui::{
   input_handler::{Event, KeyCode, input_handler}
 };
 
-let path = "/";
-let command_error = "";
-let selected_path: [string, null] = never();
-let selected_row: [string, null] = never();
-let cursor: MoveCursor = never();
-let command_mode = false;
-let command = "";
+let mut path = "/";
+let mut command_error = "";
+let mut selected_path: [string, null] = never();
+let mut selected_row: [string, null] = never();
+let mut cursor: MoveCursor = never();
+let mut command_mode = false;
+let mut command = "";
 
 let run_command = |c: string, path: string| {
     catch(e) command_error <- "[e]";
@@ -92,7 +92,7 @@ let handle_event = |e: Event| -> [`Stop, `Continue] select e {
     _ => `Continue
 };
 
-let size: Size = never();
+let mut size: Size = never();
 
 let browser = browser(
     #cursor,

@@ -274,7 +274,7 @@ let one_time_password = |pw: string|
 // that succeeded returned; a failed load says why on the toast
 let rows_of = |#fail: Fail, #failed: string, r: Result<Array<'a>, AdminError>|
   -> [Array<'a>, null] {
-  let rows: [Array<'a>, null] = null;
+  let mut rows: [Array<'a>, null] = null;
   catch(e) fail(failed, (e.0).error);
   rows <- r?;
   rows
@@ -312,15 +312,15 @@ let panels = |
     `Perms(_) => `Panel(`Perms)
   };
   // a new target is a new session: it starts at the entry screen
-  let screen = at_entry;
+  let mut screen = at_entry;
   screen <- target ~ at_entry;
   // ── shared ui state ──
-  let menu_sel = 0;
+  let mut menu_sel = 0;
   menu_sel <- target ~ 0;
-  let row_sel = 0;
+  let mut row_sel = 0;
   row_sel <- entry ~ 0;
   row_sel <- target ~ 0;
-  let toast: [Toast, null] = null;
+  let mut toast: [Toast, null] = null;
   let fail = |title: string, a: AdminError| -> null {
     toast <- failure(title, a);
     select a {
@@ -328,18 +328,18 @@ let panels = |
       _ => null
     }
   };
-  let pick_sel = 0;
-  let service_server: [ServiceServer, null] = null;
-  let perms_at = select entry {
+  let mut pick_sel = 0;
+  let mut service_server: [ServiceServer, null] = null;
+  let mut perms_at = select entry {
     `Perms(at) => at,
     _ => null
   };
-  let gate_for: [ServerInfo, null] = null;
-  let gate_sel = 0;
-  let perm_fields = never();
-  let perm_open = false;
-  let run = never<Act>();
-  let logout_go = never<Target>();
+  let mut gate_for: [ServerInfo, null] = null;
+  let mut gate_sel = 0;
+  let mut perm_fields = never();
+  let mut perm_open = false;
+  let mut run = never<Act>();
+  let mut logout_go = never<Target>();
   let logout_r = logout(logout_go);
   let perm_form = theme::form(
     #title: "Permission entry",
@@ -352,10 +352,10 @@ let panels = |
     #on_cancel: |e| { perm_open <- e ~ false; null },
     perm_fields
   );
-  let policy_fields_in = never();
-  let policy_title = "";
-  let policy_open = false;
-  let policy_target: [`Add, `Edit(string)] = `Add;
+  let mut policy_fields_in = never();
+  let mut policy_title = "";
+  let mut policy_open = false;
+  let mut policy_target: [`Add, `Edit(string)] = `Add;
   let bad_validity = {
     title: "Bad validity",
     lines: ["Write the validity as a count and a unit, such as 7d or 12h."],
@@ -380,9 +380,9 @@ let panels = |
     #on_cancel: |e| { policy_open <- e ~ false; null },
     policy_fields_in
   );
-  let confirm: [Confirm<Act>, null] = null;
+  let mut confirm: [Confirm<Act>, null] = null;
   // ── panel loads: each (re)load starts a fresh list ceremony ──
-  let load = never<PanelKind>();
+  let mut load = never<PanelKind>();
   load <- select entry {
     `Roster => `Roster,
     `Perms(_) => `Perms,
@@ -417,7 +417,7 @@ let panels = |
     on x { perms::show(#at: perms_at$, target) }
   };
   // ── the pick screens' lists ──
-  let pick = never<[`Servers, `Clusters]>();
+  let mut pick = never<[`Servers, `Clusters]>();
   let svc_servers_r = conduct(q, {
     let x = select pick { x@ `Servers => x, _ => never() };
     list_service_servers(x ~ target)
@@ -599,7 +599,7 @@ let panels = |
       false => "There was no such entry (version [r.version])."
     }]));
   {
-    let op = never();
+    let mut op = never();
     op <- select run { `Service(a) => a.op, _ => never() };
     load <- outcome(#toast: &mut toast, #fail: fail, #failed: "Service control failed", #reload: `Services, svcc_r,
       |units| note(fmt_service_op(op), array::map(units, |u| "[u.unit]: [fmt_unit_state(u.state)]")))
