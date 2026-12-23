@@ -13,11 +13,15 @@ use futures::{
     select_biased, stream,
 };
 use log::{info, trace};
-use poolshark::global::{GPooled, Pool};
+use poolshark::{
+    Poolable,
+    global::{GPooled, Pool},
+};
 
 use parking_lot::Mutex;
 use std::{
     clone::Clone,
+    collections::VecDeque,
     fmt::Debug,
     mem,
     ops::{Deref, DerefMut},
@@ -29,7 +33,12 @@ use tokio::{
     task, time,
 };
 
-const BUF: usize = 8388608;
+/// The least room a read is given.
+const READ: usize = 64 * 1024;
+/// The biggest buffer kept for the next batch. A bigger one is freed.
+const KEEP: usize = 2 * 1024 * 1024;
+/// How many buffers are kept in each direction, for all connections.
+const KEPT: usize = 10;
 const LEN_MASK: u32 = 0x7FFFFFFF;
 const MAX_BATCH: usize = 0x3FFFFFFF;
 const ENC_MASK: u32 = 0x80000000;
@@ -129,20 +138,66 @@ async fn flush_buf<B: Buf, S: AsyncWrite + Send + 'static>(
     Ok(())
 }
 
+/// Have glibc hold on to freed memory. By default it returns the top of the
+/// heap to the kernel at every chance, and a program passing on messages of
+/// 64k or more spends its time faulting it back in. Once it has seen a block
+/// this big freed it waits for more. A program that has set malloc's
+/// thresholds itself is not affected.
+fn hold_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::{hint::black_box, sync::Once};
+        static HELD: Once = Once::new();
+        HELD.call_once(|| drop(black_box(Vec::<u8>::with_capacity(8 * 1024 * 1024))));
+    }
+}
+
+/// A batch to send. Its memory is used again once it has been written.
+#[derive(Default)]
+struct OutBuf(BytesMut);
+
+impl Poolable for OutBuf {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.0.clear()
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl OutBuf {
+    fn take() -> GPooled<Self> {
+        static POOL: LazyLock<Pool<OutBuf>> = LazyLock::new(|| Pool::new(KEPT, KEEP));
+        POOL.take()
+    }
+
+    fn none() -> GPooled<Self> {
+        GPooled::orphan(Self::default())
+    }
+}
+
 fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>(
     ctx: Option<K5CtxWrap<C>>,
     mut soc: WriteHalf<S>,
-) -> Sender<BytesMut> {
-    let (tx, mut rx): (Sender<BytesMut>, Receiver<BytesMut>) = mpsc::channel(3);
+) -> Sender<GPooled<OutBuf>> {
+    let (tx, mut rx) = mpsc::channel::<GPooled<OutBuf>>(3);
     task::spawn(async move {
         let res = loop {
             match rx.next().await {
                 None => break Ok(()),
-                Some(data) => match ctx {
-                    None => try_cf!(flush_buf(&mut soc, data, false).await),
+                Some(mut data) => match ctx {
+                    None => try_cf!(flush_buf(&mut soc, &data.0[..], false).await),
                     Some(ref ctx) => {
-                        let msg = try_cf!(ctx.lock().wrap_iov(true, data));
+                        let len = data.0.len();
+                        let msg = try_cf!(ctx.lock().wrap_iov(true, data.0.split()));
                         try_cf!(flush_buf(&mut soc, msg, true).await);
+                        // msg shared this memory, and is gone
+                        let _ = data.0.try_reclaim(len);
                     }
                 },
             }
@@ -153,9 +208,10 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
 }
 
 pub(crate) struct WriteChannel {
-    to_flush: Sender<BytesMut>,
-    buf: BytesMut,
-    boundries: Vec<usize>,
+    to_flush: Sender<GPooled<OutBuf>>,
+    /// Batches with no room for another message, oldest first.
+    full: VecDeque<GPooled<OutBuf>>,
+    buf: GPooled<OutBuf>,
 }
 
 impl WriteChannel {
@@ -168,8 +224,8 @@ impl WriteChannel {
     ) -> WriteChannel {
         WriteChannel {
             to_flush: flush_task(ctx, socket),
-            buf: BytesMut::with_capacity(BUF),
-            boundries: Vec::new(),
+            full: VecDeque::new(),
+            buf: OutBuf::none(),
         }
     }
 
@@ -177,35 +233,25 @@ impl WriteChannel {
     /// writes it to the buffer, you must call flush actually send it.
     pub(crate) fn queue_send<T: Pack>(&mut self, msg: &T) -> Result<()> {
         let len = msg.encoded_len();
-        if len > MAX_BATCH as usize {
+        if len > MAX_BATCH {
             return Err(anyhow!("message length {} exceeds max size {}", len, MAX_BATCH));
         }
-        if self.buf.remaining_mut() < len {
-            self.buf.reserve(self.buf.capacity());
+        if self.buf.0.len() + len > MAX_BATCH {
+            self.full.push_back(mem::replace(&mut self.buf, OutBuf::take()));
+        } else if self.buf.0.is_empty() {
+            self.buf = OutBuf::take();
         }
-        let buf_len = self.buf.remaining();
-        let mut pushed = false;
-        if (buf_len - self.boundries.last().copied().unwrap_or(0)) + len > MAX_BATCH {
-            let prev_len: usize = self.boundries.iter().sum();
-            self.boundries.push(buf_len - prev_len);
-            pushed = true;
-        }
-        match msg.encode(&mut self.buf) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.buf.resize(buf_len, 0x0);
-                if pushed {
-                    self.boundries.pop();
-                }
-                Err(Error::from(e))
-            }
-        }
+        let start = self.buf.0.len();
+        msg.encode(&mut self.buf.0).map_err(|e| {
+            self.buf.0.truncate(start);
+            Error::from(e)
+        })
     }
 
     /// Clear unflused queued messages
     pub(crate) fn clear(&mut self) {
-        self.boundries.clear();
-        self.buf.clear();
+        self.full.clear();
+        self.buf = OutBuf::none();
     }
 
     /// Queue and flush one message.
@@ -216,7 +262,7 @@ impl WriteChannel {
 
     /// Return the number of bytes queued for sending.
     pub(crate) fn bytes_queued(&self) -> usize {
-        self.buf.remaining()
+        self.full.iter().chain([&self.buf]).map(|b| b.0.len()).sum()
     }
 
     /// Initiate sending all outgoing messages. The actual send will
@@ -236,25 +282,29 @@ impl WriteChannel {
     /// channel is full. Return true if all data was flushed,
     /// otherwise false.
     pub(crate) fn try_flush(&mut self) -> Result<bool> {
-        while self.buf.has_remaining() {
-            let boundry = self.boundries.first().copied().unwrap_or(self.buf.len());
-            let chunk = self.buf.split_to(boundry);
-            match self.to_flush.try_send(chunk) {
-                Ok(()) => {
-                    if self.boundries.len() > 0 {
-                        self.boundries.remove(0);
-                    }
-                }
-                Err(e) if e.is_full() => {
-                    let mut chunk = e.into_inner();
-                    chunk.unsplit(self.buf.split());
-                    self.buf = chunk;
-                    return Ok(false);
-                }
-                Err(_) => bail!("can't flush to closed connection"),
+        while let Some(batch) = self.full.pop_front() {
+            if let Some(batch) = self.try_send(batch)? {
+                self.full.push_front(batch);
+                return Ok(false);
+            }
+        }
+        if !self.buf.0.is_empty() {
+            let batch = mem::replace(&mut self.buf, OutBuf::none());
+            if let Some(batch) = self.try_send(batch)? {
+                self.buf = batch;
+                return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Give `batch` to the flush task, or back if it has no room.
+    fn try_send(&mut self, batch: GPooled<OutBuf>) -> Result<Option<GPooled<OutBuf>>> {
+        match self.to_flush.try_send(batch) {
+            Ok(()) => Ok(None),
+            Err(e) if e.is_full() => Ok(Some(e.into_inner())),
+            Err(_) => bail!("can't flush to closed connection"),
+        }
     }
 
     /// Initiate sending all outgoing messages and wait `timeout` for
@@ -271,22 +321,25 @@ struct PBuf {
 }
 
 impl PBuf {
-    // reserve additional mutable capacity
-    fn reserve_mut(&mut self, n: usize) {
-        let rem = self.remaining_mut();
-        self.data.reserve(rem + n)
+    fn empty() -> Self {
+        Self { data: GPooled::orphan(Vec::new()), pos: 0 }
+    }
+
+    /// Make room to read more, `missing` bytes of it to finish a batch.
+    fn make_room(&mut self, missing: usize) {
+        let enough = if self.has_remaining() { missing.min(READ / 4) } else { READ };
+        if self.remaining_mut() < enough && self.pos > 0 {
+            self.data.drain(..self.pos);
+            self.pos = 0;
+        }
+        if self.remaining_mut() < enough {
+            let most = self.data.capacity().max(READ);
+            self.data.reserve_exact(missing.clamp(READ, most));
+        }
     }
 
     fn extend_from_slice(&mut self, d: &[u8]) {
-        if self.remaining_mut() < d.len() {
-            self.reserve_mut(d.len());
-        }
-        self.chunk_mut()[..d.len()].copy_from_slice(d);
-        unsafe { self.advance_mut(d.len()) }
-    }
-
-    fn capacity(&self) -> usize {
-        self.data.capacity()
+        self.data.extend_from_slice(d)
     }
 
     fn resize(&mut self, n: usize, t: u8) {
@@ -323,7 +376,7 @@ impl PBuf {
 
 impl Default for PBuf {
     fn default() -> Self {
-        static POOL: LazyLock<Pool<Vec<u8>>> = LazyLock::new(|| Pool::new(10, BUF << 2));
+        static POOL: LazyLock<Pool<Vec<u8>>> = LazyLock::new(|| Pool::new(KEPT, KEEP));
 
         Self { data: POOL.take(), pos: 0 }
     }
@@ -388,6 +441,7 @@ fn read_task<C: K5Ctx + Debug + Send + 'static, S: AsyncRead + Send + 'static>(
         let mut stop = stop.fuse();
         let mut buf = PBuf::default();
         let res: Result<()> = 'main: loop {
+            let mut missing = mem::size_of::<u32>();
             while buf.remaining() >= mem::size_of::<u32>() {
                 let (encrypted, len) = {
                     let hdr = BigEndian::read_u32(&*buf);
@@ -403,6 +457,7 @@ fn read_task<C: K5Ctx + Debug + Send + 'static, S: AsyncRead + Send + 'static>(
                         buf.remaining() - mem::size_of::<u32>(),
                         len
                     );
+                    missing = len + mem::size_of::<u32>() - buf.remaining();
                     break;
                 } else if !encrypted {
                     if ctx.is_some() {
@@ -424,9 +479,7 @@ fn read_task<C: K5Ctx + Debug + Send + 'static, S: AsyncRead + Send + 'static>(
                     try_cf!(break, 'main, tx.send(dec_buf).await);
                 }
             }
-            if buf.remaining_mut() < BUF {
-                buf.reserve_mut(std::cmp::max(buf.capacity(), BUF));
-            }
+            buf.make_room(missing);
             trace!("reading more from socket");
             select_biased! {
                 _ = stop => break Ok(()),
@@ -467,6 +520,7 @@ impl ReadChannel {
 
     /// Read a load of bytes from the socket into the read buffer
     pub(crate) async fn fill_buffer(&mut self) -> Result<()> {
+        self.buf = PBuf::empty();
         if let Some(chunk) = self.incoming.next().await {
             self.buf = chunk;
             Ok(())
@@ -535,6 +589,7 @@ impl Channel {
         k5ctx: Option<K5CtxWrap<C>>,
         socket: S,
     ) -> Channel {
+        hold_freed_memory();
         let (rh, wh) = io::split(socket);
         Channel {
             read: ReadChannel::new(k5ctx.clone(), rh),
@@ -593,5 +648,130 @@ impl Channel {
         F: FnMut(T),
     {
         self.read.receive_batch_fn(f).await
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::pack::PackError;
+    use bytes::Bytes;
+    use cross_krb5::ClientCtx;
+    use tokio::io::DuplexStream;
+
+    fn channels() -> (WriteChannel, ReadChannel) {
+        let (a, b) = io::duplex(100_000);
+        let (_, write) = Channel::new::<ClientCtx, DuplexStream>(None, a).split();
+        let (read, _) = Channel::new::<ClientCtx, DuplexStream>(None, b).split();
+        (write, read)
+    }
+
+    fn message(i: usize, len: usize) -> Bytes {
+        (0..len).map(|j| (i * 31 + j) as u8).collect()
+    }
+
+    /// Lengths on both sides of every size a buffer is grown to or kept at.
+    const LENS: [usize; 12] = [
+        0,
+        1,
+        READ / 4,
+        READ - 5,
+        READ,
+        3,
+        READ + 1,
+        KEEP - 5,
+        KEEP + 1,
+        7,
+        3 * KEEP,
+        100,
+    ];
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_of_every_size_arrive_whole_and_in_order() -> Result<()> {
+        let (mut write, mut read) = channels();
+        let sent = task::spawn(async move {
+            // batches of one message, then of two, then of three ...
+            for per_batch in 1..=LENS.len() {
+                for (i, len) in LENS.into_iter().enumerate() {
+                    write.queue_send(&message(i, len))?;
+                    if i % per_batch == 0 {
+                        write.flush().await?;
+                    }
+                }
+            }
+            write.flush().await?;
+            Ok::<_, Error>(write)
+        });
+        for _ in 1..=LENS.len() {
+            for (i, len) in LENS.into_iter().enumerate() {
+                assert!(read.receive::<Bytes>().await? == message(i, len), "{i}");
+            }
+        }
+        sent.await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_the_flush_task_has_no_room_for_waits_its_turn() -> Result<()> {
+        let (mut write, mut read) = channels();
+        let mut n = 0;
+        while {
+            write.queue_send(&message(n, READ))?;
+            n += 1;
+            write.try_flush()?
+        } {}
+        assert!(write.bytes_queued() > 0);
+        write.queue_send(&message(n, READ))?;
+        n += 1;
+        let sent = task::spawn(async move { write.flush().await.map(|()| write) });
+        for i in 0..n {
+            assert!(read.receive::<Bytes>().await? == message(i, READ), "{i}");
+        }
+        assert_eq!(sent.await??.bytes_queued(), 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_big_batch_leaves_no_big_buffer_behind() -> Result<()> {
+        let (mut write, mut read) = channels();
+        for len in [8 * KEEP, 1] {
+            let sent = task::spawn(async move {
+                write.send_one(&message(0, len)).await.map(|()| write)
+            });
+            assert_eq!(read.receive::<Bytes>().await?.len(), len);
+            write = sent.await??;
+            assert_eq!(write.buf.0.capacity(), 0);
+        }
+        assert!(read.buf.data.capacity() <= KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_encode_leaves_the_batch_as_it_was() {
+        #[derive(Debug)]
+        struct Fails;
+
+        impl Pack for Fails {
+            fn encoded_len(&self) -> usize {
+                1
+            }
+
+            fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+                buf.put_u8(0);
+                Err(PackError::InvalidFormat)
+            }
+
+            fn decode(_: &mut impl Buf) -> Result<Self, PackError> {
+                Err(PackError::InvalidFormat)
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let (mut write, _read) = channels();
+        write.queue_send(&1u64).unwrap();
+        let queued = write.buf.0.clone();
+        assert!(write.queue_send(&Fails).is_err());
+        assert_eq!(write.buf.0, queued);
     }
 }

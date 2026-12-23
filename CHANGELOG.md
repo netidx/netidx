@@ -1,5 +1,13 @@
 # Unreleased
 
+- A connection's buffers start small and grow to fit what is sent, where each
+  took 8 to 16 MB in each direction from the start and kept it. Up to ten
+  buffers of at most 2 MB are kept for reuse in each direction, for all
+  connections together; bigger ones are freed once used. A process that had
+  received files over twelve connections held 75 MB when they went idle, down
+  from about 490 MB. Over loopback most traffic is as fast or up to 45% faster;
+  messages of 64k are 3 to 9% slower, and of 16 MB 8 to 20%.
+
 - An abstract type can register the traits it is to be used through, and an
   abstract value answers them. `AbstractWrapper::register_trait::<dyn Tr>(|t|
   t)` says that the wrapped type can be seen as the trait object `dyn Tr`;
