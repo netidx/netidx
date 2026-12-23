@@ -63,7 +63,6 @@ async fn publishers(r: &ResolverRead, path: &str) -> usize {
 }
 
 #[tokio::test]
-#[ignore = "rv-pub-04"]
 async fn a_default_replaced_at_once_stays_published() -> Result<()> {
     let env = InternalOnly::new().await?;
     let (pb, r) = (env.publisher(), env.subscriber().resolver());
@@ -78,7 +77,6 @@ async fn a_default_replaced_at_once_stays_published() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "rv-pub-04"]
 async fn a_default_where_a_value_was_does_not_keep_the_value() -> Result<()> {
     let env = InternalOnly::new().await?;
     let (pb, r) = (env.publisher(), env.subscriber().resolver());
@@ -117,28 +115,24 @@ async fn routes_to(defaults: &[&str], path: &str) -> Result<Option<Path>> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-05"]
 async fn a_nested_default_does_not_hide_its_parent() -> Result<()> {
     assert_eq!(routes_to(&["/a", "/a/b"], "/a/c").await?, Some(p("/a")));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-05"]
 async fn a_default_beside_another_does_not_hide_it() -> Result<()> {
     assert_eq!(routes_to(&["/db", "/db-old"], "/db/x").await?, Some(p("/db")));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-05"]
 async fn a_default_gets_only_paths_under_it() -> Result<()> {
     assert_eq!(routes_to(&["/", "/foo"], "/foobar").await?, Some(p("/")));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-03"]
 async fn dropping_a_value_at_an_advertised_path_tells_its_subscribers() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = env.publisher();
@@ -161,7 +155,6 @@ async fn dropping_a_value_at_an_advertised_path_tells_its_subscribers() -> Resul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "rv-pub-02"]
 async fn batches_arrive_in_commit_order() -> Result<()> {
     const THREADS: u64 = 4;
     const ROUNDS: u64 = 20_000;
@@ -227,7 +220,6 @@ async fn stalled(pb: &Publisher, n: usize) -> Result<(Channel, Vec<Val>)> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-07"]
 async fn a_stalled_subscriber_does_not_stop_publishing() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = PublisherBuilder::new(env.cfg()).build().await?;
@@ -258,7 +250,6 @@ async fn a_stalled_subscriber_does_not_stop_publishing() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-07"]
 async fn a_commit_timeout_holds_after_a_value_is_dropped() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = env.publisher();
@@ -301,7 +292,6 @@ async fn control_a_commit_timeout_cuts_off_a_stalled_client() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-06"]
 async fn nothing_is_published_after_shutdown() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = PublisherBuilder::new(env.cfg()).build().await?;
@@ -323,7 +313,6 @@ async fn nothing_is_published_after_shutdown() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-06"]
 async fn nothing_is_advertised_after_shutdown() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = PublisherBuilder::new(env.cfg()).build().await?;
@@ -341,7 +330,6 @@ async fn nothing_is_advertised_after_shutdown() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-10"]
 async fn shutdown_wakes_those_waiting_for_a_client() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = PublisherBuilder::new(env.cfg()).build().await?;
@@ -363,7 +351,6 @@ async fn shutdown_wakes_those_waiting_for_a_client() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-09"]
 async fn stop_writes_lets_go_of_the_channel() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = env.publisher();
@@ -383,7 +370,6 @@ async fn stop_writes_lets_go_of_the_channel() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-20"]
 async fn a_channel_given_twice_gets_a_write_once() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = env.publisher();
@@ -400,7 +386,6 @@ async fn a_channel_given_twice_gets_a_write_once() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-01"]
 async fn a_new_subscription_does_not_get_what_came_before_it() -> Result<()> {
     const N: usize = 60;
     let env = InternalOnly::new().await?;
@@ -455,7 +440,6 @@ async fn a_new_subscription_does_not_get_what_came_before_it() -> Result<()> {
 
 /// The same with a real subscriber, whose first consumer has fallen behind
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-01"]
 async fn a_new_dval_does_not_go_back_in_time() -> Result<()> {
     const N: usize = 60;
     let env = InternalOnly::new().await?;
@@ -495,7 +479,6 @@ async fn a_new_dval_does_not_go_back_in_time() -> Result<()> {
 
 /// Worse than out of order: nothing comes after the old updates to put it right
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-01"]
 async fn a_new_dval_ends_on_the_current_value() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = env.publisher().clone();
@@ -585,7 +568,6 @@ fn signed(path: &str, resolver: SocketAddr, secret: u128, perms: Permissions) ->
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-12"]
 async fn a_user_can_not_reword_its_groups() -> Result<()> {
     let (_env, pb, resolver, secret) = secured().await?;
     // as resolver_server::store::record_publisher signs it
@@ -619,7 +601,6 @@ async fn a_user_can_not_reword_its_groups() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-15"]
 async fn an_alias_does_not_take_away_write_permission() -> Result<()> {
     let (_env, pb, resolver, secret) = secured().await?;
     let v = pb.publish(p("/rw"), 0)?;
@@ -641,7 +622,6 @@ async fn an_alias_does_not_take_away_write_permission() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-13"]
 async fn a_client_can_not_destroy_what_it_is_not_subscribed_to() -> Result<()> {
     let (_env, pb, _, _) = secured().await?;
     let v = pb.publish_with_flags(PublishFlags::DESTROY_ON_IDLE, p("/v"), 0)?;
@@ -660,7 +640,6 @@ async fn a_client_can_not_destroy_what_it_is_not_subscribed_to() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-08"]
 async fn the_resolver_can_check_a_full_publisher() -> Result<()> {
     let env = InternalOnly::new().await?;
     let pb = Publisher::new(
@@ -701,7 +680,6 @@ async fn the_resolver_can_check_a_full_publisher() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-18"]
 async fn ended_subscriptions_leave_nothing_behind() -> Result<()> {
     const N: usize = 1000;
     let env = InternalOnly::new().await?;
@@ -725,7 +703,6 @@ async fn ended_subscriptions_leave_nothing_behind() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-17"]
 async fn a_removed_alias_has_no_errors() -> Result<()> {
     let mut cfg = InternalOnly::new().await?.cfg();
     cfg.addrs[0].0.set_port(crate::testing::free_port());
@@ -744,7 +721,6 @@ async fn a_removed_alias_has_no_errors() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-17"]
 async fn a_dropped_value_has_no_errors() -> Result<()> {
     const N: usize = 200;
     let mut cfg = InternalOnly::new().await?.cfg();
@@ -767,7 +743,6 @@ async fn a_dropped_value_has_no_errors() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-19"]
 async fn a_shared_advertisement_outlives_one_of_its_defaults() -> Result<()> {
     let env = InternalOnly::new().await?;
     let (pb, r) = (env.publisher(), env.subscriber().resolver());
@@ -785,7 +760,6 @@ async fn a_shared_advertisement_outlives_one_of_its_defaults() -> Result<()> {
 }
 
 #[test]
-#[ignore = "rv-pub-16"]
 fn a_publisher_can_be_dropped_outside_the_runtime() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (_env, pb) = rt.block_on(async {
@@ -810,9 +784,15 @@ fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
     rx.recv_timeout(SHORT).is_ok()
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-11"]
 async fn an_authorization_that_owns_a_value_can_be_replaced() -> Result<()> {
+    if !crate::test::alone(
+        "publisher::review::an_authorization_that_owns_a_value_can_be_replaced",
+        "",
+    ) {
+        return Ok(());
+    }
     let env = InternalOnly::new().await?;
     let pb = env.publisher().clone();
     let denied = pb.publish(p("/denied"), 0)?;
@@ -826,9 +806,15 @@ async fn an_authorization_that_owns_a_value_can_be_replaced() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-11"]
 async fn an_authorization_can_ask_what_path_it_is_for() -> Result<()> {
+    if !crate::test::alone(
+        "publisher::review::an_authorization_can_ask_what_path_it_is_for",
+        "",
+    ) {
+        return Ok(());
+    }
     let env = InternalOnly::new().await?;
     let pb = env.publisher().clone();
     let _v = pb.publish(p("/v"), 0)?;
@@ -842,7 +828,9 @@ async fn an_authorization_can_ask_what_path_it_is_for() -> Result<()> {
     std::thread::sleep(SHORT);
     let s = s.last();
     let pb1 = pb.clone();
-    if !finishes(move || drop(pb1.clients())) {
+    if !finishes(move || {
+        pb1.clients();
+    }) {
         println!("subscribe {s:?}, and clients() did not return in {SHORT:?}");
         std::process::exit(101)
     }
@@ -850,7 +838,6 @@ async fn an_authorization_can_ask_what_path_it_is_for() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "rv-pub-21"]
 async fn a_batch_channel_ends_when_its_senders_do() {
     let (tx, rx) = crate::batch_channel::channel::<u64>();
     let r = task::spawn(async move { rx.recv().await.map(|b| b.len()) });
@@ -861,7 +848,6 @@ async fn a_batch_channel_ends_when_its_senders_do() {
 
 /// The entry in the write client is keyed by path alone
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-client-06"]
 async fn a_value_at_a_defaults_base_does_not_replace_it() -> Result<()> {
     use crate::resolver_server::{
         Server,
@@ -922,7 +908,6 @@ async fn a_value_at_a_defaults_base_does_not_replace_it() -> Result<()> {
 
 /// End to end, with tls: a full publisher, and a resolver that restarts
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rv-pub-08"]
 async fn a_full_publisher_survives_a_resolver_restart() -> Result<()> {
     use crate::resolver_server::{
         Server,

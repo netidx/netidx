@@ -255,7 +255,6 @@ mod review {
     /// Unpublishing a path that others are published under must leave it in
     /// the tree.
     #[test]
-    #[ignore = "rv-server-09"]
     fn unpublishing_a_parent_keeps_it_listed_while_it_has_children() {
         let mut store = Store::new(None, BTreeMap::new());
         let pb = publisher(1);
@@ -269,7 +268,6 @@ mod review {
 
     /// Two children whose names share a prefix.
     #[test]
-    #[ignore = "rv-server-05"]
     fn a_path_under_a_child_is_referred_whatever_its_sibling_is_called() {
         let one = Store::new(None, children(&["/app"]));
         assert!(one.check_referral(&p("/app/x")).is_some());
@@ -280,7 +278,6 @@ mod review {
 
     /// The config check has the same blind spot.
     #[test]
-    #[ignore = "rv-server-22"]
     fn a_child_nested_in_another_is_refused_whatever_its_sibling_is_called() {
         let file = |path: &str| sfile::Referral {
             path: ArcStr::from(path),
@@ -297,7 +294,6 @@ mod review {
     /// A default publisher answers for everything under its path, also beside
     /// another default nested in it.
     #[test]
-    #[ignore = "rv-server-08"]
     fn a_default_publisher_answers_beside_a_nested_one() {
         let mut store = Store::new(None, BTreeMap::new());
         let (outer, inner) = (publisher(1), publisher(2));
@@ -313,7 +309,6 @@ mod review {
     }
 
     #[test]
-    #[ignore = "rv-server-19"]
     fn the_root_lists_every_name() {
         let mut store = Store::new(None, BTreeMap::new());
         let pb = publisher(1);
@@ -337,7 +332,6 @@ mod review {
 
     /// What a set matches is what its globs match one by one.
     #[test]
-    #[ignore = "rv-server-17"]
     fn a_glob_set_matches_what_its_globs_do() {
         let mut store = Store::new(None, BTreeMap::new());
         let pb = publisher(1);
@@ -353,7 +347,6 @@ mod review {
     }
 
     #[test]
-    #[ignore = "rv-server-17"]
     fn a_glob_set_with_one_base_matches_what_its_globs_do() {
         let mut store = Store::new(None, BTreeMap::new());
         let pb = publisher(1);
@@ -367,7 +360,6 @@ mod review {
     }
 
     #[test]
-    #[ignore = "rv-server-17"]
     fn a_glob_set_gives_each_path_once() {
         let mut store = Store::new(None, BTreeMap::new());
         let pb = publisher(1);
@@ -382,7 +374,6 @@ mod review {
 
     /// `*` matches zero or more characters, but not the path separator.
     #[test]
-    #[ignore = "rv-server-18"]
     fn a_star_does_not_match_the_separator() {
         let mut store = Store::new(None, BTreeMap::new());
         let pb = publisher(1);
@@ -394,7 +385,6 @@ mod review {
 
     /// `check_changed` promises that `false` means nothing changed.
     #[test]
-    #[ignore = "rv-server-07"]
     fn a_change_number_is_not_used_again() {
         let mut store = Store::new(None, BTreeMap::new());
         let pb = publisher(1);
@@ -426,7 +416,6 @@ mod review {
 
     /// A deny under a listed path refuses the whole listing, wherever it sorts.
     #[tokio::test]
-    #[ignore = "rv-server-03"]
     async fn a_denied_path_is_not_listed_whatever_is_beside_it() {
         let deny = [("/app", "eric", "sl"), ("/app/secret", "eric", "!l")];
         let (map, eric) = pmap(&deny, "eric").await;
@@ -442,7 +431,6 @@ mod review {
     }
 
     #[tokio::test]
-    #[ignore = "rv-server-03"]
     async fn a_denied_path_is_not_listed_behind_a_deeper_one() {
         let deny = [
             ("/app", "eric", "sl"),
@@ -459,7 +447,6 @@ mod review {
     }
 
     #[tokio::test]
-    #[ignore = "rv-server-03"]
     async fn a_denied_user_dynamic_path_is_not_listed() {
         let deny = [("/home", "eric", "sl"), ("/home/$[user]", "$[user]", "!l")];
         let (map, eric) = pmap(&deny, "eric").await;
@@ -473,7 +460,6 @@ mod review {
     }
 
     #[tokio::test]
-    #[ignore = "rv-server-01"]
     async fn permissions_of_a_path_in_another_alphabet() {
         let (map, eric) = pmap(&[("/", "eric", "sl")], "eric").await;
         assert!(map.allowed("/x/é", Permissions::LIST, &eric));
@@ -482,7 +468,6 @@ mod review {
 
     /// `/` first, then every path down to the whole one.
     #[test]
-    #[ignore = "rv-server-01"]
     fn dirnames_of_short_names() {
         let names = |p: &'static str| Path::dirnames(p).collect::<Vec<_>>();
         assert_eq!(names("/ab"), vec!["/", "/ab"]);
@@ -492,7 +477,6 @@ mod review {
 
     /// The same, seen from the permissions.
     #[tokio::test]
-    #[ignore = "rv-server-01"]
     async fn a_deny_on_a_one_letter_path_holds() {
         let (map, eric) = pmap(
             &[("/", "eric", "slp"), ("/ab", "eric", "!p"), ("/a", "eric", "!p")],
@@ -505,7 +489,6 @@ mod review {
     }
 
     #[tokio::test]
-    #[ignore = "rv-server-27"]
     async fn a_user_dynamic_entry_at_the_root() {
         let (map, eric) = pmap(&[("/$[user]", "$[user]", "sl")], "eric").await;
         assert!(map.allowed("/eric/x", Permissions::LIST, &eric));
@@ -539,7 +522,6 @@ mod review {
     /// The writer that timed out waits its turn for the lock behind the same
     /// publisher coming back.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-21"]
     async fn a_late_timeout_removes_only_its_own_publisher() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(20), async {
             let ctx = ctx().await;
@@ -572,7 +554,6 @@ mod review {
 
     /// If one group is denied what another is granted, the deny wins.
     #[tokio::test]
-    #[ignore = "rv-server-04"]
     async fn a_dynamic_deny_wins_every_time() {
         let mut allowed = 0;
         for _ in 0..200 {
@@ -595,7 +576,6 @@ mod review {
 
     /// The table at `/` is made of its rows' columns, as any other is.
     #[test]
-    #[ignore = "rv-server-20"]
     fn a_table_at_the_root_has_columns() {
         let mut store = Store::new(None, BTreeMap::new());
         let pb = publisher(1);
@@ -609,7 +589,6 @@ mod review {
 
     /// The store against the plainest thing that could do its job.
     #[test]
-    #[ignore = "rv-server-05, rv-server-07, rv-server-08, rv-server-09, rv-server-19"]
     fn the_store_agrees_with_a_model() {
         use crate::pack::Z64;
         use rand::{RngExt, SeedableRng, rngs::StdRng};

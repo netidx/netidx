@@ -290,42 +290,40 @@ mod tests {
         assert!(acceptable(&anonymous, &with_tls).is_err());
     }
 
-    fn rev_json(addrs: &[&str]) -> String {
+    fn json(addrs: &[&str]) -> String {
         let addrs =
             addrs.iter().map(|a| serde_json::json!([a, "Anonymous"])).collect::<Vec<_>>();
         serde_json::json!({ "base": "/", "addrs": addrs, "default_auth": "Anonymous" })
             .to_string()
     }
 
-    async fn rev_next(rx: &mut watch::Receiver<Arc<Referral>>) -> Option<Vec<String>> {
+    async fn next(rx: &mut watch::Receiver<Arc<Referral>>) -> Option<Vec<String>> {
         tokio::time::timeout(Duration::from_secs(3), rx.changed()).await.ok()?.ok()?;
         Some(rx.borrow_and_update().addrs.iter().map(|(a, _)| a.to_string()).collect())
     }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-10"]
     async fn a_config_behind_a_symlink_is_followed_when_the_link_moves() {
         use std::{fs, os::unix::fs::symlink};
         let dir = tempfile::tempdir().unwrap();
         let p = |n: &str| dir.path().join(n);
         fs::create_dir(p("v1")).unwrap();
         fs::create_dir(p("v2")).unwrap();
-        fs::write(p("v1/client.json"), rev_json(&["192.0.2.1:4564"])).unwrap();
+        fs::write(p("v1/client.json"), json(&["192.0.2.1:4564"])).unwrap();
         // times come from a clock that ticks every few ms
         std::thread::sleep(Duration::from_millis(50));
-        fs::write(p("v2/client.json"), rev_json(&["192.0.2.2:4564"])).unwrap();
+        fs::write(p("v2/client.json"), json(&["192.0.2.2:4564"])).unwrap();
         symlink("v1/client.json", p("client.json")).unwrap();
         let cfg = Config::load(p("client.json")).unwrap();
         let (tx, mut rx) = watch::channel(Arc::new(cfg.clone().to_referral()));
         follow(&cfg, tx);
         symlink("v2/client.json", p("new")).unwrap();
         fs::rename(p("new"), p("client.json")).unwrap();
-        assert_eq!(rev_next(&mut rx).await, Some(vec!["192.0.2.2:4564".to_string()]));
+        assert_eq!(next(&mut rx).await, Some(vec!["192.0.2.2:4564".to_string()]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-18"]
     async fn an_identity_added_since_startup_is_not_a_loaded_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client.json");
@@ -362,10 +360,10 @@ mod tests {
             &["example.com", "partner.com"],
             &[(a, "resolver.example.com"), (b, "resolver.example.com")],
         );
-        assert_eq!(rev_next(&mut rx).await.unwrap().len(), 2);
+        assert_eq!(next(&mut rx).await.unwrap().len(), 2);
         tokio::time::sleep(Duration::from_millis(50)).await;
         write(&["example.com", "partner.com"], &[(c, "resolver.partner.com")]);
-        if let Some(addrs) = rev_next(&mut rx).await {
+        if let Some(addrs) = next(&mut rx).await {
             let e = connector.load("resolver.partner.com").map(|_| ()).unwrap_err();
             panic!("moved to {addrs:?}, but: {e:#}")
         }

@@ -380,7 +380,7 @@ pub(crate) mod local_auth {
 }
 
 #[cfg(test)]
-mod rev_test {
+mod review {
     use super::{Mapper, local_auth::AuthServer};
     use crate::{
         os::local_auth::AuthClient,
@@ -404,7 +404,6 @@ mod rev_test {
     const PLAIN: &str = "uid=1000(eric) gid=100(users) groups=100(users)";
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-03"]
     async fn a_group_name_may_have_parentheses() {
         let dir = tempfile::tempdir().unwrap();
         let mapper = Mapper::Command(script(&dir.path().join("id"), AD));
@@ -415,7 +414,6 @@ mod rev_test {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-03"]
     async fn local_auth_survives_a_user_it_cannot_map() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("auth.sock");
@@ -445,18 +443,22 @@ mod rev_test {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-02"]
     async fn groups_are_found_whatever_the_language() {
         let user = String::from_utf8(
             std::process::Command::new("id").arg("-un").output().unwrap().stdout,
         )
         .unwrap();
-        let mapper = Mapper::Command(ArcStr::from("/usr/bin/id"));
-        let english = mapper.groups(user.trim()).await.unwrap();
+        let english = Mapper::Command(ArcStr::from("/usr/bin/id"))
+            .groups(user.trim())
+            .await
+            .unwrap();
         // a server set up in German
-        unsafe { std::env::set_var("LANGUAGE", "de") }
-        let german = mapper.groups(user.trim()).await.unwrap();
-        unsafe { std::env::remove_var("LANGUAGE") }
+        let dir = tempfile::tempdir().unwrap();
+        let id = dir.path().join("id");
+        fs::write(&id, "#! /bin/sh\nLANGUAGE=de exec /usr/bin/id \"$@\"\n").unwrap();
+        fs::set_permissions(&id, fs::Permissions::from_mode(0o755)).unwrap();
+        let id = ArcStr::from(id.to_str().unwrap());
+        let german = Mapper::Command(id).groups(user.trim()).await.unwrap();
         assert!(!english.1.is_empty());
         assert_eq!(english, german);
     }

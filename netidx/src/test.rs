@@ -1,6 +1,32 @@
 #[cfg(unix)]
 mod kdc;
 
+/// Run a test again in a process of its own, for one that reads or changes what
+/// the whole process shares, or can hang it. `before` is shell that sets that
+/// process up. True in that process, false in this one once it has passed there.
+#[cfg(unix)]
+pub(crate) fn alone(test: &str, before: &str) -> bool {
+    const ALONE: &str = "NETIDX_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some_and(|t| t == test) {
+        return true;
+    }
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{before} exec \"$0\" \"$@\""))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(ALONE, test)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 mod resolver {
     use crate::{
         config::Config as ClientConfig,
@@ -1223,7 +1249,6 @@ mod republish {
 
     /// `/us-east` sorts between `/us` and `/us/x`.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-05"]
     async fn a_child_beside_a_longer_name_is_still_referred() {
         let _ = env_logger::try_init();
         let (root, us, east) = (free_port(), free_port(), free_port());
@@ -1239,7 +1264,6 @@ mod republish {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-08"]
     async fn a_default_beside_a_longer_name_still_answers() {
         let _ = env_logger::try_init();
         let port = free_port();
@@ -1251,7 +1275,6 @@ mod republish {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-08"]
     async fn a_default_holding_another_default_still_answers() {
         let _ = env_logger::try_init();
         let port = free_port();
@@ -1264,7 +1287,6 @@ mod republish {
 
     /// The parent names the same members in another order.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-10"]
     async fn list_matching_names_each_path_once() {
         let _ = env_logger::try_init();
         let (root, eu) = (free_port(), [free_port(), free_port()]);
@@ -1296,7 +1318,6 @@ mod republish {
 
     /// The publisher starts before its own cluster does, as at boot.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-01"]
     async fn a_path_sent_while_our_cluster_was_down_reaches_its_own_cluster() {
         let _ = env_logger::try_init();
         let (root, eu) = (free_port(), free_port());
@@ -1311,7 +1332,6 @@ mod republish {
 
     /// A cluster is restarted with a new child over paths already published.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-01"]
     async fn a_path_under_a_new_child_moves_to_it() {
         let _ = env_logger::try_init();
         let (root, eu) = (free_port(), free_port());
@@ -1331,7 +1351,6 @@ mod republish {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-06"]
     async fn a_value_and_a_default_at_one_path_both_come_back() {
         let _ = env_logger::try_init();
         let port = free_port();
@@ -1349,7 +1368,6 @@ mod republish {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-07"]
     async fn a_connection_that_falls_behind_hears_of_unpublishes() {
         let _ = env_logger::try_init();
         let ports = [free_port(), free_port()];
@@ -1377,7 +1395,6 @@ mod republish {
 
     /// Accepts writers, then never answers what they send.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-09"]
     async fn a_resolver_that_stops_answering_is_given_up_on() {
         use crate::{
             channel,
@@ -1419,7 +1436,6 @@ mod republish {
 
     /// A publisher killed and started again takes the same port.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-08"]
     async fn a_restarted_publisher_does_not_keep_the_old_ones_paths() {
         let _ = env_logger::try_init();
         let port = free_port();
@@ -1442,7 +1458,6 @@ mod republish {
 
     /// Our own cluster going down says nothing of a path another one holds.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-03"]
     async fn our_cluster_down_is_not_an_error_for_paths_elsewhere() {
         use futures::StreamExt;
         let _ = env_logger::try_init();
@@ -1469,7 +1484,6 @@ mod republish {
 
     /// As above, seen by a subscriber: the publisher starts first.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-client-01"]
     async fn a_value_published_before_our_resolver_started_can_be_subscribed_to() {
         use crate::{publisher::PublisherBuilder, subscriber::Subscriber};
         let _ = env_logger::try_init();
@@ -3781,7 +3795,7 @@ mod errors {
     }
 
     #[cfg(unix)]
-    fn rev_id_script(path: &std::path::Path, groups: usize) -> ArcStr {
+    fn id_script(path: &std::path::Path, groups: usize) -> ArcStr {
         use std::os::unix::fs::PermissionsExt;
         let mut out = String::from("uid=1000(user) gid=1000(user) groups=1000(user)");
         for i in 0..groups {
@@ -3794,13 +3808,12 @@ mod errors {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-06"]
     async fn a_user_in_many_groups_can_subscribe() -> Result<()> {
         let _ = env_logger::try_init();
         let dir = tempfile::tempdir()?;
         for n in [5, 400] {
             let port = free_port();
-            let id = rev_id_script(&dir.path().join(format!("id{n}")), n);
+            let id = id_script(&dir.path().join(format!("id{n}")), n);
             let cfg = sfile::ConfigBuilder::default()
                 .member_servers(vec![tls_member_id_map(port, id)])
                 .perms(pmap(&[("/", "swlpd")]))
@@ -3827,7 +3840,6 @@ mod errors {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-pub-12"]
     async fn a_user_info_token_is_good_only_for_its_user() -> Result<()> {
         use crate::{
             channel::{Channel, read_raw, write_raw},
@@ -3882,7 +3894,6 @@ mod errors {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-13"]
     async fn a_client_stalled_in_the_tls_handshake_is_dropped() -> Result<()> {
         use crate::{
             channel::{read_raw, write_raw},
@@ -3923,7 +3934,6 @@ mod errors {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-09"]
     async fn a_publisher_may_name_its_tls_identity() -> Result<()> {
         let (server, cfg) = tls_server().await?;
         println!("identities: {:?}", cfg.tls.as_ref().unwrap().identities.keys());
@@ -3959,7 +3969,6 @@ mod errors {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-11"]
     async fn a_client_dropped_for_not_reading_is_disconnected() -> Result<()> {
         use crate::{
             channel::{read_raw, write_raw},
@@ -4138,7 +4147,6 @@ mod server_review {
 
     /// A batch of nothing but heartbeats, as many as the server takes at once.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-02"]
     async fn many_heartbeats_do_not_stop_the_writes() -> Result<()> {
         time::timeout(TO, async {
             let (server, cfg) = anon_server().await?;
@@ -4159,7 +4167,6 @@ mod server_review {
 
     /// Unpublishing a default leaves what others publish under it listed.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-09"]
     async fn a_default_going_away_leaves_the_paths_under_it_listed() -> Result<()> {
         time::timeout(TO, async {
             let (_server, cfg) = anon_server().await?;
@@ -4178,7 +4185,6 @@ mod server_review {
 
     /// `false` from `check_changed` is a promise that nothing changed.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-07"]
     async fn check_changed_hears_of_a_replaced_path() -> Result<()> {
         time::timeout(TO, async {
             let (_server, cfg) = anon_server().await?;
@@ -4203,7 +4209,6 @@ mod server_review {
 
     /// A root with children `/app` and `/app-dev`.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-05"]
     async fn a_publisher_at_the_root_reaches_both_similar_children() -> Result<()> {
         time::timeout(TO, async {
             let ports = [free_port(), free_port(), free_port()];
@@ -4245,7 +4250,6 @@ mod server_review {
 
     /// Reads that every shard answers, while the config is reloaded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    #[ignore = "rv-server-12"]
     async fn reads_survive_a_reload() -> Result<()> {
         time::timeout(Duration::from_secs(40), async {
             let port = free_port();
@@ -4291,7 +4295,6 @@ mod server_review {
     /// The link dies between the resolver's hello and the end of the
     /// republish it asked for.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-06"]
     async fn a_publisher_that_loses_the_hello_republishes() -> Result<()> {
         time::timeout(Duration::from_secs(60), async {
             // longer than a client waits before it tries again, as in real use
@@ -4417,7 +4420,6 @@ mod server_review {
     /// One reader, who need not even be anyone, asks for a path in another
     /// alphabet.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-01"]
     async fn a_path_in_another_alphabet_does_not_stop_the_resolver() -> Result<()> {
         time::timeout(TO, async {
             let port = free_port();
@@ -4485,7 +4487,6 @@ mod server_review {
     /// Someone taken out of a group, who stays connected.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-10"]
     async fn a_revoked_group_is_revoked_for_who_is_connected() -> Result<()> {
         time::timeout(TO, async {
             let port = free_port();
@@ -4516,7 +4517,6 @@ mod server_review {
     /// Everyone waits while the resolver looks one user up.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-16"]
     async fn a_slow_id_map_holds_up_only_the_one_it_is_asked_for() -> Result<()> {
         time::timeout(TO, async {
             let port = free_port();
@@ -4544,7 +4544,6 @@ mod server_review {
 
     /// Listing what one may not list, with a sibling whose name sorts first.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-03"]
     async fn a_denied_subtree_is_not_listed_by_a_glob() -> Result<()> {
         time::timeout(TO, async {
             let base = [("/app", "swlp"), ("/app/secret", "!sl")];
@@ -4577,7 +4576,6 @@ mod server_review {
 
     /// A gate shut under a reader that is connected.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-11"]
     async fn a_shut_gate_stops_answers_to_who_is_connected() -> Result<()> {
         time::timeout(TO, async {
             let port = free_port();
@@ -4607,7 +4605,6 @@ mod server_review {
 
     /// Peers that say hello and then nothing.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-13"]
     async fn a_stalled_tls_handshake_times_out() -> Result<()> {
         time::timeout(TO, async {
             let port = free_port();
@@ -4632,7 +4629,6 @@ mod server_review {
 
     /// A server that is full is dropped.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-26"]
     async fn a_full_server_stops() -> Result<()> {
         time::timeout(TO, async {
             let port = free_port();
@@ -4659,7 +4655,6 @@ mod server_review {
 
     /// Rows replaced one at a time, between two checks.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-07"]
     async fn check_changed_hears_of_every_replaced_row() -> Result<()> {
         time::timeout(TO, async {
             let (_server, cfg) = anon_server().await?;
@@ -4685,18 +4680,25 @@ mod server_review {
     /// Memory held for connections that are gone.
     #[cfg(target_env = "gnu")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-23"]
     async fn a_closed_connection_leaves_nothing_behind() -> Result<()> {
+        if !crate::test::alone(
+            "test::server_review::a_closed_connection_leaves_nothing_behind",
+            "",
+        ) {
+            return Ok(());
+        }
         const N: usize = 5_000;
         let port = free_port();
         let mut m = member(port, sfile::Auth::Anonymous);
         m.bind_addr = "0.0.0.0".parse()?;
         let _server = start(cluster(vec![m])).await;
         // glibc's `struct mallinfo2`, whose eighth field is the bytes in use
+        #[repr(C)]
+        struct Mallinfo2([usize; 10]);
         unsafe extern "C" {
-            fn mallinfo2() -> [usize; 10];
+            fn mallinfo2() -> Mallinfo2;
         }
-        let used = || unsafe { mallinfo2()[7] };
+        let used = || unsafe { mallinfo2().0[7] };
         let mut all = vec![];
         for round in 0..4u8 {
             for i in 0..N {
@@ -4708,12 +4710,14 @@ mod server_review {
             all.push(used());
         }
         let per = all.windows(2).map(|w| (w[1] as i64 - w[0] as i64) / N as i64);
-        panic!("bytes kept per closed connection: {:?}", per.collect::<Vec<_>>())
+        let mut per = per.collect::<Vec<_>>();
+        per.sort();
+        assert!(per[1] < 20, "bytes kept per closed connection: {per:?}");
+        Ok(())
     }
 
     /// Connections whose glob is in another alphabet, on an anonymous server.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-15"]
     async fn a_connection_that_panics_gives_its_slot_back() -> Result<()> {
         use crate::pack::Pack;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4747,7 +4751,7 @@ mod server_review {
 
     /// A publisher that may no longer publish what it has.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-28"]
+    #[ignore = "undecided, rv-server-28"]
     async fn a_path_that_may_no_longer_be_published_is_not_served() -> Result<()> {
         time::timeout(TO, async {
             let port = free_port();
@@ -4768,7 +4772,6 @@ mod server_review {
 
     /// A reader that asks and never reads the answers.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-14"]
     async fn a_reader_that_stops_reading_times_out() -> Result<()> {
         time::timeout(TO, async {
             let port = free_port();
@@ -4814,7 +4817,6 @@ mod server_review {
 
     /// What a server started is gone once it is dropped.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-25"]
     async fn a_dropped_server_leaves_no_tasks() -> Result<()> {
         let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
         let before = tasks();
@@ -4827,12 +4829,16 @@ mod server_review {
         Ok(())
     }
 
-    /// Run alone, under `ulimit -n 100`: a connection the server has no file
-    /// descriptor for.
+    /// A connection the server has no file descriptor for.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-server-24"]
     async fn out_of_files_is_not_a_busy_loop() -> Result<()> {
+        if !crate::test::alone(
+            "test::server_review::out_of_files_is_not_a_busy_loop",
+            "ulimit -n 100;",
+        ) {
+            return Ok(());
+        }
         let cpu = || {
             let s = std::fs::read_to_string("/proc/self/stat").unwrap();
             let f = s.rsplit(')').next().unwrap().split_whitespace().collect::<Vec<_>>();
@@ -4860,7 +4866,6 @@ mod server_review {
     }
 }
 
-/// What a review of the subscriber found. Each of these fails.
 mod subscriber_review {
     use crate::{
         path::Path,
@@ -4921,7 +4926,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-02"]
     async fn a_cancelled_subscribe_leaves_the_path_usable() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -4959,7 +4963,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-03"]
     async fn a_path_twice_in_one_batch_subscribes() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -4986,7 +4989,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-04"]
     async fn a_dval_on_an_alias_is_told_its_updates_under_its_id() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5008,7 +5010,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-04"]
     async fn a_dval_on_an_alias_recovers() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5067,7 +5068,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-05"]
     async fn a_val_that_died_uncollected_does_not_hold_its_path() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5089,7 +5089,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-05"]
     async fn a_val_that_died_uncollected_is_not_a_live_dval() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5116,7 +5115,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-09"]
     async fn a_dval_joining_a_pending_subscribe_gets_the_first_value() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5150,7 +5148,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-07"]
     async fn a_queued_write_survives_a_failed_resubscription() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5192,7 +5189,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-10"]
     async fn a_receipt_outlives_its_val() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5226,7 +5222,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-08"]
     async fn a_full_channel_hears_the_subscription_end() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5258,7 +5253,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-06"]
     async fn dropping_a_dead_val_leaves_the_live_one() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5290,7 +5284,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-13"]
     async fn a_subscribe_ends_when_its_timeout_does() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5312,7 +5305,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-16"]
     async fn a_dval_without_its_subscriber_is_not_subscribed() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5339,7 +5331,7 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-18"]
+    #[ignore = "undecided, rv-sub-18"]
     async fn every_channel_of_a_new_subscription_gets_the_first_value() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5363,7 +5355,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-14"]
     async fn a_channel_ends_with_its_last_subscription() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5427,7 +5418,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-01"]
     async fn a_dead_cluster_does_not_fail_paths_in_another() -> Result<()> {
         let _ = env_logger::try_init();
         let (_server, cfg) = root_of_a_dead_child().await?;
@@ -5453,7 +5443,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-01"]
     async fn a_dead_cluster_does_not_hold_up_a_new_dval() -> Result<()> {
         let _ = env_logger::try_init();
         let (_server, cfg) = root_of_a_dead_child().await?;
@@ -5478,7 +5467,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-01"]
     async fn a_dead_cluster_does_not_stop_dvals_in_another_recovering() -> Result<()> {
         let _ = env_logger::try_init();
         let (_server, cfg) = root_of_a_dead_child().await?;
@@ -5516,7 +5504,7 @@ mod subscriber_review {
 
     /// With the subscriber's PERIOD of 100s this takes more than three minutes
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-12"]
+    #[ignore = "takes more than three minutes"]
     async fn a_slow_consumer_is_not_a_hung_publisher() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;
@@ -5552,7 +5540,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-17"]
     async fn a_dval_kept_off_by_its_publisher_backs_off() -> Result<()> {
         use crate::publisher::Event as PEvent;
         let _ = env_logger::try_init();
@@ -5579,7 +5566,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-06"]
     async fn a_user_in_many_groups_can_say_hello() -> Result<()> {
         use crate::{
             channel::{read_raw, write_raw},
@@ -5655,7 +5641,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-05"]
     async fn a_dval_is_not_left_on_a_val_that_died() -> Result<()> {
         let _ = env_logger::try_init();
         let (up, _) =
@@ -5665,7 +5650,6 @@ mod subscriber_review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-07"]
     async fn a_queued_write_is_kept_until_it_can_be_sent() -> Result<()> {
         let _ = env_logger::try_init();
         let (_, queued) = replaced_while_resub_waits(UpdatesFlags::empty()).await?;
@@ -5676,7 +5660,6 @@ mod subscriber_review {
     /// Drop and remake a subscription to a busy value. The replies to the old
     /// one must not end the new one, nor its updates follow the new one's.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-pub-01, rv-sub-06"]
     async fn a_remade_subscription_only_moves_forward() -> Result<()> {
         let _ = env_logger::try_init();
         let env = crate::InternalOnly::new().await?;

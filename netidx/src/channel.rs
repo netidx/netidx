@@ -783,7 +783,6 @@ mod test {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-chan-11"]
     async fn a_dropped_channel_lets_go_of_a_peer_that_stopped_reading() {
         let (a, mut peer) = io::duplex(1000);
         let mut con = Channel::new::<ClientCtx, DuplexStream>(None, a);
@@ -798,7 +797,6 @@ mod test {
     }
 
     #[test]
-    #[ignore = "rv-chan-14"]
     fn a_failed_pack_leaves_nothing_behind() {
         let bad = (1u64, chrono::Duration::MAX);
         assert!(utils::pack(&bad).is_err());
@@ -857,7 +855,7 @@ mod test {
         }
     }
 
-    fn rev_rand<T, R>(range: R) -> T
+    fn rand<T, R>(range: R) -> T
     where
         T: rand::distr::uniform::SampleUniform,
         R: rand::distr::uniform::SampleRange<T>,
@@ -865,8 +863,8 @@ mod test {
         rand::RngExt::random_range(&mut rand::rng(), range)
     }
 
-    async fn rev_stress_one(id: u64, encrypted: bool, until: time::Instant) -> usize {
-        let (a, b) = io::duplex(rev_rand(100..200_000));
+    async fn stress_one(id: u64, encrypted: bool, until: time::Instant) -> usize {
+        let (a, b) = io::duplex(rand(100..200_000));
         let ctx = || encrypted.then(|| K5CtxWrap::new(RevCtx::default()));
         let (ra, mut write) = Channel::new(ctx(), a).split();
         let (mut read, _wb) = Channel::new(ctx(), b).split();
@@ -878,19 +876,19 @@ mod test {
             let mut n = 0u64;
             let mut queued = vec![];
             while time::Instant::now() < until {
-                for _ in 0..rev_rand(0..8) {
-                    let len = match rev_rand(0..100) {
-                        0 => rev_rand(KEEP - 40..KEEP + 40),
-                        1..5 => rev_rand(0..600_000),
-                        5..20 => rev_rand(READ - 40..READ + 40),
-                        20..40 => rev_rand(READ / 4 - 40..READ / 4 + 40),
-                        _ => rev_rand(0..200),
+                for _ in 0..rand(0..8) {
+                    let len = match rand(0..100) {
+                        0 => rand(KEEP - 40..KEEP + 40),
+                        1..5 => rand(0..600_000),
+                        5..20 => rand(READ - 40..READ + 40),
+                        20..40 => rand(READ / 4 - 40..READ / 4 + 40),
+                        _ => rand(0..200),
                     };
                     write.queue_send(&(n, body(n, len))).unwrap();
                     queued.push((n, len));
                     n += 1;
                 }
-                let flushed = match rev_rand(0..10) {
+                let flushed = match rand(0..10) {
                     0 => {
                         write.clear();
                         queued.clear();
@@ -898,7 +896,7 @@ mod test {
                     }
                     1..4 => write.try_flush().unwrap(),
                     4..7 => {
-                        let to = Duration::from_micros(rev_rand(0..300));
+                        let to = Duration::from_micros(rand(0..300));
                         write.flush_timeout(to).await.is_ok()
                     }
                     _ => {
@@ -918,8 +916,8 @@ mod test {
         let mut got = 0;
         let mut batch: Vec<(u64, Bytes)> = vec![];
         loop {
-            let stop = Duration::from_micros(rev_rand(0..200));
-            let r = if rev_rand(0..2) == 0 {
+            let stop = Duration::from_micros(rand(0..200));
+            let r = if rand(0..2) == 0 {
                 time::timeout(stop, read.receive_batch(&mut batch)).await
             } else {
                 time::timeout(stop, read.receive_batch_fn(|m| batch.push(m))).await
@@ -944,7 +942,7 @@ mod test {
     async fn stress() {
         let until = time::Instant::now() + Duration::from_secs(30);
         let n = future::join_all(
-            (0..24).map(|i| task::spawn(rev_stress_one(i, i % 2 == 0, until))),
+            (0..24).map(|i| task::spawn(stress_one(i, i % 2 == 0, until))),
         )
         .await
         .into_iter()

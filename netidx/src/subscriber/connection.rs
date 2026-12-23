@@ -1016,7 +1016,6 @@ mod review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-06"]
     async fn a_late_answer_does_not_end_the_next_subscription() -> Result<()> {
         let env = crate::InternalOnly::new().await?;
         let mut c = Ctx::new(env.subscriber());
@@ -1040,7 +1039,6 @@ mod review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-14"]
     async fn a_closed_channel_is_forgotten() -> Result<()> {
         let env = crate::InternalOnly::new().await?;
         let mut c = Ctx::new(env.subscriber());
@@ -1073,7 +1071,6 @@ mod review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rv-sub-14"]
     async fn a_channel_with_no_subscriptions_is_forgotten() -> Result<()> {
         let env = crate::InternalOnly::new().await?;
         let mut c = Ctx::new(env.subscriber());

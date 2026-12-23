@@ -801,7 +801,7 @@ mod test {
         assert_eq!(count(), 4);
     }
 
-    fn rev_identity(name: &str, certificate: &str) -> TlsIdentity {
+    fn identity(name: &str, certificate: &str) -> TlsIdentity {
         TlsIdentity {
             trusted: "trusted".into(),
             name: name.into(),
@@ -810,16 +810,15 @@ mod test {
         }
     }
 
-    fn rev_build(_: Option<&str>, _: &str, cert: &str, _: &str) -> Result<String> {
+    fn build(_: Option<&str>, _: &str, cert: &str, _: &str) -> Result<String> {
         Ok(cert.into())
     }
 
     #[test]
-    #[ignore = "rv-chan-04"]
     fn the_closest_identity_is_used() {
         let identities = [
-            ("com.example.", rev_identity("me.example.com", "the example.com cert")),
-            ("com.example.eu.", rev_identity("me.eu.example.com", "the eu cert")),
+            ("com.example.", identity("me.example.com", "the example.com cert")),
+            ("com.example.eu.", identity("me.eu.example.com", "the eu cert")),
         ];
         let tls = Tls {
             default_identity: "com.example.".into(),
@@ -828,24 +827,20 @@ mod test {
         };
         let cached: Cached<String> = Cached::new(tls);
         assert_eq!(
-            cached.load("resolver.example.com", rev_build).unwrap(),
+            cached.load("resolver.example.com", build).unwrap(),
             "the example.com cert"
         );
-        assert_eq!(
-            cached.load("resolver.eu.example.com", rev_build).unwrap(),
-            "the eu cert"
-        );
+        assert_eq!(cached.load("resolver.eu.example.com", build).unwrap(), "the eu cert");
     }
 
     #[test]
-    #[ignore = "rv-chan-17"]
     fn the_default_identity_is_the_default() {
         // used for partner.com, where this host is known by its own name
         let tls = Tls {
             default_identity: "com.partner.".into(),
             identities: [(
                 "com.partner.".to_string(),
-                rev_identity("publisher.example.com", "the partner cert"),
+                identity("publisher.example.com", "the partner cert"),
             )]
             .into_iter()
             .collect(),
@@ -854,52 +849,57 @@ mod test {
         // what CachedAcceptor::load(None) does
         let cached: Cached<String> = Cached::new(tls);
         let name = cached.default_identity().name.clone();
-        assert_eq!(cached.load(&name, rev_build).unwrap(), "the partner cert");
+        assert_eq!(cached.load(&name, build).unwrap(), "the partner cert");
     }
 
-    /// Keep these tests away from the real keychain, as on a server with no
-    /// desktop session.
-    #[cfg(unix)]
-    fn rev_no_secret_service() {
-        unsafe {
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
-        }
-    }
+    /// Keeps a test away from the real keychain, as on a server with no desktop
+    /// session.
+    #[cfg(target_os = "linux")]
+    const NO_KEYCHAIN: &str =
+        "export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus;";
 
     #[cfg(unix)]
-    fn rev_encrypted_key(path: &std::path::Path, password: &str) {
+    fn encrypted_key(path: &std::path::Path, password: &str) {
         let plain = std::fs::read_to_string("../cfg/tls/publisher/private.key").unwrap();
         std::fs::write(path, encrypt_private_key(&plain, password).unwrap()).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "rv-chan-01"]
     fn a_key_renewed_with_a_new_sealed_password_is_loaded() {
-        rev_no_secret_service();
+        if !crate::test::alone(
+            "tls::test::a_key_renewed_with_a_new_sealed_password_is_loaded",
+            NO_KEYCHAIN,
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("private.key");
         let path = key.to_str().unwrap();
-        rev_encrypted_key(&key, "old");
+        encrypted_key(&key, "old");
         // as the first load leaves it, having unsealed `<key>.tpm`
         pre_cache_password(path, "old");
         load_private_key(None, path).unwrap();
         // netidx-admin's renewal: a fresh key under a fresh password, sealed
-        rev_encrypted_key(&key, "new");
+        encrypted_key(&key, "new");
         std::fs::write(sealed_password_path(path), b"the new password, sealed").unwrap();
         let e = format!("{:#}", load_private_key(None, path).unwrap_err());
         assert!(e.contains("seal"), "the new password was never looked at: {e}");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "rv-chan-07"]
     fn askpass_is_asked_when_there_is_no_keychain() {
+        if !crate::test::alone(
+            "tls::test::askpass_is_asked_when_there_is_no_keychain",
+            NO_KEYCHAIN,
+        ) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
-        rev_no_secret_service();
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("private.key");
-        rev_encrypted_key(&key, "secret");
+        encrypted_key(&key, "secret");
         let askpass = dir.path().join("askpass");
         std::fs::write(&askpass, "#! /bin/sh\necho secret\n").unwrap();
         std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755))
@@ -910,13 +910,12 @@ mod test {
     /// The acceptor's first set of times is taken after its files are read.
     #[cfg(unix)]
     #[test]
-    #[ignore = "rv-chan-12"]
     fn a_change_while_the_acceptor_is_built_is_noticed() {
         let dir = tempfile::tempdir().unwrap();
         let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
         std::fs::copy("../cfg/tls/ca/certificate", p("trusted")).unwrap();
         std::fs::copy("../cfg/tls/publisher/certificate", p("cert")).unwrap();
-        rev_encrypted_key(p("key").as_ref(), "pw");
+        encrypted_key(p("key").as_ref(), "pw");
         pre_cache_password(&p("key"), "pw");
         // the crl is read before the key, and decrypting that takes a while
         let write = std::thread::spawn({
@@ -939,15 +938,19 @@ mod test {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "rv-chan-08"]
     fn a_wrong_password_from_askpass_is_not_kept() {
+        if !crate::test::alone(
+            "tls::test::a_wrong_password_from_askpass_is_not_kept",
+            NO_KEYCHAIN,
+        ) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
-        rev_no_secret_service();
         let dir = tempfile::tempdir().unwrap();
         let p = |n: &str| dir.path().join(n);
-        rev_encrypted_key(&p("private.key"), "secret");
+        encrypted_key(&p("private.key"), "secret");
         let script = format!("#! /bin/sh\ncat {}\n", p("typed").display());
         std::fs::write(p("askpass"), script).unwrap();
         std::fs::set_permissions(p("askpass"), std::fs::Permissions::from_mode(0o755))
