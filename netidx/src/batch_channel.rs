@@ -18,6 +18,9 @@ struct BatchSenderInner<T: Send + Sync + 'static>(Arc<Mutex<BatchChannelInner<T>
 
 impl<T: Send + Sync + 'static> Drop for BatchSenderInner<T> {
     fn drop(&mut self) {
+        // CR claude for claude: [bug/low] Does not wake the receiver. The subscriber's
+        // 100 s timer hides it. Test: a_batch_channel_ends_when_its_senders_do. In
+        // 0.32.0. (rv-pub-21)
         self.0.lock().send_closed = true;
     }
 }

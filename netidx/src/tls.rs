@@ -121,6 +121,13 @@ pub fn sealed_password_path(path: &str) -> String {
 pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<String>> {
     use keyring::Entry;
     use std::process::Command;
+    // CR claude for claude: [bug/high] renewd seals each renewed key under a new
+    // password, but a running process answers from this cache, cannot decrypt the new
+    // key, and falls back to the old certificate until it expires. Then tls fails until a
+    // restart. Reading suggests renewd's own next renewal fails the same way. Test:
+    // a_key_renewed_with_a_new_sealed_password_is_loaded (with a stand-in for the tpm).
+    // Fix (tried): if a cached password does not decrypt the key, drop it and ask once
+    // more. New since 0.32.0. (rv-chan-01)
     if let Some(pass) = CACHED.lock().get(path) {
         return Ok(pass.clone());
     }
@@ -151,6 +158,11 @@ pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<
         }
     } else {
         info!("loading password for {} from the system keyring", path);
+        // CR claude for claude: [bug/high] Fails when there is no keychain, so askpass is
+        // never reached and an encrypted key cannot be used on a headless server, over
+        // ssh or in a container. Came with keyring 4 (083b5c50). Test:
+        // askpass_is_asked_when_there_is_no_keychain. Fix (tried): treat it as a missing
+        // entry. New since 0.32.0. (rv-chan-07)
         let entry = Entry::new("netidx", path)?;
         match entry.get_password() {
             Ok(password) => Zeroizing::new(password),
@@ -163,6 +175,12 @@ pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<
                         "failed to find password entry for netidx {}, error {}",
                         path, e
                     );
+                    // CR claude for claude: [bug/medium] The exit status is ignored and
+                    // the answer is saved in the keychain and the cache before it is
+                    // tried, so a typo or a cancelled prompt is remembered. Proven for
+                    // the cache; I did not write to a real keychain. Test:
+                    // a_wrong_password_from_askpass_is_not_kept. Fix: save it only once
+                    // it has decrypted the key. In 0.32.0. (rv-chan-08)
                     let mut res = Command::new(askpass).arg(path).output()?;
                     let password = Zeroizing::new(
                         String::from_utf8_lossy(&res.stdout)
@@ -445,6 +463,11 @@ impl CrlWatchingAcceptor {
             certificate: String::from(certificate),
             private_key: String::from(private_key),
             state: Mutex::new(CrlWatchingState {
+                // CR claude for claude: [bug/low] Taken after the build, so a revocation
+                // list written while the key is being decrypted is not noticed until the
+                // next change. acceptor() does it in the right order. Test:
+                // a_change_while_the_acceptor_is_built_is_noticed. Fix (tried): take them
+                // first. New since 0.32.0. (rv-chan-12)
                 mtimes: cert_set_mtimes(certificate, private_key, root_certificates),
                 last_failed_rebuild: None,
                 acceptor,
@@ -488,6 +511,11 @@ pub(crate) fn get_match<'a: 'b, 'b, U>(
     m: &'a BTreeMap<String, U>,
     identity: &'b str,
 ) -> Option<&'a U> {
+    // CR claude for claude: [bug/high] Takes the shortest match where the docs promise
+    // the closest: with identities example.com and eu.example.com, the first is always
+    // used for *.eu.example.com. Test: the_closest_identity_is_used. Fix (tried): search
+    // in reverse, and look in cached by exact key, or a cached shorter name hides the
+    // longer one. In 0.32.0. (rv-chan-04)
     m.iter().find_map(|(k, v)| {
         if k == identity || identity.starts_with(k) { Some(v) } else { None }
     })
@@ -641,6 +669,11 @@ impl CachedAcceptor {
         &self,
         identity: Option<&str>,
     ) -> Result<tokio_rustls::TlsAcceptor> {
+        // CR claude for claude: [bug/medium] Looks the default identity up by its
+        // certificate's name instead of its key, so a default whose certificate has
+        // another name is not found, or another identity is used silently. Test:
+        // the_default_identity_is_the_default. Fix: use the default identity's entry
+        // directly. In 0.32.0. (rv-chan-17)
         let identity = identity.unwrap_or_else(|| &self.0.default_identity().name);
         self.0.load(identity, create_tls_acceptor)
     }
@@ -766,5 +799,167 @@ mod test {
         set_mtime(&key, t0 + Duration::from_secs(180));
         assert_eq!(cached.load("foo.example.com", counting_build).unwrap(), 3);
         assert_eq!(count(), 4);
+    }
+
+    fn rev_identity(name: &str, certificate: &str) -> TlsIdentity {
+        TlsIdentity {
+            trusted: "trusted".into(),
+            name: name.into(),
+            certificate: certificate.into(),
+            private_key: "key".into(),
+        }
+    }
+
+    fn rev_build(_: Option<&str>, _: &str, cert: &str, _: &str) -> Result<String> {
+        Ok(cert.into())
+    }
+
+    #[test]
+    #[ignore = "rv-chan-04"]
+    fn the_closest_identity_is_used() {
+        let identities = [
+            ("com.example.", rev_identity("me.example.com", "the example.com cert")),
+            ("com.example.eu.", rev_identity("me.eu.example.com", "the eu cert")),
+        ];
+        let tls = Tls {
+            default_identity: "com.example.".into(),
+            identities: identities.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            askpass: None,
+        };
+        let cached: Cached<String> = Cached::new(tls);
+        assert_eq!(
+            cached.load("resolver.example.com", rev_build).unwrap(),
+            "the example.com cert"
+        );
+        assert_eq!(
+            cached.load("resolver.eu.example.com", rev_build).unwrap(),
+            "the eu cert"
+        );
+    }
+
+    #[test]
+    #[ignore = "rv-chan-17"]
+    fn the_default_identity_is_the_default() {
+        // used for partner.com, where this host is known by its own name
+        let tls = Tls {
+            default_identity: "com.partner.".into(),
+            identities: [(
+                "com.partner.".to_string(),
+                rev_identity("publisher.example.com", "the partner cert"),
+            )]
+            .into_iter()
+            .collect(),
+            askpass: None,
+        };
+        // what CachedAcceptor::load(None) does
+        let cached: Cached<String> = Cached::new(tls);
+        let name = cached.default_identity().name.clone();
+        assert_eq!(cached.load(&name, rev_build).unwrap(), "the partner cert");
+    }
+
+    /// Keep these tests away from the real keychain, as on a server with no
+    /// desktop session.
+    #[cfg(unix)]
+    fn rev_no_secret_service() {
+        unsafe {
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+        }
+    }
+
+    #[cfg(unix)]
+    fn rev_encrypted_key(path: &std::path::Path, password: &str) {
+        let plain = std::fs::read_to_string("../cfg/tls/publisher/private.key").unwrap();
+        std::fs::write(path, encrypt_private_key(&plain, password).unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "rv-chan-01"]
+    fn a_key_renewed_with_a_new_sealed_password_is_loaded() {
+        rev_no_secret_service();
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("private.key");
+        let path = key.to_str().unwrap();
+        rev_encrypted_key(&key, "old");
+        // as the first load leaves it, having unsealed `<key>.tpm`
+        pre_cache_password(path, "old");
+        load_private_key(None, path).unwrap();
+        // netidx-admin's renewal: a fresh key under a fresh password, sealed
+        rev_encrypted_key(&key, "new");
+        std::fs::write(sealed_password_path(path), b"the new password, sealed").unwrap();
+        let e = format!("{:#}", load_private_key(None, path).unwrap_err());
+        assert!(e.contains("seal"), "the new password was never looked at: {e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "rv-chan-07"]
+    fn askpass_is_asked_when_there_is_no_keychain() {
+        use std::os::unix::fs::PermissionsExt;
+        rev_no_secret_service();
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("private.key");
+        rev_encrypted_key(&key, "secret");
+        let askpass = dir.path().join("askpass");
+        std::fs::write(&askpass, "#! /bin/sh\necho secret\n").unwrap();
+        std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        load_private_key(askpass.to_str(), key.to_str().unwrap()).unwrap();
+    }
+
+    /// The acceptor's first set of times is taken after its files are read.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "rv-chan-12"]
+    fn a_change_while_the_acceptor_is_built_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+        std::fs::copy("../cfg/tls/ca/certificate", p("trusted")).unwrap();
+        std::fs::copy("../cfg/tls/publisher/certificate", p("cert")).unwrap();
+        rev_encrypted_key(p("key").as_ref(), "pw");
+        pre_cache_password(&p("key"), "pw");
+        // the crl is read before the key, and decrypting that takes a while
+        let write = std::thread::spawn({
+            let crl = p("crl.pem");
+            move || {
+                std::thread::sleep(Duration::from_millis(15));
+                let bad = "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
+                std::fs::write(crl, bad).unwrap();
+            }
+        });
+        let start = Instant::now();
+        let a = CrlWatchingAcceptor::new(None, &p("trusted"), &p("cert"), &p("key"));
+        let took = start.elapsed();
+        write.join().unwrap();
+        let a = a.unwrap();
+        a.acceptor();
+        assert!(
+            a.0.state.lock().last_failed_rebuild.is_some(),
+            "a crl written while the acceptor was built ({took:?}) was never read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "rv-chan-08"]
+    fn a_wrong_password_from_askpass_is_not_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        rev_no_secret_service();
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        rev_encrypted_key(&p("private.key"), "secret");
+        let script = format!("#! /bin/sh\ncat {}\n", p("typed").display());
+        std::fs::write(p("askpass"), script).unwrap();
+        std::fs::set_permissions(p("askpass"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let load = || {
+            let (askpass, key) = (p("askpass"), p("private.key"));
+            load_private_key(askpass.to_str(), key.to_str().unwrap())
+        };
+        std::fs::write(p("typed"), "secrte\n").unwrap();
+        let first = load().map(|_| ());
+        std::fs::write(p("typed"), "secret\n").unwrap();
+        println!("first: {first:?}");
+        load().expect("the right password was never asked for");
     }
 }

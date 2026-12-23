@@ -413,6 +413,11 @@ impl Shard {
     }
 }
 
+// CR claude for claude: [bug/medium] The shards take a reload at different moments, so a
+// request answered in between gets different referrals from them and this panics,
+// dropping the reader. A permissions reload should be able to do the same (not tested).
+// Test: reads_survive_a_reload. Fix: take one snapshot of the referrals and permissions
+// per batch and give it to every shard. New since 0.32.0. (rv-server-12)
 macro_rules! same {
     ($con:expr, $replies:expr, $res:expr, $msg:expr) => {
         for i in 1..$replies.len() {
@@ -468,6 +473,10 @@ impl Store {
         let t = Store(Arc::new(StoreInner { shards, shard_mask, tx_write }));
         task::spawn({
             let t = t.clone();
+            // CR claude for claude: [bug/low] The task holds a Store that contains its
+            // own sender, so it never ends, and a dropped Server leaves its shard tasks
+            // and store behind. Test: a_dropped_server_leaves_no_tasks. Fix (tried): give
+            // the task only the shards. In 0.32.0. (rv-server-25)
             async { t.write_task(rx_write).await }
         });
         t
@@ -551,6 +560,13 @@ impl Store {
             }
             trace!("handle_write_batch dispatching {} messages to shards", n);
             if by_shard.iter().all(|v| v.is_empty()) {
+                // CR claude for claude: [bug/high] A heartbeat uses up its turn in the
+                // loop above without adding anything, so MAX_WRITE_BATCH heartbeats in a
+                // row get here with finished false, and the panic ends the only write
+                // task. Nobody can publish until a restart. Our own clients never send
+                // that, but any client that completes the write hello can. Test:
+                // many_heartbeats_do_not_stop_the_writes. Fix (tried): if finished {
+                // break } else { continue }. In 0.32.0. (rv-server-02)
                 assert!(finished);
                 break;
             }

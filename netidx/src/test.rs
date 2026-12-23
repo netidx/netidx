@@ -592,6 +592,7 @@ mod republish {
         },
         testing::free_port,
     };
+    use arcstr::literal;
     use netidx_netproto::resolver::PublisherPriority;
     use std::{
         collections::BTreeSet,
@@ -1183,6 +1184,317 @@ mod republish {
         w.clear().await.unwrap();
         assert_eq!(published(&eu, &eu_paths).await, BTreeSet::new());
         assert_eq!(published(&root, &root_paths).await, BTreeSet::new());
+    }
+    // ---- review: suspected bugs, each test fails if the bug is there ----
+
+    fn child(path: &str, port: u16) -> sfile::Referral {
+        sfile::Referral {
+            path: arcstr::ArcStr::from(path),
+            ttl: Some(3600),
+            addrs: vec![(addr(port), sfile::RefAuth::Anonymous)],
+        }
+    }
+
+    fn cfg_with(
+        ports: &[u16],
+        ttl: u64,
+        parent: Option<sfile::Referral>,
+        children: Vec<sfile::Referral>,
+    ) -> sfile::Config {
+        let mut b = sfile::ConfigBuilder::default();
+        b.member_servers(members(ports, ttl)).children(children);
+        if let Some(parent) = parent {
+            b.parent(parent);
+        }
+        b.build().unwrap()
+    }
+
+    fn writer_at(base: &str, addrs: &[SocketAddr], us: &str) -> ResolverWrite {
+        let mut cfg = client_cfg(addrs);
+        cfg.base = p(base);
+        ResolverWrite::new(
+            cfg,
+            DesiredAuth::Anonymous,
+            us.parse().unwrap(),
+            PublisherPriority::Normal,
+        )
+        .unwrap()
+    }
+
+    /// `/us-east` sorts between `/us` and `/us/x`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-05"]
+    async fn a_child_beside_a_longer_name_is_still_referred() {
+        let _ = env_logger::try_init();
+        let (root, us, east) = (free_port(), free_port(), free_port());
+        let children = vec![child("/us", us), child("/us-east", east)];
+        let _root = start(cfg_with(&[root], 120, None, children), 0).await;
+        let _us = start_member(&[us], 120, 0).await;
+        let _east = start_member(&[east], 120, 0).await;
+        let w = writer(&[addr(root)]);
+        let paths = [p("/us/x"), p("/us-east/x")];
+        w.publish(paths.iter().cloned()).await.unwrap();
+        converges_to("us", &reader(addr(us)), &paths, &paths[..1]).await;
+        converges_to("east", &reader(addr(east)), &paths, &paths[1..]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-08"]
+    async fn a_default_beside_a_longer_name_still_answers() {
+        let _ = env_logger::try_init();
+        let port = free_port();
+        let _s = start_member(&[port], 120, 0).await;
+        let w = writer(&[addr(port)]);
+        w.publish_default([p("/app"), p("/app-two")]).await.unwrap();
+        let probe = [p("/app/foo"), p("/app-two/foo")];
+        converges_to("it", &reader(addr(port)), &probe, &probe).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-08"]
+    async fn a_default_holding_another_default_still_answers() {
+        let _ = env_logger::try_init();
+        let port = free_port();
+        let _s = start_member(&[port], 120, 0).await;
+        let w = writer(&[addr(port)]);
+        w.publish_default([p("/app"), p("/app/a")]).await.unwrap();
+        let probe = [p("/app/a/x"), p("/app/b/x")];
+        converges_to("it", &reader(addr(port)), &probe, &probe).await;
+    }
+
+    /// The parent names the same members in another order.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-10"]
+    async fn list_matching_names_each_path_once() {
+        let _ = env_logger::try_init();
+        let (root, eu) = (free_port(), [free_port(), free_port()]);
+        let mut to_eu = child("/eu", eu[1]);
+        to_eu.addrs.push((addr(eu[0]), sfile::RefAuth::Anonymous));
+        let mut to_root = child("/eu", root);
+        to_root.ttl = Some(3600);
+        let _root = start(cfg_with(&[root], 120, None, vec![to_eu]), 0).await;
+        let cfg = cfg_with(&eu, 120, Some(to_root), vec![]);
+        let _e0 = start(cfg.clone(), 0).await;
+        let _e1 = start(cfg, 1).await;
+        let addrs = [addr(eu[0]), addr(eu[1])];
+        let w = writer_at("/eu", &addrs, "127.0.0.1:1");
+        let paths = [p("/eu/x")];
+        w.publish(paths.iter().cloned()).await.unwrap();
+        for a in addrs {
+            converges_to("eu", &reader(a), &paths, &paths).await;
+        }
+        let mut cfg = client_cfg(&addrs);
+        cfg.base = p("/eu");
+        let r = ResolverRead::new(cfg, DesiredAuth::Anonymous);
+        let all = crate::resolver_client::Glob::new(literal!("/**")).unwrap();
+        let all = crate::resolver_client::GlobSet::new(true, iter::once(all)).unwrap();
+        let mut found = r.list_matching(&all).await.unwrap();
+        let found: Vec<Path> =
+            found.drain(..).flat_map(|mut b| b.drain(..).collect::<Vec<_>>()).collect();
+        assert_eq!(found, paths);
+    }
+
+    /// The publisher starts before its own cluster does, as at boot.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-01"]
+    async fn a_path_sent_while_our_cluster_was_down_reaches_its_own_cluster() {
+        let _ = env_logger::try_init();
+        let (root, eu) = (free_port(), free_port());
+        let _root = start(cfg_with(&[root], 120, None, vec![child("/eu", eu)]), 0).await;
+        let w = writer_at("/eu", &[addr(eu)], "127.0.0.1:1");
+        assert!(w.publish([p("/t/early")]).await.is_err());
+        let _eu = start(cfg_with(&[eu], 120, Some(child("/eu", root)), vec![]), 0).await;
+        w.publish([p("/eu/x"), p("/t/late")]).await.unwrap();
+        let paths = [p("/t/early"), p("/t/late")];
+        converges_to("root", &reader(addr(root)), &paths, &paths).await;
+    }
+
+    /// A cluster is restarted with a new child over paths already published.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-01"]
+    async fn a_path_under_a_new_child_moves_to_it() {
+        let _ = env_logger::try_init();
+        let (root, eu) = (free_port(), free_port());
+        let r = start(cfg_with(&[root], 120, None, vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        let paths = [p("/eu/x")];
+        w.publish(paths.iter().cloned()).await.unwrap();
+        converges_to("root", &reader(addr(root)), &paths, &paths).await;
+        drop(r);
+        let _eu = start(cfg_with(&[eu], 120, Some(child("/eu", root)), vec![]), 0).await;
+        let _r = start(cfg_with(&[root], 120, None, vec![child("/eu", eu)]), 0).await;
+        // a reason to reconnect; the first may find the old connection dead
+        let _ = w.publish([p("/t/y")]).await;
+        let _ = w.publish([p("/t/z")]).await;
+        converges_to("root", &reader(addr(root)), &[p("/t/z")], &[p("/t/z")]).await;
+        converges_to("eu", &reader(addr(eu)), &paths, &paths).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-06"]
+    async fn a_value_and_a_default_at_one_path_both_come_back() {
+        let _ = env_logger::try_init();
+        let port = free_port();
+        let s = start_member(&[port], 120, 0).await;
+        let w = writer(&[addr(port)]);
+        w.publish_default([p("/app")]).await.unwrap();
+        w.publish([p("/app")]).await.unwrap();
+        let probe = [p("/app"), p("/app/child")];
+        converges_to("before", &reader(addr(port)), &probe, &probe).await;
+        drop(s);
+        let _s = start_member(&[port], 120, 0).await;
+        let _ = w.publish([p("/t/y")]).await;
+        let _ = w.publish([p("/t/z")]).await;
+        converges_to("after", &reader(addr(port)), &probe, &probe).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-07"]
+    async fn a_connection_that_falls_behind_hears_of_unpublishes() {
+        let _ = env_logger::try_init();
+        let ports = [free_port(), free_port()];
+        let _a = start_member(&ports, 120, 0).await;
+        let _b = start_member(&ports, 120, 1).await;
+        let proxy = Proxy::new(addr(ports[1])).await;
+        let w = writer(&[addr(ports[0]), proxy.addr]);
+        let rb = reader(addr(ports[1]));
+        let first = [p("/t/keep"), p("/t/drop")];
+        w.publish(first.iter().cloned()).await.unwrap();
+        converges_to("b", &rb, &first, &first).await;
+        proxy.set(Link::BlackHole).await;
+        // the first of these stalls b's connection
+        let _ = w.publish([p("/t/stall")]).await;
+        let _ = w.publish([p("/t/stall2")]).await;
+        w.unpublish([p("/t/drop")]).await.unwrap();
+        for i in 0..150 {
+            let _ = w.publish([p(&format!("/t/many/{i}"))]).await;
+        }
+        proxy.set(Link::Up).await;
+        let _ = w.publish([p("/t/last")]).await;
+        converges_to("b", &rb, &[p("/t/last")], &[p("/t/last")]).await;
+        converges_to("b", &rb, &first, &first[..1]).await;
+    }
+
+    /// Accepts writers, then never answers what they send.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-09"]
+    async fn a_resolver_that_stops_answering_is_given_up_on() {
+        use crate::{
+            channel,
+            protocol::resolver::{AuthWrite, ClientHello, ServerHelloWrite},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _ = env_logger::try_init();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let n = seen.clone();
+        task::spawn(async move {
+            while let Ok((mut con, _)) = l.accept().await {
+                n.fetch_add(1, Ordering::SeqCst);
+                task::spawn(async move {
+                    let _: u64 =
+                        channel::read_raw::<u64, _, 1024>(&mut con).await.unwrap();
+                    channel::write_raw(&mut con, &3u64).await.unwrap();
+                    let _ = channel::read_raw::<ClientHello, _, 1024>(&mut con).await;
+                    let h = ServerHelloWrite {
+                        ttl: 120,
+                        ttl_expired: true,
+                        resolver_id: a,
+                        auth: AuthWrite::Anonymous,
+                        refused: None,
+                    };
+                    channel::write_raw(&mut con, &h).await.unwrap();
+                    time::sleep(Duration::from_secs(3600)).await;
+                });
+            }
+        });
+        let w = writer(&[a]);
+        let publish = task::spawn(async move { w.publish([p("/t/x")]).await });
+        time::sleep(Duration::from_secs(35)).await;
+        publish.abort();
+        let made = seen.load(Ordering::SeqCst);
+        assert!(made > 1, "35 seconds without an answer and {made} connection made");
+    }
+
+    /// A publisher killed and started again takes the same port.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-08"]
+    async fn a_restarted_publisher_does_not_keep_the_old_ones_paths() {
+        let _ = env_logger::try_init();
+        let port = free_port();
+        let _s = start_member(&[port], 3, 0).await;
+        let r = reader(addr(port));
+        let paths = [p("/t/old"), p("/t/both")];
+        let old = writer(&[addr(port)]);
+        old.publish(paths.iter().cloned()).await.unwrap();
+        converges_to("it", &r, &paths, &paths).await;
+        drop(old);
+        let new = writer(&[addr(port)]);
+        new.publish([p("/t/both")]).await.unwrap();
+        // several writer ttls
+        time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            published(&r, &paths).await.into_iter().collect::<Vec<_>>(),
+            [p("/t/both")]
+        );
+    }
+
+    /// Our own cluster going down says nothing of a path another one holds.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-03"]
+    async fn our_cluster_down_is_not_an_error_for_paths_elsewhere() {
+        use futures::StreamExt;
+        let _ = env_logger::try_init();
+        let (root, eu) = (free_port(), free_port());
+        let _root = start(cfg_with(&[root], 120, None, vec![child("/eu", eu)]), 0).await;
+        let e = start(cfg_with(&[eu], 120, Some(child("/eu", root)), vec![]), 0).await;
+        let w = writer_at("/eu", &[addr(eu)], "127.0.0.1:1");
+        let mut events = w.events().unwrap();
+        let paths = [p("/t/x")];
+        w.publish(paths.iter().cloned()).await.unwrap();
+        converges_to("root", &reader(addr(root)), &paths, &paths).await;
+        drop(e);
+        let _ = w.publish([p("/eu/y")]).await;
+        let _ = w.publish([p("/eu/z")]).await;
+        let mut said = vec![];
+        while let Ok(Some(mut b)) =
+            time::timeout(Duration::from_secs(3), events.next()).await
+        {
+            said.extend(b.drain(..).filter(|e| e.path == paths[0]).map(|e| e.errors));
+        }
+        assert_eq!(published(&reader(addr(root)), &paths).await.len(), 1);
+        assert!(said.is_empty(), "told {said:?} of a path root still has");
+    }
+
+    /// As above, seen by a subscriber: the publisher starts first.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-client-01"]
+    async fn a_value_published_before_our_resolver_started_can_be_subscribed_to() {
+        use crate::{publisher::PublisherBuilder, subscriber::Subscriber};
+        let _ = env_logger::try_init();
+        let (root, eu) = (free_port(), free_port());
+        let _root = start(cfg_with(&[root], 120, None, vec![child("/eu", eu)]), 0).await;
+        let mut cfg = client_cfg(&[addr(eu)]);
+        cfg.base = p("/eu");
+        let publisher = PublisherBuilder::new(cfg.clone())
+            .desired_auth(DesiredAuth::Anonymous)
+            .bind_cfg(Some("local".parse().unwrap()))
+            .build()
+            .await
+            .unwrap();
+        let _early = publisher.publish(p("/t/early"), 1i64).unwrap();
+        publisher.flushed().await;
+        let _eu = start(cfg_with(&[eu], 120, Some(child("/eu", root)), vec![]), 0).await;
+        let _here = publisher.publish(p("/eu/x"), 2i64).unwrap();
+        let _late = publisher.publish(p("/t/late"), 3i64).unwrap();
+        publisher.flushed().await;
+        let subscriber = Subscriber::new(cfg, DesiredAuth::Anonymous).unwrap();
+        let to = Some(Duration::from_secs(10));
+        for path in ["/eu/x", "/t/late", "/t/early"] {
+            let r = subscriber.subscribe_nondurable_one(p(path), to).await;
+            assert!(r.is_ok(), "{path}: {:?}", r.err());
+        }
     }
 }
 
@@ -2342,7 +2654,7 @@ mod errors {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
     }
 
-    fn pmap(entries: &[(&str, &str)]) -> PMap {
+    pub(super) fn pmap(entries: &[(&str, &str)]) -> PMap {
         let mut m = HashMap::new();
         for (path, bits) in entries {
             let mut tbl = HashMap::new();
@@ -2366,7 +2678,7 @@ mod errors {
         tls_member_id_map(port, literal!("../cfg/tls/id"))
     }
 
-    fn tls_member_id_map(port: u16, id_map: ArcStr) -> sfile::MemberServer {
+    pub(super) fn tls_member_id_map(port: u16, id_map: ArcStr) -> sfile::MemberServer {
         sfile::MemberServerBuilder::default()
             .addr(addr(port))
             .bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -2384,7 +2696,7 @@ mod errors {
     /// Every member of the cluster, but only this one's permissions. Members
     /// are started from separate configs so that a test can make one of them
     /// disagree with the others about a path.
-    fn tls_cluster(ports: &[u16], perms: &[(&str, &str)]) -> sfile::Config {
+    pub(super) fn tls_cluster(ports: &[u16], perms: &[(&str, &str)]) -> sfile::Config {
         sfile::ConfigBuilder::default()
             .member_servers(ports.iter().map(|p| tls_member(*p)).collect::<Vec<_>>())
             .perms(pmap(perms))
@@ -2410,7 +2722,7 @@ mod errors {
     }
 
     /// The tls client config, pointed at a cluster on known ports.
-    fn tls_client(ports: &[u16]) -> Result<ClientConfig> {
+    pub(super) fn tls_client(ports: &[u16]) -> Result<ClientConfig> {
         let mut cfg = ClientConfig::load("../cfg/tls/publisher/client.json")?;
         let auth = cfg.addrs[0].1.clone();
         cfg.addrs = ports.iter().map(|p| (addr(*p), auth.clone())).collect();
@@ -2455,7 +2767,7 @@ mod errors {
         Ok((server, cfg))
     }
 
-    async fn tls_server() -> Result<(Server, ClientConfig)> {
+    pub(super) async fn tls_server() -> Result<(Server, ClientConfig)> {
         #[cfg(unix)]
         let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver.json")?;
         #[cfg(windows)]
@@ -3461,6 +3773,1968 @@ mod errors {
         assert_eq!(lost, dvals.iter().map(|d| d.id()).collect::<HashSet<_>>());
         drop(vals);
         drop(server);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn rev_id_script(path: &std::path::Path, groups: usize) -> ArcStr {
+        use std::os::unix::fs::PermissionsExt;
+        let mut out = String::from("uid=1000(user) gid=1000(user) groups=1000(user)");
+        for i in 0..groups {
+            out.push_str(&format!(",{i}(corp-app-department-{i:03}-readers)"));
+        }
+        std::fs::write(path, format!("#! /bin/sh\necho '{out}'\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ArcStr::from(path.to_str().unwrap())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-06"]
+    async fn a_user_in_many_groups_can_subscribe() -> Result<()> {
+        let _ = env_logger::try_init();
+        let dir = tempfile::tempdir()?;
+        for n in [5, 400] {
+            let port = free_port();
+            let id = rev_id_script(&dir.path().join(format!("id{n}")), n);
+            let cfg = sfile::ConfigBuilder::default()
+                .member_servers(vec![tls_member_id_map(port, id)])
+                .perms(pmap(&[("/", "swlpd")]))
+                .build()?;
+            let server = start(cfg, 0).await;
+            let cfg = tls_client(&[port])?;
+            let auth = DesiredAuth::Tls { identity: None };
+            let pb = publisher(&cfg, auth.clone()).await?;
+            let _v = pb.publish(own_path("groups"), 42i64)?;
+            pb.flushed().await;
+            let sub = subscriber(&cfg, auth)?;
+            let r = sub
+                .subscribe_nondurable_one(
+                    own_path("groups"),
+                    Some(Duration::from_secs(10)),
+                )
+                .await;
+            if let Err(e) = r {
+                panic!("in {n} groups: {e:#}")
+            }
+            drop(server);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-pub-12"]
+    async fn a_user_info_token_is_good_only_for_its_user() -> Result<()> {
+        use crate::{
+            channel::{Channel, read_raw, write_raw},
+            protocol::publisher::{From, Hello, To},
+            publisher::Event,
+        };
+        use cross_krb5::ClientCtx;
+        use tokio::net::TcpStream;
+        let (server, cfg) = tls_server().await?;
+        let auth = DesiredAuth::Tls { identity: None };
+        let pb = publisher(&cfg, auth.clone()).await?;
+        let path = own_path("forged");
+        let _v = pb.publish(path.clone(), 42i64)?;
+        pb.flushed().await;
+        let (tx, mut events) = mpsc::unbounded();
+        pb.events(tx);
+        // what the resolver tells this user, publisher.example.com
+        let resolver = ResolverRead::new(cfg.clone(), auth);
+        let (publishers, mut r) = resolver.resolve([path.clone()]).await?;
+        let r = r.pop().unwrap()?;
+        let p = publishers.values().next().unwrap();
+        let mut me = p.user_info.clone().unwrap();
+        assert_eq!(&me.name, "publisher.example.com");
+        // the token covers the names run together, so cut them elsewhere
+        me.name = literal!("publisher");
+        me.primary_group = ArcStr::from(format!(".example.com{}", me.primary_group));
+        let mut con = TcpStream::connect(pb.addr()).await?;
+        write_raw(&mut con, &3u64).await?;
+        assert_eq!(read_raw::<u64, _, 1024>(&mut con).await?, 3);
+        write_raw(&mut con, &Hello::Local(Some(me))).await?;
+        read_raw::<Hello, _, 1024>(&mut con).await?;
+        let mut con = Channel::new::<ClientCtx, TcpStream>(None, con);
+        con.send_one(&To::Subscribe {
+            path,
+            resolver: r.resolver,
+            timestamp: r.timestamp,
+            permissions: r.permissions,
+            token: r.publishers[0].token.clone(),
+        })
+        .await?;
+        let reply: From = time::timeout(TO, con.receive()).await??;
+        println!("the publisher said {reply:?}");
+        while let Some(e) = time::timeout(TO, events.next()).await? {
+            if let Event::Subscribe(_, client) = e {
+                let user = pb.user(&client).map(|u| u.name);
+                assert_ne!(user, Some(literal!("publisher")), "taken for another user");
+                break;
+            }
+        }
+        drop(server);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-13"]
+    async fn a_client_stalled_in_the_tls_handshake_is_dropped() -> Result<()> {
+        use crate::{
+            channel::{read_raw, write_raw},
+            protocol::resolver::{AuthRead, ClientHello},
+        };
+        use tokio::{io::AsyncReadExt, net::TcpStream};
+        let port = free_port();
+        let mut member = tls_member(port);
+        member.hello_timeout = 1;
+        member.max_connections = 2;
+        let cfg = sfile::ConfigBuilder::default()
+            .member_servers(vec![member])
+            .perms(pmap(&[("/", "swlpd")]))
+            .build()?;
+        let server = start(cfg, 0).await;
+        let mut stalled = vec![];
+        for _ in 0..3 {
+            let mut con = TcpStream::connect(addr(port)).await?;
+            write_raw(&mut con, &3u64).await?;
+            read_raw::<u64, _, 1024>(&mut con).await?;
+            write_raw(&mut con, &ClientHello::ReadOnly(AuthRead::Tls)).await?;
+            stalled.push(con);
+        }
+        // well past the hello timeout
+        time::sleep(Duration::from_secs(5)).await;
+        let cfg = tls_client(&[port])?;
+        let resolver = ResolverRead::new(cfg, DesiredAuth::Tls { identity: None });
+        let r =
+            time::timeout(Duration::from_secs(20), resolver.list(Path::from("/"))).await;
+        let open = {
+            let mut b = [0u8; 1];
+            let read = stalled[0].read(&mut b);
+            time::timeout(Duration::from_millis(100), read).await.is_err()
+        };
+        assert!(!open, "stalled client is still connected; an honest one got {r:?}");
+        drop(server);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-09"]
+    async fn a_publisher_may_name_its_tls_identity() -> Result<()> {
+        let (server, cfg) = tls_server().await?;
+        println!("identities: {:?}", cfg.tls.as_ref().unwrap().identities.keys());
+        let mut failed = vec![];
+        // as in the config file, and as it is kept
+        for id in ["example.com", "com.example."] {
+            let auth = DesiredAuth::Tls { identity: Some(id.into()) };
+            let pb = match publisher(&cfg, auth).await {
+                Ok(pb) => pb,
+                Err(e) => {
+                    failed.push(format!("{id}: build: {e:#}"));
+                    continue;
+                }
+            };
+            let _v = pb.publish(own_path("identity"), 42i64)?;
+            pb.flushed().await;
+            let sub = subscriber(&cfg, DesiredAuth::Tls { identity: None })?;
+            let r = sub
+                .subscribe_nondurable_one(
+                    own_path("identity"),
+                    Some(Duration::from_secs(5)),
+                )
+                .await;
+            if let Err(e) = r {
+                failed.push(format!("{id}: subscribe: {e:#}"));
+            }
+            pb.shutdown().await;
+        }
+        assert!(failed.len() < 2, "no name works: {failed:#?}");
+        drop(server);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-11"]
+    async fn a_client_dropped_for_not_reading_is_disconnected() -> Result<()> {
+        use crate::{
+            channel::{read_raw, write_raw},
+            protocol::publisher::{Hello, To},
+        };
+        use bytes::Bytes;
+        use tokio::net::TcpStream;
+        let (server, cfg) = anon_server().await?;
+        let pb = publisher(&cfg, DesiredAuth::Anonymous).await?;
+        let path = own_path("stuck");
+        let v = pb.publish(path.clone(), 42i64)?;
+        pb.flushed().await;
+        let mut con = TcpStream::connect(pb.addr()).await?;
+        let peer = con.local_addr()?;
+        write_raw(&mut con, &3u64).await?;
+        read_raw::<u64, _, 1024>(&mut con).await?;
+        write_raw(&mut con, &Hello::Anonymous).await?;
+        read_raw::<Hello, _, 1024>(&mut con).await?;
+        let sub = To::Subscribe {
+            path,
+            resolver: *server.local_addr(),
+            timestamp: 0,
+            permissions: 0,
+            token: Bytes::new(),
+        };
+        write_raw(&mut con, &sub).await?;
+        time::timeout(TO, pb.wait_client(v.id())).await?;
+        // from here the peer reads nothing
+        let big = Bytes::from(vec![0u8; 8 * 1024 * 1024]);
+        let gone = time::Instant::now() + Duration::from_secs(30);
+        while pb.clients() > 0 {
+            assert!(time::Instant::now() < gone, "the client was never dropped");
+            let mut batch = pb.start_batch();
+            v.update(&mut batch, big.clone());
+            let commit = batch.commit(Some(Duration::from_millis(100)));
+            let _ = time::timeout(Duration::from_secs(1), commit).await;
+        }
+        println!("the publisher dropped the client");
+        time::sleep(Duration::from_secs(10)).await;
+        // our end of the publisher's socket, 01 is established
+        let hex = |a: SocketAddr| match a.ip() {
+            IpAddr::V4(ip) => {
+                format!("{:08X}:{:04X}", u32::from_ne_bytes(ip.octets()), a.port())
+            }
+            IpAddr::V6(_) => unreachable!(),
+        };
+        let (local, remote) = (hex(pb.addr()), hex(peer));
+        let tcp = std::fs::read_to_string("/proc/net/tcp")?;
+        let state = tcp.lines().find_map(|l| {
+            let mut f = l.split_whitespace().skip(1);
+            (f.next()? == local && f.next()? == remote).then(|| f.next().unwrap())
+        });
+        assert_ne!(state, Some("01"), "10 s after that it is still connected");
+        drop((con, server));
+        Ok(())
+    }
+}
+
+mod server_review {
+    use super::errors::{anon_server, pmap, tls_client, tls_cluster, tls_member_id_map};
+    use crate::{
+        channel::{self, Channel},
+        config::{Config as ClientConfig, DefaultAuthMech, file as cfile},
+        path::Path,
+        protocol::{
+            glob::{Glob, GlobSet},
+            resolver::{
+                AuthRead, AuthWrite, ClientHello, ClientHelloWrite, FromRead,
+                PublisherPriority, ServerHelloWrite, ToRead, ToWrite,
+            },
+        },
+        resolver_client::{ChangeTracker, DesiredAuth, ResolverRead, ResolverWrite},
+        resolver_server::{
+            Server,
+            config::{Config as ServerConfig, ReadGate, file as sfile},
+        },
+        testing::free_port,
+    };
+    use anyhow::Result;
+    use arcstr::{ArcStr, literal};
+    use cross_krb5::ClientCtx;
+    use std::{
+        iter,
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        task, time,
+    };
+
+    fn p(s: &str) -> Path {
+        Path::from(String::from(s))
+    }
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn member(port: u16, auth: sfile::Auth) -> sfile::MemberServer {
+        sfile::MemberServerBuilder::default()
+            .addr(addr(port))
+            .bind_addr("127.0.0.1".parse().unwrap())
+            .auth(auth)
+            .writer_ttl(120)
+            .build()
+            .unwrap()
+    }
+
+    fn cluster(members: Vec<sfile::MemberServer>) -> sfile::Config {
+        sfile::ConfigBuilder::default().member_servers(members).build().unwrap()
+    }
+
+    async fn start(cfg: sfile::Config) -> Server {
+        Server::new(ServerConfig::from_file(cfg).unwrap(), false, 0).await.unwrap()
+    }
+
+    fn client(addrs: &[SocketAddr]) -> ClientConfig {
+        ClientConfig::from_file(
+            cfile::ConfigBuilder::default()
+                .addrs(
+                    addrs
+                        .iter()
+                        .map(|a| (*a, cfile::Auth::Anonymous))
+                        .collect::<Vec<_>>(),
+                )
+                .default_auth(DefaultAuthMech::Anonymous)
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn writer(cfg: ClientConfig, port: u16) -> ResolverWrite {
+        ResolverWrite::new(
+            cfg,
+            DesiredAuth::Anonymous,
+            addr(port),
+            PublisherPriority::Normal,
+        )
+        .unwrap()
+    }
+
+    /// Connect as a client would, up to and including the hello.
+    async fn connect(server: SocketAddr, hello: &ClientHello) -> Result<TcpStream> {
+        let mut con = TcpStream::connect(server).await?;
+        channel::write_raw(&mut con, &3u64).await?;
+        assert_eq!(channel::read_raw::<u64, _, 1024>(&mut con).await?, 3);
+        channel::write_raw(&mut con, hello).await?;
+        Ok(con)
+    }
+
+    async fn connect_write(server: SocketAddr, port: u16) -> Result<(Channel, bool)> {
+        let hello = ClientHello::WriteOnly(ClientHelloWrite {
+            write_addr: addr(port),
+            auth: AuthWrite::Anonymous,
+            priority: PublisherPriority::Normal,
+        });
+        let mut con = connect(server, &hello).await?;
+        let r = channel::read_raw::<ServerHelloWrite, _, 1024>(&mut con).await?;
+        Ok((Channel::new::<ClientCtx, _>(None, con), r.ttl_expired))
+    }
+
+    async fn connect_read(server: SocketAddr) -> Result<Channel> {
+        let mut con =
+            connect(server, &ClientHello::ReadOnly(AuthRead::Anonymous)).await?;
+        channel::read_raw::<AuthRead, _, 1024>(&mut con).await?;
+        Ok(Channel::new::<ClientCtx, _>(None, con))
+    }
+
+    const TO: Duration = Duration::from_secs(20);
+
+    /// A batch of nothing but heartbeats, as many as the server takes at once.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-02"]
+    async fn many_heartbeats_do_not_stop_the_writes() -> Result<()> {
+        time::timeout(TO, async {
+            let (server, cfg) = anon_server().await?;
+            let bystander = writer(cfg.clone(), 1);
+            bystander.publish([p("/before")]).await?;
+            let (mut con, _) = connect_write(*server.local_addr(), 2).await?;
+            for _ in 0..100_000 {
+                con.queue_send(&ToWrite::Heartbeat)?
+            }
+            con.flush().await?;
+            time::sleep(Duration::from_secs(1)).await;
+            time::timeout(Duration::from_secs(5), bystander.publish([p("/after")]))
+                .await
+                .expect("the server no longer takes writes")
+        })
+        .await?
+    }
+
+    /// Unpublishing a default leaves what others publish under it listed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-09"]
+    async fn a_default_going_away_leaves_the_paths_under_it_listed() -> Result<()> {
+        time::timeout(TO, async {
+            let (_server, cfg) = anon_server().await?;
+            let w = writer(cfg.clone(), 1);
+            let r = ResolverRead::new(cfg, DesiredAuth::Anonymous);
+            w.publish((0..100).map(|i| p(&format!("/app/{i}")))).await?;
+            w.publish_default([p("/app")]).await?;
+            assert_eq!(&**r.list(p("/")).await?, &[p("/app")]);
+            w.unpublish_default([p("/app")]).await?;
+            assert_eq!(r.list(p("/app")).await?.len(), 100);
+            assert_eq!(&**r.list(p("/")).await?, &[p("/app")]);
+            Ok(())
+        })
+        .await?
+    }
+
+    /// `false` from `check_changed` is a promise that nothing changed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-07"]
+    async fn check_changed_hears_of_a_replaced_path() -> Result<()> {
+        time::timeout(TO, async {
+            let (_server, cfg) = anon_server().await?;
+            let r = ResolverRead::new(cfg.clone(), DesiredAuth::Anonymous);
+            let mut tracker = ChangeTracker::new(p("/table"));
+            let w = writer(cfg.clone(), 1);
+            w.publish([p("/table/row0"), p("/table/row1")]).await?;
+            assert!(r.check_changed(&mut tracker).await?);
+            assert!(!r.check_changed(&mut tracker).await?);
+            let before = r.list(p("/table")).await?;
+            // the publisher restarts with other rows
+            w.clear().await?;
+            let w = writer(cfg, 2);
+            w.publish([p("/table/row2"), p("/table/row3")]).await?;
+            let after = r.list(p("/table")).await?;
+            let changed = r.check_changed(&mut tracker).await?;
+            assert!(changed, "said nothing changed from {before:?} to {after:?}");
+            Ok(())
+        })
+        .await?
+    }
+
+    /// A root with children `/app` and `/app-dev`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-05"]
+    async fn a_publisher_at_the_root_reaches_both_similar_children() -> Result<()> {
+        time::timeout(TO, async {
+            let ports = [free_port(), free_port(), free_port()];
+            let mut root = cluster(vec![member(ports[0], sfile::Auth::Anonymous)]);
+            let paths = ["/app", "/app-dev"];
+            for (path, port) in paths.iter().zip(&ports[1..]) {
+                root.children.push(sfile::Referral {
+                    path: ArcStr::from(*path),
+                    ttl: None,
+                    addrs: vec![(addr(*port), sfile::RefAuth::Anonymous)],
+                });
+            }
+            let _root = start(root).await;
+            let mut children = vec![];
+            for (path, port) in paths.iter().zip(&ports[1..]) {
+                let mut cfg = cluster(vec![member(*port, sfile::Auth::Anonymous)]);
+                cfg.parent = Some(sfile::Referral {
+                    path: ArcStr::from(*path),
+                    ttl: None,
+                    addrs: vec![(addr(ports[0]), sfile::RefAuth::Anonymous)],
+                });
+                children.push(start(cfg).await);
+            }
+            let w = writer(client(&[addr(ports[0])]), 1);
+            w.publish([p("/app-dev/x"), p("/app/x")]).await?;
+            for (path, port) in paths.iter().zip(&ports[1..]) {
+                let mut cfg = client(&[addr(*port)]);
+                cfg.base = p(path);
+                let r = ResolverRead::new(cfg, DesiredAuth::Anonymous);
+                let path = p(path).append("x");
+                let (_, res) = r.resolve([path.clone()]).await?;
+                let n = res[0].as_ref().unwrap().publishers.len();
+                assert_eq!(n, 1, "the child has no {path}");
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Reads that every shard answers, while the config is reloaded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "rv-server-12"]
+    async fn reads_survive_a_reload() -> Result<()> {
+        time::timeout(Duration::from_secs(40), async {
+            let port = free_port();
+            let cfg = |child: u16| {
+                let mut cfg = cluster(vec![member(port, sfile::Auth::Anonymous)]);
+                cfg.children.push(sfile::Referral {
+                    path: literal!("/eu"),
+                    ttl: Some(1),
+                    addrs: vec![(addr(child), sfile::RefAuth::Anonymous)],
+                });
+                cfg
+            };
+            let server = start(cfg(1)).await;
+            let lost = Arc::new(AtomicUsize::new(0));
+            for _ in 0..8 {
+                let mut con = connect_read(addr(port)).await?;
+                let lost = lost.clone();
+                task::spawn(async move {
+                    loop {
+                        con.queue_send(&ToRead::List(p("/eu/x")))?;
+                        con.flush().await?;
+                        if let Err(e) = con.receive::<FromRead>().await {
+                            lost.fetch_add(1, Ordering::Relaxed);
+                            return Err::<(), _>(e);
+                        }
+                    }
+                });
+            }
+            let start = time::Instant::now();
+            let mut reloads = 0usize;
+            while start.elapsed() < Duration::from_secs(5) {
+                server.reload(&cfg(1 + (reloads % 2) as u16)).await?;
+                reloads += 1;
+                let lost = lost.load(Ordering::Relaxed);
+                assert_eq!(lost, 0, "connections lost of 8 after {reloads} reloads");
+                time::sleep(Duration::from_millis(1)).await
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    /// The link dies between the resolver's hello and the end of the
+    /// republish it asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-06"]
+    async fn a_publisher_that_loses_the_hello_republishes() -> Result<()> {
+        time::timeout(Duration::from_secs(60), async {
+            // longer than a client waits before it tries again, as in real use
+            const TTL: u64 = 14;
+            let port = free_port();
+            let cfg = || {
+                let mut m = member(port, sfile::Auth::Anonymous);
+                m.writer_ttl = TTL;
+                cluster(vec![m])
+            };
+            let server = start(cfg()).await;
+            // a link that can be told to lose what the server says next
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let link = listener.local_addr()?;
+            let lose = Arc::new(AtomicUsize::new(0));
+            let lost = Arc::new(AtomicUsize::new(0));
+            task::spawn({
+                let (lose, lost) = (lose.clone(), lost.clone());
+                async move {
+                    while let Ok((mut client, _)) = listener.accept().await {
+                        let (lose, lost) = (lose.clone(), lost.clone());
+                        task::spawn(async move {
+                            let mut server = TcpStream::connect(addr(port)).await?;
+                            if lose.load(Ordering::Relaxed) > 0 {
+                                lose.fetch_sub(1, Ordering::Relaxed);
+                                // pass the version and the client's hello on,
+                                // then lose the server's
+                                let v: u64 =
+                                    channel::read_raw::<_, _, 1024>(&mut client).await?;
+                                channel::write_raw(&mut server, &v).await?;
+                                let v: u64 =
+                                    channel::read_raw::<_, _, 1024>(&mut server).await?;
+                                channel::write_raw(&mut client, &v).await?;
+                                let h: ClientHello =
+                                    channel::read_raw::<_, _, 1024>(&mut client).await?;
+                                channel::write_raw(&mut server, &h).await?;
+                                let r: ServerHelloWrite =
+                                    channel::read_raw::<_, _, 1024>(&mut server).await?;
+                                assert!(r.ttl_expired);
+                                lost.fetch_add(1, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            tokio::io::copy_bidirectional(&mut client, &mut server)
+                                .await?;
+                            Ok::<_, anyhow::Error>(())
+                        });
+                    }
+                }
+            });
+            let w = writer(client(&[link]), 1);
+            let r = ResolverRead::new(client(&[addr(port)]), DesiredAuth::Anonymous);
+            w.publish([p("/x")]).await?;
+            assert_eq!(
+                r.resolve([p("/x")]).await?.1[0].as_ref().unwrap().publishers.len(),
+                1
+            );
+            // the resolver restarts
+            lose.store(1, Ordering::Relaxed);
+            drop(server);
+            let _server = loop {
+                let cfg = ServerConfig::from_file(cfg())?;
+                match Server::new(cfg, false, 0).await {
+                    Ok(s) => break s,
+                    Err(_) => time::sleep(Duration::from_millis(50)).await,
+                }
+            };
+            let deadline = time::Instant::now() + Duration::from_secs(3 * TTL);
+            loop {
+                time::sleep(Duration::from_millis(500)).await;
+                let res = r.resolve([p("/x")]).await.map(|(_, mut r)| r.pop());
+                let n = match &res {
+                    Ok(Some(Ok(r))) => r.publishers.len(),
+                    _ => 0,
+                };
+                if n == 1 {
+                    assert_eq!(lost.load(Ordering::Relaxed), 1);
+                    return Ok(());
+                }
+                assert!(
+                    time::Instant::now() < deadline,
+                    "3 ttls later the server says {res:?} (hellos lost: {})",
+                    lost.load(Ordering::Relaxed)
+                );
+            }
+        })
+        .await?
+    }
+
+    const TLS: DesiredAuth = DesiredAuth::Tls { identity: None };
+
+    /// Answer the resolver's ownership check for a publisher at a free port.
+    async fn owned_writer(cfg: &ClientConfig) -> Result<ResolverWrite> {
+        use crate::protocol::{publisher::Hello, resolver::AuthChallenge};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let w = ResolverWrite::new(
+            cfg.clone(),
+            TLS,
+            listener.local_addr()?,
+            PublisherPriority::Normal,
+        )?;
+        let secrets = w.secrets();
+        task::spawn(async move {
+            while let Ok((con, _)) = listener.accept().await {
+                let mut con = Channel::new::<ClientCtx, _>(None, con);
+                let v: u64 = con.receive().await?;
+                con.send_one(&v).await?;
+                let Hello::ResolverAuthenticate(id) = con.receive().await? else {
+                    continue;
+                };
+                let c: AuthChallenge = con.receive().await?;
+                let secret = secrets.read()[&id];
+                let answer = crate::utils::make_sha3_token([
+                    &c.challenge.to_be_bytes()[..],
+                    &secret.to_be_bytes()[..],
+                ]);
+                con.send_one(&answer).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        Ok(w)
+    }
+
+    /// One reader, who need not even be anyone, asks for a path in another
+    /// alphabet.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-01"]
+    async fn a_path_in_another_alphabet_does_not_stop_the_resolver() -> Result<()> {
+        time::timeout(TO, async {
+            let port = free_port();
+            let _server = start(tls_cluster(&[port], &[("/", "swlpd")])).await;
+            let r = ResolverRead::new(tls_client(&[port])?, TLS);
+            r.list(p("/")).await?;
+            let mut con = connect_read(addr(port)).await?;
+            con.send_one(&ToRead::Resolve(p("/é/x"))).await?;
+            let _ = con.receive::<FromRead>().await;
+            time::timeout(Duration::from_secs(5), r.list(p("/")))
+                .await
+                .expect("the resolver no longer answers anyone")?;
+            Ok(())
+        })
+        .await?
+    }
+
+    /// An id map whose answer is the contents of a file, and which first
+    /// sleeps for as long as another says.
+    struct IdMap(tempfile::TempDir);
+
+    impl IdMap {
+        fn new(groups: &str) -> IdMap {
+            use std::os::unix::fs::PermissionsExt;
+            let t = IdMap(tempfile::tempdir().unwrap());
+            t.set(groups);
+            t.delay("0");
+            let dir = t.0.path().display();
+            let cmd = t.0.path().join("id");
+            let script = format!("#! /bin/sh\nsleep `cat {dir}/delay`\ncat {dir}/out\n");
+            std::fs::write(&cmd, script).unwrap();
+            std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            t
+        }
+
+        fn set(&self, groups: &str) {
+            let out =
+                format!("uid=1000(user) gid=1000(user) groups=1000(user){groups}\n");
+            std::fs::write(self.0.path().join("out"), out).unwrap();
+        }
+
+        fn delay(&self, secs: &str) {
+            std::fs::write(self.0.path().join("delay"), secs).unwrap();
+        }
+
+        fn cmd(&self) -> ArcStr {
+            ArcStr::from(self.0.path().join("id").to_str().unwrap())
+        }
+    }
+
+    fn staff_cfg(port: u16, map: &IdMap, timeout: u64) -> sfile::Config {
+        let mut m = tls_member_id_map(port, map.cmd());
+        m.id_map_timeout = Some(timeout);
+        let mut cfg = cluster(vec![m]);
+        cfg.perms = pmap(&[]);
+        cfg.perms
+            .0
+            .entry(literal!("/"))
+            .or_default()
+            .insert(literal!("staff"), literal!("swlpd"));
+        cfg
+    }
+
+    /// Someone taken out of a group, who stays connected.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-10"]
+    async fn a_revoked_group_is_revoked_for_who_is_connected() -> Result<()> {
+        time::timeout(TO, async {
+            let port = free_port();
+            let map = IdMap::new(",50(staff)");
+            let _server = start(staff_cfg(port, &map, 1)).await;
+            let cfg = tls_client(&[port])?;
+            let r = ResolverRead::new(cfg.clone(), TLS);
+            let w = owned_writer(&cfg).await?;
+            w.publish([p("/before")]).await?;
+            assert!(r.resolve([p("/x")]).await?.1[0].is_ok());
+            map.set("");
+            // three times as long as an answer may be cached
+            for _ in 0..6 {
+                time::sleep(Duration::from_millis(500)).await;
+                r.resolve([p("/x")]).await?;
+                w.publish([p("/before")]).await.ok();
+            }
+            let fresh = ResolverRead::new(cfg, TLS);
+            assert!(fresh.resolve([p("/x")]).await?.1[0].is_err());
+            let read = r.resolve([p("/x")]).await?.1[0].is_ok();
+            let write = w.publish([p("/after")]).await.is_ok();
+            assert_eq!((read, write), (false, false), "may still (read, write)");
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Everyone waits while the resolver looks one user up.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-16"]
+    async fn a_slow_id_map_holds_up_only_the_one_it_is_asked_for() -> Result<()> {
+        time::timeout(TO, async {
+            let port = free_port();
+            let map = IdMap::new(",50(staff)");
+            let _server = start(staff_cfg(port, &map, 3600)).await;
+            let r = ResolverRead::new(tls_client(&[port])?, TLS);
+            assert!(r.resolve([p("/x")]).await?.1[0].is_ok());
+            map.delay("5");
+            let mut other = ClientConfig::load("../cfg/tls/client/client.json")?;
+            other.addrs[0].0 = addr(port);
+            other.detach();
+            let other = ResolverRead::new(other, TLS);
+            let other =
+                task::spawn(async move { other.resolve([p("/x")]).await.is_ok() });
+            time::sleep(Duration::from_millis(500)).await;
+            let start = time::Instant::now();
+            assert!(r.resolve([p("/x")]).await?.1[0].is_ok());
+            let took = start.elapsed();
+            assert!(other.await?);
+            assert!(took < Duration::from_secs(1), "a known user waited {took:?}");
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Listing what one may not list, with a sibling whose name sorts first.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-03"]
+    async fn a_denied_subtree_is_not_listed_by_a_glob() -> Result<()> {
+        time::timeout(TO, async {
+            let base = [("/app", "swlp"), ("/app/secret", "!sl")];
+            let sibling = [("/app", "swlp"), ("/app/secret", "!sl"), ("/app-dev", "s")];
+            let mut found = vec![];
+            for perms in [&base[..], &sibling[..]] {
+                let port = free_port();
+                let _server = start(tls_cluster(&[port], perms)).await;
+                let cfg = tls_client(&[port])?;
+                let w = owned_writer(&cfg).await?;
+                w.publish([p("/app/x"), p("/app/secret/y")]).await?;
+                let r = ResolverRead::new(cfg, TLS);
+                assert!(r.list(p("/app/secret")).await.is_err());
+                let all = Glob::new(literal!("/app/**"))?;
+                let all = GlobSet::new(true, iter::once(all))?;
+                let mut got = r.list_matching(&all).await?;
+                let mut got = got
+                    .drain(..)
+                    .flat_map(|mut b| b.drain(..).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                got.sort();
+                found.push(got);
+            }
+            assert!(!found[0].contains(&p("/app/secret/y")));
+            assert!(!found[1].contains(&p("/app/secret/y")), "listed {:?}", found[1]);
+            Ok(())
+        })
+        .await?
+    }
+
+    /// A gate shut under a reader that is connected.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-11"]
+    async fn a_shut_gate_stops_answers_to_who_is_connected() -> Result<()> {
+        time::timeout(TO, async {
+            let port = free_port();
+            let cfg = |gate| {
+                let mut m = member(port, sfile::Auth::Anonymous);
+                m.read_gated = gate;
+                cluster(vec![m])
+            };
+            let server = start(cfg(ReadGate::No)).await;
+            let mut con = connect_read(addr(port)).await?;
+            con.send_one(&ToRead::List(p("/"))).await?;
+            con.receive::<FromRead>().await?;
+            server.reload(&cfg(ReadGate::Yes)).await?;
+            assert!(!server.reads_allowed());
+            assert!(connect_read(addr(port)).await.is_err());
+            for _ in 0..10 {
+                time::sleep(Duration::from_millis(200)).await;
+                con.send_one(&ToRead::List(p("/"))).await?;
+                if con.receive::<FromRead>().await.is_err() {
+                    return Ok(());
+                }
+            }
+            panic!("still answering 2 seconds after the gate was shut")
+        })
+        .await?
+    }
+
+    /// Peers that say hello and then nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-13"]
+    async fn a_stalled_tls_handshake_times_out() -> Result<()> {
+        time::timeout(TO, async {
+            let port = free_port();
+            let mut cfg = tls_cluster(&[port], &[("/", "swlpd")]);
+            cfg.member_servers[0].hello_timeout = 1;
+            cfg.member_servers[0].max_connections = 2;
+            let _server = start(cfg).await;
+            let mut stalled = vec![];
+            for _ in 0..3 {
+                stalled.push(
+                    connect(addr(port), &ClientHello::ReadOnly(AuthRead::Tls)).await?,
+                );
+            }
+            time::sleep(Duration::from_secs(5)).await;
+            time::timeout(Duration::from_secs(5), connect_read(addr(port)))
+                .await
+                .expect("5 hello timeouts later nobody can connect")?;
+            Ok(())
+        })
+        .await?
+    }
+
+    /// A server that is full is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-26"]
+    async fn a_full_server_stops() -> Result<()> {
+        time::timeout(TO, async {
+            let port = free_port();
+            for full in [false, true] {
+                let mut m = member(port, sfile::Auth::Anonymous);
+                m.max_connections = if full { 1 } else { 10 };
+                let server = start(cluster(vec![m])).await;
+                let mut a = connect_read(addr(port)).await?;
+                let mut b = connect_read(addr(port)).await?;
+                time::sleep(Duration::from_millis(200)).await;
+                drop(server);
+                for con in [&mut a, &mut b] {
+                    let _ =
+                        time::timeout(Duration::from_secs(3), con.receive::<FromRead>())
+                            .await
+                            .unwrap_or_else(|_| panic!("full: {full}, still running"));
+                }
+                time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Rows replaced one at a time, between two checks.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-07"]
+    async fn check_changed_hears_of_every_replaced_row() -> Result<()> {
+        time::timeout(TO, async {
+            let (_server, cfg) = anon_server().await?;
+            let r = ResolverRead::new(cfg.clone(), DesiredAuth::Anonymous);
+            let mut tracker = ChangeTracker::new(p("/table"));
+            let w = writer(cfg.clone(), 1);
+            w.publish((0..3).map(|i| p(&format!("/table/row{i}")))).await?;
+            r.check_changed(&mut tracker).await?;
+            let mut missed = 0;
+            for i in 0..100 {
+                w.unpublish([p(&format!("/table/row{i}"))]).await?;
+                w.publish([p(&format!("/table/row{}", i + 3))]).await?;
+                if !r.check_changed(&mut tracker).await? {
+                    missed += 1
+                }
+            }
+            assert_eq!(missed, 0, "replacements of 100 not noticed");
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Memory held for connections that are gone.
+    #[cfg(target_env = "gnu")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-23"]
+    async fn a_closed_connection_leaves_nothing_behind() -> Result<()> {
+        const N: usize = 5_000;
+        let port = free_port();
+        let mut m = member(port, sfile::Auth::Anonymous);
+        m.bind_addr = "0.0.0.0".parse()?;
+        let _server = start(cluster(vec![m])).await;
+        // glibc's `struct mallinfo2`, whose eighth field is the bytes in use
+        unsafe extern "C" {
+            fn mallinfo2() -> [usize; 10];
+        }
+        let used = || unsafe { mallinfo2()[7] };
+        let mut all = vec![];
+        for round in 0..4u8 {
+            for i in 0..N {
+                let to =
+                    SocketAddr::from(([127, 0, 1 + round, (i % 200) as u8 + 1], port));
+                drop(connect_read(to).await?);
+            }
+            time::sleep(Duration::from_secs(1)).await;
+            all.push(used());
+        }
+        let per = all.windows(2).map(|w| (w[1] as i64 - w[0] as i64) / N as i64);
+        panic!("bytes kept per closed connection: {:?}", per.collect::<Vec<_>>())
+    }
+
+    /// Connections whose glob is in another alphabet, on an anonymous server.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-15"]
+    async fn a_connection_that_panics_gives_its_slot_back() -> Result<()> {
+        use crate::pack::Pack;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        time::timeout(TO, async {
+            let port = free_port();
+            let mut m = member(port, sfile::Auth::Anonymous);
+            m.max_connections = 2;
+            let _server = start(cluster(vec![m])).await;
+            // `Glob::new` panics here too, so make it from another of the same length
+            let glob = GlobSet::new(true, iter::once(Glob::new(literal!("/xx/*"))?))?;
+            let msg = ToRead::ListMatching(glob);
+            let mut raw = (msg.encoded_len() as u32).to_be_bytes().to_vec();
+            msg.encode(&mut raw)?;
+            let at = raw.windows(2).position(|w| w == b"xx").unwrap();
+            raw[at..at + 2].copy_from_slice("é".as_bytes());
+            for _ in 0..3 {
+                let hello = ClientHello::ReadOnly(AuthRead::Anonymous);
+                let mut con = connect(addr(port), &hello).await?;
+                channel::read_raw::<AuthRead, _, 1024>(&mut con).await?;
+                con.write_all(&raw).await?;
+                // an answer, or the end
+                let _ = con.read(&mut [0; 16]).await;
+            }
+            time::timeout(Duration::from_secs(5), connect_read(addr(port)))
+                .await
+                .expect("nobody is connected, and nobody can connect")?;
+            Ok(())
+        })
+        .await?
+    }
+
+    /// A publisher that may no longer publish what it has.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-28"]
+    async fn a_path_that_may_no_longer_be_published_is_not_served() -> Result<()> {
+        time::timeout(TO, async {
+            let port = free_port();
+            let server = start(tls_cluster(&[port], &[("/", "swlpd")])).await;
+            let cfg = tls_client(&[port])?;
+            let w = owned_writer(&cfg).await?;
+            w.publish([p("/x")]).await?;
+            server.reload(&tls_cluster(&[port], &[("/", "swl")])).await?;
+            time::sleep(Duration::from_secs(1)).await;
+            assert!(w.publish([p("/y")]).await.is_err());
+            let r = ResolverRead::new(cfg, TLS);
+            let n = r.resolve([p("/x")]).await?.1[0].as_ref().unwrap().publishers.len();
+            assert_eq!(n, 0, "publishers of /x, who may not publish it");
+            Ok(())
+        })
+        .await?
+    }
+
+    /// A reader that asks and never reads the answers.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-14"]
+    async fn a_reader_that_stops_reading_times_out() -> Result<()> {
+        time::timeout(TO, async {
+            let port = free_port();
+            let mut m = member(port, sfile::Auth::Anonymous);
+            m.reader_ttl = 1;
+            m.max_connections = 2;
+            let _server = start(cluster(vec![m])).await;
+            let (mut w, _) = connect_write(addr(port), 1).await?;
+            for i in 0..50_000 {
+                let path = format!("/t/{i}-{}", "x".repeat(100));
+                w.queue_send(&ToWrite::Publish(p(&path)))?;
+            }
+            w.flush().await?;
+            for _ in 0..50_000 {
+                w.receive::<crate::protocol::resolver::FromWrite>().await?;
+            }
+            drop(w);
+            for full in [false, true] {
+                let mut held = vec![];
+                for _ in 0..3 {
+                    let mut con =
+                        connect(addr(port), &ClientHello::ReadOnly(AuthRead::Anonymous))
+                            .await?;
+                    channel::read_raw::<AuthRead, _, 1024>(&mut con).await?;
+                    if full {
+                        for _ in 0..20 {
+                            channel::write_raw(&mut con, &ToRead::List(p("/t"))).await?;
+                        }
+                    }
+                    held.push(con)
+                }
+                time::sleep(Duration::from_secs(4)).await;
+                time::timeout(Duration::from_secs(2), connect_read(addr(port)))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("asked: {full}, 4 ttls later still held")
+                    })?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    /// What a server started is gone once it is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-25"]
+    async fn a_dropped_server_leaves_no_tasks() -> Result<()> {
+        let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+        let before = tasks();
+        for _ in 0..10 {
+            let (server, _) = anon_server().await?;
+            drop(server);
+        }
+        time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(tasks(), before, "tasks alive after 10 servers");
+        Ok(())
+    }
+
+    /// Run alone, under `ulimit -n 100`: a connection the server has no file
+    /// descriptor for.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-server-24"]
+    async fn out_of_files_is_not_a_busy_loop() -> Result<()> {
+        let cpu = || {
+            let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let f = s.rsplit(')').next().unwrap().split_whitespace().collect::<Vec<_>>();
+            // in 1/100 s
+            f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+        };
+        let (server, _) = anon_server().await?;
+        let keep = std::fs::File::open("/dev/null")?;
+        let mut files = vec![];
+        let before = cpu();
+        time::sleep(Duration::from_secs(1)).await;
+        let idle = cpu() - before;
+        let stat = std::fs::File::open("/proc/self/stat")?;
+        while let Ok(f) = std::fs::File::open("/dev/null") {
+            files.push(f)
+        }
+        drop(keep);
+        let _con = std::net::TcpStream::connect(server.local_addr())?;
+        time::sleep(Duration::from_secs(2)).await;
+        drop(files);
+        drop(stat);
+        let busy = cpu() - before - idle;
+        assert!(busy < 50, "{busy} hundredths of a second of cpu in 2 s, {idle} idle");
+        Ok(())
+    }
+}
+
+/// What a review of the subscriber found. Each of these fails.
+mod subscriber_review {
+    use crate::{
+        path::Path,
+        protocol::publisher::Id,
+        publisher::{Publisher, PublisherBuilder, WriteRequest},
+        subscriber::{
+            Dval, Event, SubId, Subscriber, SubscriberBuilder, UpdateChan, UpdatesFlags,
+            Value,
+        },
+    };
+    use anyhow::Result;
+    use futures::{channel::mpsc, prelude::*};
+    use poolshark::global::GPooled;
+    use std::time::Duration;
+    use tokio::time::{self, Instant};
+
+    const TO: Duration = Duration::from_secs(10);
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    type Batch = GPooled<Vec<(SubId, Event)>>;
+
+    fn u(i: u64) -> Event {
+        Event::Update(Value::U64(i))
+    }
+
+    async fn update(pb: &Publisher, v: &crate::publisher::Val, i: u64) {
+        let mut b = pb.start_batch();
+        v.update(&mut b, i);
+        b.commit(None).await;
+    }
+
+    async fn publisher(env: &crate::InternalOnly) -> Result<Publisher> {
+        PublisherBuilder::new(env.cfg()).build().await
+    }
+
+    /// Wait for `dv` to have `want`, and say whether it did
+    async fn reaches(dv: &Dval, want: Event, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if dv.last() == want {
+                return true;
+            }
+            time::sleep(Duration::from_millis(20)).await
+        }
+        false
+    }
+
+    async fn collect(
+        rx: &mut mpsc::Receiver<Batch>,
+        wait: Duration,
+    ) -> Vec<(SubId, Event)> {
+        let mut seen = vec![];
+        let deadline = Instant::now() + wait;
+        while let Ok(Some(mut b)) = time::timeout_at(deadline, rx.next()).await {
+            seen.extend(b.drain(..))
+        }
+        seen
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-02"]
+    async fn a_cancelled_subscribe_leaves_the_path_usable() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let path = Path::from("/held/x");
+        let mut df = pb.publish_default(Path::from("/held"))?;
+        pb.flushed().await;
+        // what the documentation of subscribe_nondurable says to do
+        let r = time::timeout(
+            Duration::from_millis(500),
+            sub.subscribe_nondurable_one(path.clone(), None),
+        )
+        .await;
+        assert!(r.is_err());
+        let (_, reply) = df.next().await.expect("the default publisher ended");
+        let _v = pb.publish(path.clone(), 42u64)?;
+        pb.flushed().await;
+        let _ = reply.send(());
+        time::sleep(SETTLE).await;
+        let other = SubscriberBuilder::new(env.cfg()).build()?;
+        let r = time::timeout(TO, other.subscribe_nondurable_one(path.clone(), None));
+        println!("another subscriber: {:?}", r.await.map(|r| r.map(|v| v.last())));
+        let r = time::timeout(
+            TO,
+            sub.subscribe_nondurable_one(path.clone(), Some(Duration::from_secs(2))),
+        )
+        .await
+        .map(|r| r.map(|v| v.last()));
+        println!("the same subscriber: {r:?}");
+        let dv = sub.subscribe(path);
+        let d = reaches(&dv, u(42), TO).await;
+        println!("a Dval: subscribed {d}, {:?}", sub.durable_stats());
+        assert!(r.is_ok() && d);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-03"]
+    async fn a_path_twice_in_one_batch_subscribes() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let path = Path::from("/twice");
+        let _v = pb.publish(path.clone(), 42u64)?;
+        pb.flushed().await;
+        let r = time::timeout(TO, async {
+            sub.subscribe_nondurable(
+                [path.clone(), path.clone()].into_iter(),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .collect::<Vec<_>>()
+            .await
+        })
+        .await;
+        println!("batch of two: {:?}", r.as_ref().map(|r| r.len()));
+        let dv = sub.subscribe(path);
+        let d = reaches(&dv, u(42), TO).await;
+        println!("a later Dval: subscribed {d}, {:?}", sub.durable_stats());
+        assert!(r.is_ok() && d);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-04"]
+    async fn a_dval_on_an_alias_is_told_its_updates_under_its_id() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let v = pb.publish(Path::from("/a"), 42u64)?;
+        pb.alias(v.id(), Path::from("/b"))?;
+        pb.flushed().await;
+        let da = sub.subscribe(Path::from("/a"));
+        time::timeout(TO, da.wait_subscribed()).await??;
+        let (tx, mut rx) = mpsc::channel::<Batch>(10);
+        let db = sub
+            .subscribe_updates(Path::from("/b"), [(UpdatesFlags::BEGIN_WITH_LAST, tx)]);
+        time::timeout(TO, db.wait_subscribed()).await??;
+        update(pb, &v, 43).await;
+        let seen = collect(&mut rx, Duration::from_secs(1)).await;
+        println!("/a is {:?}, /b is {:?}, /b's channel saw {seen:?}", da.id(), db.id());
+        assert_eq!(seen, vec![(db.id(), u(42)), (db.id(), u(43))]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-04"]
+    async fn a_dval_on_an_alias_recovers() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let sub = env.subscriber();
+        let (a, b) = (Path::from("/a"), Path::from("/b"));
+        let p1 = publisher(&env).await?;
+        let v = p1.publish(a.clone(), 42u64)?;
+        p1.alias(v.id(), b.clone())?;
+        p1.flushed().await;
+        let da = sub.subscribe(a.clone());
+        time::timeout(TO, da.wait_subscribed()).await??;
+        let db = sub.subscribe(b.clone());
+        time::timeout(TO, db.wait_subscribed()).await??;
+        assert_eq!((da.last(), db.last()), (u(42), u(42)));
+        drop(v);
+        p1.shutdown().await;
+        let p2 = publisher(&env).await?;
+        let _va = p2.publish(a, 43u64)?;
+        let _vb = p2.publish(b, 43u64)?;
+        p2.flushed().await;
+        let ra = reaches(&da, u(43), TO).await;
+        let rb = reaches(&db, u(43), TO).await;
+        println!(
+            "/a recovered {ra}, /b recovered {rb}: last {:?} last_error {:?} write sent {} {:?}",
+            db.last(),
+            db.last_error(),
+            db.write(Value::U64(1)),
+            sub.durable_stats()
+        );
+        assert!(ra && rb);
+        Ok(())
+    }
+
+    /// Subscribe to a value that is unpublished before the caller collects
+    /// the result, publish it again as 43, and return what the caller got
+    async fn died_uncollected(
+        env: &crate::InternalOnly,
+        path: &Path,
+        updates: Vec<(UpdatesFlags, UpdateChan)>,
+    ) -> Result<(Option<crate::subscriber::Val>, crate::publisher::Val)> {
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let v = pb.publish(path.clone(), 42u64)?;
+        pb.flushed().await;
+        let mut futs =
+            sub.subscribe_nondurable_updates([(path.clone(), updates)], None).await;
+        pb.wait_client(v.id()).await;
+        time::sleep(SETTLE).await;
+        drop(v);
+        pb.flushed().await;
+        time::sleep(SETTLE).await;
+        let v = pb.publish(path.clone(), 43u64)?;
+        pb.flushed().await;
+        let val = futs.next().await.unwrap().1.ok();
+        println!("the caller got a Val that says {:?}", val.as_ref().map(|v| v.last()));
+        Ok((val, v))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-05"]
+    async fn a_val_that_died_uncollected_does_not_hold_its_path() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let sub = env.subscriber();
+        let path = Path::from("/p");
+        let (_val, _v) = died_uncollected(&env, &path, vec![]).await?;
+        let again = time::timeout(TO, sub.subscribe_nondurable_one(path.clone(), None))
+            .await??
+            .last();
+        let dv = sub.subscribe(path);
+        let d = reaches(&dv, u(43), TO).await;
+        println!(
+            "subscribing again: {again:?}, a Dval: {d} {:?} {:?}",
+            dv.last_error(),
+            sub.durable_stats()
+        );
+        assert!(again == u(43) && d);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-05"]
+    async fn a_val_that_died_uncollected_is_not_a_live_dval() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let sub = env.subscriber();
+        let path = Path::from("/p");
+        let (tx, _rx) = mpsc::channel(10);
+        let (val, v) =
+            died_uncollected(&env, &path, vec![(UpdatesFlags::STOP_COLLECTING_LAST, tx)])
+                .await?;
+        let dv = sub.subscribe(path);
+        time::timeout(TO, dv.wait_subscribed()).await??;
+        drop(val);
+        update(env.publisher(), &v, 44).await;
+        let d = reaches(&dv, u(44), TO).await;
+        println!(
+            "published 44, the Dval says {:?}, error {:?}, {:?}, publisher has {} clients",
+            dv.last(),
+            dv.last_error(),
+            sub.durable_stats(),
+            env.publisher().subscribed_len(&v.id())
+        );
+        assert!(d);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-09"]
+    async fn a_dval_joining_a_pending_subscribe_gets_the_first_value() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let mut res = vec![];
+        for join in [false, true] {
+            let path = Path::from(format!("/p/{join}"));
+            let _v = pb.publish(path.clone(), 42u64)?;
+            pb.flushed().await;
+            let mut futs = sub
+                .subscribe_nondurable(join.then(|| path.clone()).into_iter(), None)
+                .await;
+            let (tx, mut rx) = mpsc::channel::<Batch>(10);
+            let dv = sub.subscribe_updates(path, [(UpdatesFlags::empty(), tx)]);
+            time::sleep(SETTLE).await;
+            let _val = futs.next().await.map(|(_, r)| r).transpose()?;
+            time::timeout(TO, dv.wait_subscribed()).await??;
+            let seen = collect(&mut rx, Duration::from_secs(2)).await;
+            println!("joined {join}: last {:?} channel saw {seen:?}", dv.last());
+            res.push(seen.len());
+        }
+        assert_eq!(res, vec![1, 1]);
+        Ok(())
+    }
+
+    async fn next_write(
+        rx: &mut mpsc::Receiver<GPooled<Vec<WriteRequest>>>,
+        wait: Duration,
+    ) -> Option<WriteRequest> {
+        time::timeout(wait, rx.next()).await.ok().flatten().and_then(|mut b| b.pop())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-07"]
+    async fn a_queued_write_survives_a_failed_resubscription() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let path = Path::from("/w");
+        let v = pb.publish(path.clone(), 42u64)?;
+        pb.flushed().await;
+        let mut futs = sub.subscribe_nondurable([path.clone()].into_iter(), None).await;
+        pb.wait_client(v.id()).await;
+        time::sleep(SETTLE).await;
+        let dv = sub.subscribe(path.clone());
+        time::sleep(SETTLE).await;
+        let sent = dv.write(Value::U64(7));
+        println!("sent at once {sent}, queued {}", dv.queued_writes());
+        let waited = tokio::spawn({
+            let dv = dv.clone();
+            async move { (dv.wait_subscribed().await, dv.last()) }
+        });
+        time::sleep(SETTLE).await;
+        drop(v);
+        pb.flushed().await;
+        time::sleep(SETTLE).await;
+        println!("after the unpublish, queued {}", dv.queued_writes());
+        println!(
+            "wait_subscribed finished {} with {:?}",
+            waited.is_finished(),
+            time::timeout(Duration::from_millis(1), waited).await
+        );
+        let v = pb.publish(path, 43u64)?;
+        let (tx, mut rx) = mpsc::channel(10);
+        pb.writes(v.id(), tx);
+        pb.flushed().await;
+        let _ = futs.next().await;
+        assert!(reaches(&dv, u(43), TO).await);
+        let w = next_write(&mut rx, Duration::from_secs(2)).await;
+        println!("the publisher got {w:?}");
+        assert!(w.is_some());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-10"]
+    async fn a_receipt_outlives_its_val() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let path = Path::from("/w");
+        let v = pb.publish(path.clone(), 42u64)?;
+        let _other = pb.publish(Path::from("/other"), 42u64)?;
+        let (tx, mut rx) = mpsc::channel(10);
+        pb.writes(v.id(), tx);
+        pb.flushed().await;
+        let mut res = vec![];
+        for other in [true, false] {
+            let _other = if other {
+                Some(sub.subscribe_nondurable_one(Path::from("/other"), None).await?)
+            } else {
+                time::sleep(SETTLE).await;
+                None
+            };
+            let val = sub.subscribe_nondurable_one(path.clone(), None).await?;
+            let receipt = val.write_with_recipt(Value::U64(7));
+            drop(val);
+            let w = next_write(&mut rx, TO).await.expect("no write");
+            time::sleep(SETTLE).await;
+            w.send_result.expect("no receipt wanted").send(Value::U64(8));
+            let r = time::timeout(TO, receipt).await;
+            println!("another subscription on the connection {other}: {r:?}");
+            res.push(matches!(r, Ok(Ok(Value::U64(8)))));
+        }
+        assert_eq!(res, vec![true, true]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-08"]
+    async fn a_full_channel_hears_the_subscription_end() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let sub = env.subscriber();
+        let mut res = vec![];
+        for (i, full) in [false, true].into_iter().enumerate() {
+            let path = Path::from(format!("/p/{i}"));
+            let pb = publisher(&env).await?;
+            let v = pb.publish(path.clone(), 42u64)?;
+            pb.flushed().await;
+            let (tx, mut rx) = mpsc::channel::<Batch>(if full { 0 } else { 3 });
+            let val = sub
+                .subscribe_nondurable_one_updates(
+                    path,
+                    [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())],
+                    None,
+                )
+                .await?;
+            time::sleep(SETTLE).await;
+            pb.shutdown().await;
+            drop(v);
+            time::sleep(Duration::from_secs(1)).await;
+            let seen = collect(&mut rx, Duration::from_secs(3)).await;
+            println!("full {full}: last {:?} channel saw {seen:?}", val.last());
+            res.push(seen.iter().filter(|(_, e)| e == &Event::Unsubscribed).count());
+        }
+        assert_eq!(res, vec![1, 1]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-06"]
+    async fn dropping_a_dead_val_leaves_the_live_one() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let path = Path::from("/p");
+        let v = pb.publish(path.clone(), 42u64)?;
+        let _other = pb.publish(Path::from("/other"), 42u64)?;
+        pb.flushed().await;
+        let _other = sub.subscribe_nondurable_one(Path::from("/other"), None).await?;
+        let v1 = sub.subscribe_nondurable_one(path.clone(), None).await?;
+        let mut b = pb.start_batch();
+        for cl in pb.subscribed(&v.id()) {
+            v.unsubscribe(&mut b, cl);
+        }
+        b.commit(None).await;
+        time::sleep(SETTLE).await;
+        assert_eq!(v1.last(), Event::Unsubscribed);
+        let v2 = sub.subscribe_nondurable_one(path.clone(), None).await?;
+        update(pb, &v, 43).await;
+        time::sleep(SETTLE).await;
+        println!("before the drop {:?}", v2.last());
+        drop(v1);
+        time::sleep(SETTLE).await;
+        update(pb, &v, 44).await;
+        time::sleep(SETTLE).await;
+        println!("after the drop {:?}", v2.last());
+        assert_eq!(v2.last(), u(44));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-13"]
+    async fn a_subscribe_ends_when_its_timeout_does() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let _df = pb.publish_default(Path::from("/held"))?;
+        pb.flushed().await;
+        let start = Instant::now();
+        let r = time::timeout(
+            Duration::from_secs(15),
+            sub.subscribe_nondurable_one(
+                Path::from("/held/x"),
+                Some(Duration::from_secs(1)),
+            ),
+        )
+        .await;
+        println!("asked for 1s, after {:?} it was {:?}", start.elapsed(), r.is_ok());
+        assert!(r.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-16"]
+    async fn a_dval_without_its_subscriber_is_not_subscribed() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let pb = env.publisher();
+        let sub: Subscriber = SubscriberBuilder::new(env.cfg()).build()?;
+        let path = Path::from("/p");
+        let v = pb.publish(path.clone(), 42u64)?;
+        pb.flushed().await;
+        let (tx, mut rx) = mpsc::channel::<Batch>(10);
+        let dv = sub.subscribe_updates(path, [(UpdatesFlags::BEGIN_WITH_LAST, tx)]);
+        time::timeout(TO, dv.wait_subscribed()).await??;
+        drop(sub);
+        time::sleep(Duration::from_secs(3)).await;
+        update(pb, &v, 43).await;
+        let seen = collect(&mut rx, Duration::from_secs(2)).await;
+        println!(
+            "published 43 to {} clients; the Dval says {:?}, write sent {}, saw {seen:?}",
+            pb.subscribed_len(&v.id()),
+            dv.last(),
+            dv.write(Value::U64(1)),
+        );
+        assert_ne!(dv.last(), u(42));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-18"]
+    async fn every_channel_of_a_new_subscription_gets_the_first_value() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let _v = pb.publish(Path::from("/p"), 42u64)?;
+        pb.flushed().await;
+        let (tx0, mut rx0) = mpsc::channel::<Batch>(10);
+        let (tx1, mut rx1) = mpsc::channel::<Batch>(10);
+        let _dv = sub.subscribe_updates(
+            Path::from("/p"),
+            [
+                (UpdatesFlags::STOP_COLLECTING_LAST, tx0),
+                (UpdatesFlags::BEGIN_WITH_LAST, tx1),
+            ],
+        );
+        let s0 = collect(&mut rx0, Duration::from_secs(1)).await;
+        let s1 = collect(&mut rx1, Duration::from_secs(1)).await;
+        println!("first {s0:?} second {s1:?}");
+        assert_eq!((s0.len(), s1.len()), (1, 1));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-14"]
+    async fn a_channel_ends_with_its_last_subscription() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let _v = pb.publish(Path::from("/p"), 42u64)?;
+        let _o = pb.publish(Path::from("/other"), 42u64)?;
+        pb.flushed().await;
+        let _other = sub.subscribe_nondurable_one(Path::from("/other"), None).await?;
+        let (tx, mut rx) = mpsc::channel::<Batch>(10);
+        let dv = sub
+            .subscribe_updates(Path::from("/p"), [(UpdatesFlags::BEGIN_WITH_LAST, tx)]);
+        time::timeout(TO, dv.wait_subscribed()).await??;
+        drop(dv);
+        let mut seen = vec![];
+        let ended = time::timeout(TO, async {
+            while let Some(mut b) = rx.next().await {
+                seen.extend(b.drain(..))
+            }
+        })
+        .await
+        .is_ok();
+        println!("saw {seen:?}, ended {ended}");
+        assert!(ended);
+        Ok(())
+    }
+
+    /// A resolver at `/` that refers `/eu` to a cluster that is down, and a
+    /// client of it
+    async fn root_of_a_dead_child()
+    -> Result<(crate::resolver_server::Server, crate::config::Config)> {
+        use crate::{
+            config::{Config, DefaultAuthMech, file as cfile},
+            resolver_server::{
+                Server,
+                config::{Config as ServerConfig, file as sfile},
+            },
+            testing::free_port,
+        };
+        let eu = ([127, 0, 0, 1], free_port()).into();
+        let server = sfile::ConfigBuilder::default()
+            .member_servers(vec![
+                sfile::MemberServerBuilder::default()
+                    .addr("127.0.0.1:0".parse()?)
+                    .bind_addr("127.0.0.1".parse()?)
+                    .auth(sfile::Auth::Anonymous)
+                    .build()?,
+            ])
+            .children(vec![sfile::Referral {
+                path: arcstr::ArcStr::from("/eu"),
+                ttl: None,
+                addrs: vec![(eu, sfile::RefAuth::Anonymous)],
+            }])
+            .build()?;
+        let server = Server::new(ServerConfig::from_file(server)?, false, 0).await?;
+        let client = cfile::ConfigBuilder::default()
+            .addrs(vec![(*server.local_addr(), cfile::Auth::Anonymous)])
+            .default_auth(DefaultAuthMech::Anonymous)
+            .default_bind_config("local")
+            .build()?;
+        Ok((server, Config::from_file(client)?))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-01"]
+    async fn a_dead_cluster_does_not_fail_paths_in_another() -> Result<()> {
+        let _ = env_logger::try_init();
+        let (_server, cfg) = root_of_a_dead_child().await?;
+        let pb = PublisherBuilder::new(cfg.clone()).build().await?;
+        let _v = pb.publish(Path::from("/app/x"), 42u64)?;
+        pb.flushed().await;
+        let sub = SubscriberBuilder::new(cfg).build()?;
+        let start = Instant::now();
+        let r = sub
+            .subscribe_nondurable(
+                [Path::from("/eu/x"), Path::from("/app/x")].into_iter(),
+                None,
+            )
+            .await
+            .collect::<Vec<_>>()
+            .await;
+        println!("after {:?}", start.elapsed());
+        for (p, r) in &r {
+            println!("{p}: {:?}", r.as_ref().map(|v| v.last()))
+        }
+        assert!(r.iter().any(|(p, r)| &**p == "/app/x" && r.is_ok()));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-01"]
+    async fn a_dead_cluster_does_not_hold_up_a_new_dval() -> Result<()> {
+        let _ = env_logger::try_init();
+        let (_server, cfg) = root_of_a_dead_child().await?;
+        let pb = PublisherBuilder::new(cfg.clone()).build().await?;
+        let _v = pb.publish(Path::from("/app/x"), 42u64)?;
+        let _w = pb.publish(Path::from("/app/y"), 42u64)?;
+        pb.flushed().await;
+        let sub = SubscriberBuilder::new(cfg).build()?;
+        let start = Instant::now();
+        let x = sub.subscribe(Path::from("/app/x"));
+        assert!(reaches(&x, u(42), TO).await);
+        println!("with every cluster up: {:?}", start.elapsed());
+        let _eu = sub.subscribe(Path::from("/eu/x"));
+        time::sleep(SETTLE).await;
+        let start = Instant::now();
+        let y = sub.subscribe(Path::from("/app/y"));
+        let _ = reaches(&y, u(42), TO * 5).await;
+        let took = start.elapsed();
+        println!("with /eu down: {took:?}");
+        assert!(took < Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-01"]
+    async fn a_dead_cluster_does_not_stop_dvals_in_another_recovering() -> Result<()> {
+        let _ = env_logger::try_init();
+        let (_server, cfg) = root_of_a_dead_child().await?;
+        let mut took = vec![];
+        for n in [0, 200] {
+            let path = Path::from(format!("/app/{n}"));
+            let p1 = PublisherBuilder::new(cfg.clone()).build().await?;
+            let v = p1.publish(path.clone(), 42u64)?;
+            p1.flushed().await;
+            let sub = SubscriberBuilder::new(cfg.clone()).build()?;
+            let x = sub.subscribe(path.clone());
+            assert!(reaches(&x, u(42), TO).await);
+            let _eu = (0..n)
+                .map(|i| sub.subscribe(Path::from(format!("/eu/{i}"))))
+                .collect::<Vec<_>>();
+            time::sleep(SETTLE).await;
+            drop(v);
+            p1.shutdown().await;
+            time::sleep(Duration::from_secs(2)).await;
+            let p2 = PublisherBuilder::new(cfg.clone()).build().await?;
+            let _v = p2.publish(path, 43u64)?;
+            p2.flushed().await;
+            let start = Instant::now();
+            let ok = reaches(&x, u(43), Duration::from_secs(10)).await;
+            println!(
+                "{n} dvals in /eu: recovered {ok} after {:?}, {:?}",
+                start.elapsed(),
+                x.last_error()
+            );
+            took.push(ok);
+        }
+        assert_eq!(took, vec![true, true]);
+        Ok(())
+    }
+
+    /// With the subscriber's PERIOD of 100s this takes more than three minutes
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-12"]
+    async fn a_slow_consumer_is_not_a_hung_publisher() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let slow = pb.publish(Path::from("/slow"), 0u64)?;
+        let _ok = pb.publish(Path::from("/ok"), 42u64)?;
+        pb.flushed().await;
+        let ok = sub.subscribe_nondurable_one(Path::from("/ok"), None).await?;
+        let (tx, mut rx) = mpsc::channel::<Batch>(0);
+        let _slow = sub
+            .subscribe_nondurable_one_updates(
+                Path::from("/slow"),
+                [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())],
+                None,
+            )
+            .await?;
+        for i in 1..5 {
+            update(pb, &slow, i).await;
+            time::sleep(Duration::from_millis(100)).await;
+        }
+        let start = Instant::now();
+        while ok.last() == u(42) && start.elapsed() < Duration::from_secs(250) {
+            time::sleep(Duration::from_millis(100)).await
+        }
+        let seen = collect(&mut rx, Duration::from_secs(2)).await;
+        println!(
+            "/ok is {:?} after {:?}, /slow's channel saw {seen:?}",
+            ok.last(),
+            start.elapsed()
+        );
+        assert_eq!(ok.last(), u(42));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-17"]
+    async fn a_dval_kept_off_by_its_publisher_backs_off() -> Result<()> {
+        use crate::publisher::Event as PEvent;
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher(), env.subscriber());
+        let (tx, mut events) = mpsc::unbounded();
+        pb.events(tx);
+        let v = pb.publish(Path::from("/p"), 42u64)?;
+        pb.flushed().await;
+        let _dv = sub.subscribe(Path::from("/p"));
+        let stop = Instant::now() + Duration::from_secs(5);
+        let mut n = 0;
+        while let Ok(Some(e)) = time::timeout_at(stop, events.next()).await {
+            if let PEvent::Subscribe(_, cl) = e {
+                n += 1;
+                let mut b = pb.start_batch();
+                v.unsubscribe(&mut b, cl);
+                b.commit(None).await;
+            }
+        }
+        println!("subscribed {n} times in 5s");
+        assert!(n < 200);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-06"]
+    async fn a_user_in_many_groups_can_say_hello() -> Result<()> {
+        use crate::{
+            channel::{read_raw, write_raw},
+            protocol::{publisher::Hello, resolver::UserInfo},
+        };
+        let env = crate::InternalOnly::new().await?;
+        let mut res = vec![];
+        for n in [100, 300] {
+            let mut s = tokio::net::TcpStream::connect(env.publisher().addr()).await?;
+            write_raw(&mut s, &3u64).await?;
+            let _: u64 = read_raw::<_, _, 1024>(&mut s).await?;
+            let user = UserInfo {
+                name: "user".into(),
+                primary_group: "users".into(),
+                groups: (0..n)
+                    .map(|i| format!("EXAMPLE\\department group {i:06}").as_str().into())
+                    .collect(),
+                resolver: "127.0.0.1:1".parse()?,
+                token: Default::default(),
+            };
+            let hello = Hello::Local(Some(user));
+            let len = crate::pack::Pack::encoded_len(&hello);
+            write_raw(&mut s, &hello).await?;
+            let r = time::timeout(TO, read_raw::<Hello, _, 8124>(&mut s)).await?;
+            println!("{n} groups, {len} bytes: {r:?}");
+            res.push(r.is_ok());
+        }
+        assert_eq!(res, vec![true, true]);
+        Ok(())
+    }
+
+    /// A value a Dval is subscribing to is replaced by another while the
+    /// resubscription task waits on a dead cluster for a different Dval.
+    /// Returns whether the Dval got to the new value, and how many of the
+    /// writes queued on it were still queued after the old one went.
+    async fn replaced_while_resub_waits(flags: UpdatesFlags) -> Result<(bool, usize)> {
+        let (_server, cfg) = root_of_a_dead_child().await?;
+        let pb = PublisherBuilder::new(cfg.clone()).build().await?;
+        let mut df = pb.publish_default(Path::from("/held"))?;
+        pb.flushed().await;
+        let sub = SubscriberBuilder::new(cfg).build()?;
+        let path = Path::from("/held/x");
+        let (tx, mut rx) = mpsc::channel::<Batch>(10);
+        let dv = sub.subscribe_updates(path.clone(), [(flags, tx)]);
+        let (_, reply) = df.next().await.expect("the default publisher ended");
+        let _eu = sub.subscribe(Path::from("/eu/x"));
+        time::sleep(SETTLE).await;
+        let v = pb.publish(path.clone(), 42u64)?;
+        let _ = reply.send(());
+        pb.wait_client(v.id()).await;
+        time::sleep(SETTLE).await;
+        dv.write(Value::U64(7));
+        println!("queued {}", dv.queued_writes());
+        drop(v);
+        time::sleep(SETTLE).await;
+        let queued = dv.queued_writes();
+        println!("after the unpublish, queued {queued}");
+        let v = pb.publish(path, 43u64)?;
+        pb.flushed().await;
+        // two of the dead cluster's request budgets
+        time::sleep(Duration::from_secs(25)).await;
+        update(&pb, &v, 44).await;
+        let up = reaches(&dv, u(44), TO).await || pb.subscribed_len(&v.id()) > 0;
+        println!(
+            "{flags:?}: published 44 to {} clients, the Dval says {:?} error {:?} {:?}",
+            pb.subscribed_len(&v.id()),
+            dv.last(),
+            dv.last_error(),
+            sub.durable_stats()
+        );
+        println!("its channel saw {:?}", collect(&mut rx, Duration::from_secs(1)).await);
+        Ok((up, queued))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-05"]
+    async fn a_dval_is_not_left_on_a_val_that_died() -> Result<()> {
+        let _ = env_logger::try_init();
+        let (up, _) =
+            replaced_while_resub_waits(UpdatesFlags::STOP_COLLECTING_LAST).await?;
+        assert!(up);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-sub-07"]
+    async fn a_queued_write_is_kept_until_it_can_be_sent() -> Result<()> {
+        let _ = env_logger::try_init();
+        let (_, queued) = replaced_while_resub_waits(UpdatesFlags::empty()).await?;
+        assert_eq!(queued, 1);
+        Ok(())
+    }
+
+    /// Drop and remake a subscription to a busy value. The replies to the old
+    /// one must not end the new one, nor its updates follow the new one's.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-pub-01, rv-sub-06"]
+    async fn a_remade_subscription_only_moves_forward() -> Result<()> {
+        let _ = env_logger::try_init();
+        let env = crate::InternalOnly::new().await?;
+        let (pb, sub) = (env.publisher().clone(), env.subscriber());
+        let v = pb.publish(Path::from("/p"), 0u64)?;
+        let _o = pb.publish(Path::from("/other"), 42u64)?;
+        pb.flushed().await;
+        let _other = sub.subscribe_nondurable_one(Path::from("/other"), None).await?;
+        let id: Id = v.id();
+        let stop = Instant::now() + Duration::from_secs(20);
+        let busy = tokio::spawn(async move {
+            let mut i = 0u64;
+            while Instant::now() < stop {
+                i += 1;
+                update(&pb, &v, i).await;
+            }
+            time::sleep(Duration::from_secs(1)).await;
+            i
+        });
+        let (mut rounds, mut back, mut killed) = (0, 0, 0);
+        while Instant::now() < stop {
+            let (tx, mut rx) = mpsc::channel::<Batch>(100);
+            let Ok(val) = sub
+                .subscribe_nondurable_one_updates(
+                    Path::from("/p"),
+                    [(UpdatesFlags::BEGIN_WITH_LAST, tx)],
+                    None,
+                )
+                .await
+            else {
+                break;
+            };
+            rounds += 1;
+            let mut last = 0;
+            let mut n = 0;
+            while n < 200 {
+                let Ok(Some(b)) = time::timeout(TO, rx.next()).await else { break };
+                for (_, e) in b.iter() {
+                    match e {
+                        Event::Update(Value::U64(i)) => {
+                            if *i <= last {
+                                back += 1;
+                                if back < 4 {
+                                    println!("after {last} came {i}: {b:?}")
+                                }
+                            }
+                            last = *i;
+                        }
+                        // the value itself goes away after `stop`
+                        _ => {
+                            killed += (Instant::now() < stop) as u32;
+                            n = 200
+                        }
+                    }
+                    n += 1;
+                }
+            }
+            drop(val);
+        }
+        let n = busy.await?;
+        println!("{id:?} {n} updates {rounds} rounds {back} backwards {killed} killed");
+        assert_eq!((back, killed), (0, 0));
         Ok(())
     }
 }

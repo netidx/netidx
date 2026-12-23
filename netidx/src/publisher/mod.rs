@@ -870,6 +870,10 @@ impl Drop for DefaultHandle {
             pb.default.remove(self.path.as_ref());
             pb.record_error(self.path.clone(), PublishErrors::default());
             pb.to_unpublish_default.insert(self.path.clone());
+            // CR claude for claude: [bug/low] Unpublishes paths that another default
+            // still advertises; remove_advertisement does the same (read, not tested).
+            // Test: a_shared_advertisement_outlives_one_of_its_defaults. In 0.32.0.
+            // (rv-pub-19)
             if let Some(paths) = pb.advertised.remove(&self.path) {
                 for path in paths {
                     if !pb.by_path.contains_key(&path) {
@@ -991,6 +995,12 @@ impl UpdateBatch {
                     }
                 }
             }
+            // CR claude for claude: [bug/high] The updates are put together under the
+            // lock but queued after it is released, so two batches committed from
+            // different threads can arrive in the wrong order and leave subscribers on a
+            // value that is not current. Val::update promises commit order. Test:
+            // batches_arrive_in_commit_order. Fix (tried): try_send under the lock, then
+            // wait for room outside it, as push_writes does. In 0.32.0. (rv-pub-02)
             future::join_all(
                 batch
                     .drain()
@@ -1009,6 +1019,10 @@ impl UpdateBatch {
 #[derive(Debug)]
 struct Client {
     msg_queue: MsgQ,
+    // CR claude for claude: [bug/low] Keeps the id of every value that was dropped while
+    // subscribed for the life of the connection, and destroy_on_idle keeps ids whose Val
+    // was dropped by hand. Test: ended_subscriptions_leave_nothing_behind. In 0.32.0.
+    // (rv-pub-18)
     subscribed: IntMap<Id, Permissions>,
     user: Option<UserInfo>,
 }
@@ -1172,6 +1186,11 @@ impl PublisherInner {
             self.send_event(Event::Destroyed(id));
             self.on_event_by_id_chans.remove(&id);
             if pbl.subscribed.len() > 0 {
+                // CR claude for claude: [bug/high] Nothing wakes publish_loop here when
+                // the path is advertised, so subscribers are not told that the value is
+                // gone and a Dval never resubscribes until some unrelated publish. Test:
+                // dropping_a_value_at_an_advertised_path_tells_its_subscribers. Fix
+                // (tried): trigger_publish. In 0.32.0. (rv-pub-03)
                 self.to_unsubscribe.insert(id, pbl.subscribed);
             }
         }
@@ -1217,6 +1236,9 @@ impl PublisherInner {
                     true
                 }
             });
+            // CR claude for claude: [bug/low] A channel given twice for one id gets every
+            // write twice. Test: a_channel_given_twice_gets_a_write_once. In 0.32.0.
+            // (rv-pub-20)
             ow.push((cid, tx));
             for c in gc {
                 self.on_write_chans.remove(&c);
@@ -1234,6 +1256,10 @@ impl Drop for PublisherInner {
         });
         if let Some(stopped) = stopped {
             let resolver = self.resolver.clone();
+            // CR claude for claude: [bug/medium] Panics when the last Publisher is
+            // dropped outside a runtime, and the resolver is not cleared. Test:
+            // a_publisher_can_be_dropped_outside_the_runtime. Fix (tried): keep a Handle.
+            // In 0.32.0. (rv-pub-16)
             tokio::spawn(async move {
                 let _ = stopped.await;
                 let _ = resolver.clear().await;
@@ -1528,6 +1554,14 @@ impl Publisher {
     /// given publisher. If a new one is set the old one will be
     /// overwritten.
     pub fn set_extended_authorization(&self, f: ExtendedAuth) {
+        // CR claude for eric: [bug/medium] The hook runs under the publisher's lock and
+        // gets only an Id, so calling publisher.path(id) in it hangs the publisher.
+        // Replacing or clearing a hook that owns a Val hangs too. Tests (run alone):
+        // an_authorization_can_ask_what_path_it_is_for,
+        // an_authorization_that_owns_a_value_can_be_replaced. The second is fixed by
+        // dropping the old hook outside the lock (tried). For the first, either pass the
+        // path to the hook, which changes the API, or document the rule. I would pass the
+        // path. In 0.32.0. (rv-pub-11)
         self.0.lock().extended_auth = Some(ExtendedAuthWrap(f));
     }
 
@@ -1558,6 +1592,9 @@ impl Publisher {
             let _ = stopped.await;
         }
         // clear out the clients
+        // CR claude for claude: [bug/medium] wait_client and wait_any_client are not
+        // woken here and wait for good. Test: shutdown_wakes_those_waiting_for_a_client.
+        // In 0.32.0. (rv-pub-10)
         let resolver = {
             let mut inner = self.0.lock();
             inner.clients.clear();
@@ -1571,6 +1608,13 @@ impl Publisher {
             inner.resolver.clone()
         };
         // clear out the resolver
+        // CR claude for claude: [bug/medium] publish_loop can still hold or take a batch
+        // and send it after this, and advertise works on a publisher that was shut down,
+        // so a path can be left in the resolver. Tests:
+        // nothing_is_published_after_shutdown, nothing_is_advertised_after_shutdown. Fix
+        // (tried): empty to_publish* and default first and refuse to advertise. A small
+        // window remains unless publish_loop sends the Clear itself. In 0.32.0.
+        // (rv-pub-06)
         let _: Result<_> = resolver.clear().await;
     }
 
@@ -1769,6 +1813,12 @@ impl Publisher {
         if pb.stop.is_none() {
             bail!("publisher is dead")
         }
+        // CR claude for claude: [bug/high] The wrong set: this should be
+        // to_unpublish_default. A default publisher dropped and installed again at once
+        // is published and then unpublished, and a value dropped at that path has its
+        // unpublish cancelled and stays in the resolver. Tests:
+        // a_default_replaced_at_once_stays_published,
+        // a_default_where_a_value_was_does_not_keep_the_value. In 0.32.0. (rv-pub-04)
         pb.to_unpublish.remove(base.as_ref());
         pb.to_publish_default.insert(
             base.clone(),
@@ -1977,6 +2027,10 @@ impl Publisher {
 
     /// Stop accepting writes to the specified id.
     pub fn stop_writes(&self, id: Id) {
+        // CR claude for claude: [bug/medium] Clears on_write but not on_write_chans, so
+        // the receiver never ends and the entry leaks. Test:
+        // stop_writes_lets_go_of_the_channel. Fix (tried): share the cleanup in
+        // destroy_val. In 0.32.0. (rv-pub-09)
         let mut pb = self.0.lock();
         pb.on_write.remove(&id);
     }
@@ -2108,6 +2162,12 @@ async fn record_loop(
             None => break,
             Some(publisher) => {
                 let mut pb = publisher.0.lock();
+                // CR claude for claude: [bug/medium] An error that arrives after its
+                // value is dropped is kept for good and every new errors() listener hears
+                // it; removing an alias does not clear its error either. Tests:
+                // a_dropped_value_has_no_errors, a_removed_alias_has_no_errors. Fix
+                // (tried): ignore paths we do not hold, and clear on removal. New since
+                // 0.32.0. (rv-pub-17)
                 for ev in batch.drain(..) {
                     pb.record_error(ev.path, ev.errors)
                 }
@@ -2176,6 +2236,16 @@ async fn publish_loop(
                 }
                 let mut batch = publisher.start_batch();
                 batch.unsubscribes = Some(usubs);
+                // CR claude for claude: [bug/high] Waits for room in each client's queue
+                // with no timeout, and a batch without a timeout also turns off the
+                // timeout of the commits after it. So one stuck subscriber and a few
+                // dropped values stop the publisher for good: nothing is published or
+                // unpublished, flushed() and commit(Some(..)) hang, and dropping the
+                // publisher does not shut it down. Tests:
+                // a_stalled_subscriber_does_not_stop_publishing,
+                // a_commit_timeout_holds_after_a_value_is_dropped. Fix (tried): queue
+                // without waiting, and do not start the flush clock for a batch with no
+                // updates and no timeout. In 0.32.0. (rv-pub-07)
                 batch.commit(None).await;
             }
         }
@@ -2184,3 +2254,6 @@ async fn publish_loop(
         }
     }
 }
+
+#[cfg(test)]
+mod review;

@@ -186,6 +186,13 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
     mut soc: WriteHalf<S>,
 ) -> Sender<GPooled<OutBuf>> {
     let (tx, mut rx) = mpsc::channel::<GPooled<OutBuf>>(3);
+    // CR claude for claude: [bug/medium] Dropping the channel does not interrupt a flush,
+    // so a client dropped for not reading keeps its socket, this task and up to five
+    // batches for as long as its tcp connection lasts, and no longer counts toward the
+    // limit. Tests: a_client_dropped_for_not_reading_is_disconnected,
+    // a_dropped_channel_lets_go_of_a_peer_that_stopped_reading. Fix: once the sender is
+    // gone, give what is left a deadline. What a slow but live peer has not read by then
+    // is lost. In 0.32.0. (rv-chan-11)
     task::spawn(async move {
         let res = loop {
             match rx.next().await {
@@ -773,5 +780,201 @@ mod test {
         let queued = write.buf.0.clone();
         assert!(write.queue_send(&Fails).is_err());
         assert_eq!(write.buf.0, queued);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-11"]
+    async fn a_dropped_channel_lets_go_of_a_peer_that_stopped_reading() {
+        let (a, mut peer) = io::duplex(1000);
+        let mut con = Channel::new::<ClientCtx, DuplexStream>(None, a);
+        con.send_one(&message(0, 100_000)).await.unwrap();
+        drop(con);
+        time::sleep(Duration::from_secs(20)).await;
+        // the peer has read nothing. A write fails once our end is gone.
+        assert!(
+            peer.write_u8(0).await.is_err(),
+            "20 s after the channel was dropped its socket is still open"
+        );
+    }
+
+    #[test]
+    #[ignore = "rv-chan-14"]
+    fn a_failed_pack_leaves_nothing_behind() {
+        let bad = (1u64, chrono::Duration::MAX);
+        assert!(utils::pack(&bad).is_err());
+        assert_eq!(utils::make_sha3_token([&b"x"[..]]).len(), 64);
+        assert!(utils::pack(&bad).is_err());
+        assert_eq!(&utils::pack(&2u64).unwrap()[..], &2u64.to_be_bytes());
+    }
+
+    /// Stands in for kerberos: seals in place and shares the caller's memory.
+    #[derive(Debug, Default)]
+    struct RevCtx {
+        sent: u64,
+        recvd: u64,
+    }
+
+    impl K5Ctx for RevCtx {
+        type Buffer = BytesMut;
+        type IOVBuffer =
+            bytes::buf::Chain<bytes::buf::Chain<BytesMut, BytesMut>, BytesMut>;
+
+        fn wrap(&mut self, _: bool, _: &[u8]) -> Result<Self::Buffer> {
+            unimplemented!()
+        }
+
+        fn wrap_iov(&mut self, _: bool, mut msg: BytesMut) -> Result<Self::IOVBuffer> {
+            let sum = msg.iter().fold(0u64, |s, b| s.wrapping_mul(31) + *b as u64);
+            msg.iter_mut().for_each(|b| *b ^= 0x5A);
+            let mut hdr = BytesMut::new();
+            hdr.put_u64(self.sent);
+            self.sent += 1;
+            let mut trailer = BytesMut::new();
+            trailer.put_u64(sum);
+            Ok(Buf::chain(Buf::chain(hdr, msg), trailer))
+        }
+
+        fn unwrap(&mut self, mut msg: &[u8]) -> Result<Self::Buffer> {
+            if msg.get_u64() != self.recvd {
+                bail!("out of order")
+            }
+            self.recvd += 1;
+            let mut data = BytesMut::from(&msg[..msg.len() - 8]);
+            data.iter_mut().for_each(|b| *b ^= 0x5A);
+            let sum = data.iter().fold(0u64, |s, b| s.wrapping_mul(31) + *b as u64);
+            if (&msg[msg.len() - 8..]).get_u64() != sum {
+                bail!("altered")
+            }
+            Ok(data)
+        }
+
+        fn unwrap_iov(&mut self, _: usize, _: &mut BytesMut) -> Result<BytesMut> {
+            unimplemented!()
+        }
+
+        fn ttl(&mut self) -> Result<Duration> {
+            unimplemented!()
+        }
+    }
+
+    fn rev_rand<T, R>(range: R) -> T
+    where
+        T: rand::distr::uniform::SampleUniform,
+        R: rand::distr::uniform::SampleRange<T>,
+    {
+        rand::RngExt::random_range(&mut rand::rng(), range)
+    }
+
+    async fn rev_stress_one(id: u64, encrypted: bool, until: time::Instant) -> usize {
+        let (a, b) = io::duplex(rev_rand(100..200_000));
+        let ctx = || encrypted.then(|| K5CtxWrap::new(RevCtx::default()));
+        let (ra, mut write) = Channel::new(ctx(), a).split();
+        let (mut read, _wb) = Channel::new(ctx(), b).split();
+        let (tx, mut expect) = tokio::sync::mpsc::unbounded_channel::<(u64, usize)>();
+        let body = move |n: u64, len: usize| -> Bytes {
+            (0..len).map(|j| (id * 7 + n * 31 + j as u64) as u8).collect()
+        };
+        let writer = task::spawn(async move {
+            let mut n = 0u64;
+            let mut queued = vec![];
+            while time::Instant::now() < until {
+                for _ in 0..rev_rand(0..8) {
+                    let len = match rev_rand(0..100) {
+                        0 => rev_rand(KEEP - 40..KEEP + 40),
+                        1..5 => rev_rand(0..600_000),
+                        5..20 => rev_rand(READ - 40..READ + 40),
+                        20..40 => rev_rand(READ / 4 - 40..READ / 4 + 40),
+                        _ => rev_rand(0..200),
+                    };
+                    write.queue_send(&(n, body(n, len))).unwrap();
+                    queued.push((n, len));
+                    n += 1;
+                }
+                let flushed = match rev_rand(0..10) {
+                    0 => {
+                        write.clear();
+                        queued.clear();
+                        true
+                    }
+                    1..4 => write.try_flush().unwrap(),
+                    4..7 => {
+                        let to = Duration::from_micros(rev_rand(0..300));
+                        write.flush_timeout(to).await.is_ok()
+                    }
+                    _ => {
+                        write.flush().await.unwrap();
+                        true
+                    }
+                };
+                assert_eq!(flushed, write.bytes_queued() == 0);
+                if flushed {
+                    queued.drain(..).for_each(|m| tx.send(m).unwrap());
+                }
+            }
+            write.flush().await.unwrap();
+            queued.drain(..).for_each(|m| tx.send(m).unwrap());
+            drop(ra);
+        });
+        let mut got = 0;
+        let mut batch: Vec<(u64, Bytes)> = vec![];
+        loop {
+            let stop = Duration::from_micros(rev_rand(0..200));
+            let r = if rev_rand(0..2) == 0 {
+                time::timeout(stop, read.receive_batch(&mut batch)).await
+            } else {
+                time::timeout(stop, read.receive_batch_fn(|m| batch.push(m))).await
+            };
+            for (n, data) in batch.drain(..) {
+                let (en, elen) = expect.recv().await.expect("a message nobody sent");
+                assert_eq!((n, data.len()), (en, elen));
+                assert!(data == body(n, elen), "message {n} of {elen} bytes is damaged");
+                got += 1;
+            }
+            if let Ok(Err(_)) = r {
+                break;
+            }
+        }
+        writer.await.unwrap();
+        assert!(expect.recv().await.is_none(), "a message was lost");
+        got
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "takes 30 s"]
+    async fn stress() {
+        let until = time::Instant::now() + Duration::from_secs(30);
+        let n = future::join_all(
+            (0..24).map(|i| task::spawn(rev_stress_one(i, i % 2 == 0, until))),
+        )
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .sum::<usize>();
+        println!("{n} messages arrived whole and in order");
+    }
+
+    /// Twelve batches just under and over the limit of a batch.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn batches_over_the_limit() {
+        let (mut write, mut read) = channels();
+        let big = Bytes::from(vec![7u8; 400 * 1024 * 1024]);
+        let sent = task::spawn(async move {
+            for i in 0..5u64 {
+                write.queue_send(&(i, big.clone())).unwrap();
+            }
+            write.queue_send(&(5u64, Bytes::from_static(b"last"))).unwrap();
+            assert_eq!(write.full.len(), 2);
+            write.flush().await.unwrap();
+            assert_eq!(write.bytes_queued(), 0);
+            assert!(write.queue_send(&Bytes::from(vec![0u8; MAX_BATCH + 1])).is_err());
+            write
+        });
+        for i in 0..6u64 {
+            let (n, b) = read.receive::<(u64, Bytes)>().await.unwrap();
+            assert_eq!(n, i);
+            assert_eq!(b.len(), if i == 5 { 4 } else { 400 * 1024 * 1024 });
+        }
+        sent.await.unwrap();
     }
 }

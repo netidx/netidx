@@ -468,6 +468,16 @@ impl Path {
         if s == "/" {
             DirNames::Root(true)
         } else {
+            // CR claude for claude: [bug/critical] next() looks for the first separator
+            // one byte too late, so it skips the first character of the first name. A
+            // path like /é/x is cut inside the é and panics. PMap::permissions calls this
+            // in the shard tasks, so on a resolver with authentication one request for
+            // such a path, even an anonymous one, stops every request until a restart. It
+            // also means a permission entry on a one letter path (/a) is never applied to
+            // that path. Tests: a_path_in_another_alphabet_does_not_stop_the_resolver,
+            // a_deny_on_a_one_letter_path_holds, dirnames_of_short_names,
+            // permissions_of_a_path_in_another_alphabet. Fix (tried): start at 0 and
+            // yield / first. In 0.32.0. (rv-server-01)
             DirNames::Path { cur: s, all: s, base: 1 }
         }
     }

@@ -159,6 +159,12 @@ impl UserDb {
         }
     }
 
+    // CR claude for claude: [bug/high] The mapper is awaited under the write lock that
+    // every shard reads, with no timeout, so a slow id-map holds up everybody and a hung
+    // one would stop the resolver. Test:
+    // a_slow_id_map_holds_up_only_the_one_it_is_asked_for. Fix: ask without the lock,
+    // with a timeout, then store the answer. It must still refuse on failure (see the
+    // revert 77ccf891). In 0.32.0. (rv-server-16)
     pub(crate) async fn ifo(
         &mut self,
         resolver: SocketAddr,
@@ -258,6 +264,10 @@ impl PMap {
                 }
             }
             if path.ends_with("$[user]") {
+                // CR claude for claude: [bug/low] Panics on an entry at the root,
+                // /$[user] or /$[group] (also in CODE_REVIEW.md). Test:
+                // a_user_dynamic_entry_at_the_root. Fix (tried): use / as the parent. In
+                // 0.32.0. (rv-server-27)
                 let path = Path::from(ArcStr::from(Path::dirname(&path).unwrap()));
                 let mut dynamic = Permissions::empty();
                 for (ent, perm) in tbl.iter() {
@@ -320,6 +330,17 @@ impl PMap {
             Bound::Unbounded,
         ));
         while let Some((path, set)) = iter.next() {
+            // CR claude for claude: [bug/high] Stopping here skips denies further on.
+            // Paths sort as plain strings, so /app-dev comes between /app and
+            // /app/secret, and with any entry on /app-dev, list_matching("/app/**") shows
+            // names under a denied /app/secret. An entry too deep for the scope ends the
+            // loop the same way, and $[user] and $[group] entries are never looked at.
+            // Tests: a_denied_subtree_is_not_listed_by_a_glob,
+            // a_denied_path_is_not_listed_whatever_is_beside_it,
+            // a_denied_path_is_not_listed_behind_a_deeper_one,
+            // a_denied_user_dynamic_path_is_not_listed. Fix (tried for the first two):
+            // continue. The dynamic entries need a check of their own. In 0.32.0.
+            // (rv-server-03)
             if !Path::is_parent(base_path, path) || !scope.contains(Path::levels(&*path))
             {
                 break;
@@ -340,6 +361,11 @@ impl PMap {
         rights & desired_rights == desired_rights
     }
 
+    // CR claude for eric: [risk/medium] After a reload takes away the right to publish
+    // /x, what is already published there is still served. The book says permission
+    // changes apply live. Do you want existing paths withdrawn? Test, if so:
+    // a_path_that_may_no_longer_be_published_is_not_served. I would withdraw them: a deny
+    // that waits for the publisher to restart is easy to miss. (rv-server-28)
     pub(crate) fn permissions(&self, path: &str, user: &UserInfo) -> Permissions {
         Path::dirnames(path).fold(Permissions::empty(), |p, s| {
             let (basename, dirname) = (Path::basename(s), Path::dirname(s));
@@ -359,6 +385,13 @@ impl PMap {
                             }
                             Some(_) => p,
                         };
+                        // CR claude for claude: [bug/high] The entries are applied one at
+                        // a time in HashMap order, so an allow after a deny gives the
+                        // right back. Whether a deny holds changes from one start or
+                        // reload to the next; the book says it always wins. Test:
+                        // a_dynamic_deny_wins_every_time (allowed 86 times in 200). Fix
+                        // (tried): collect the denies and apply them last, as for
+                        // ordinary entries. In 0.32.0. (rv-server-04)
                         let p = match self.group_dynamic.get(parent) {
                             None => p,
                             Some(gd) => gd.iter().fold(p, |p, (expr, gd)| {

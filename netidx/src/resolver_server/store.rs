@@ -48,6 +48,10 @@ pub(super) const MAX_READ_BATCH: usize = 1_000_000;
 pub(super) const GC_THRESHOLD: usize = 100_000;
 
 fn with_trailing<R, F: FnOnce(&str) -> R>(p: &str, f: F) -> R {
+    // CR claude for claude: [bug/low] Turns / into //, so list("/") leaves out names that
+    // start with a character below /, such as /-x and /.x. Test:
+    // the_root_lists_every_name. Fix (tried): treat the root apart. In 0.32.0.
+    // (rv-server-19)
     use std::{cell::RefCell, fmt::Write};
     const MAX: usize = 8 * 1024;
     thread_local! {
@@ -110,6 +114,9 @@ impl<T: 'static + Ord + Clone + Hash> HCSet<T> {
 }
 
 fn column_path_parts<S: AsRef<str>>(path: &S) -> Option<(&str, &str)> {
+    // CR claude for claude: [bug/low] Path::dirname("/r") is None, so a table at the root
+    // has no columns. Test: a_table_at_the_root_has_columns. Fix: treat None as /. In
+    // 0.32.0. (rv-server-20)
     let name = Path::basename(path)?;
     let root = Path::dirname(Path::dirname(path)?)?;
     Some((root, name))
@@ -277,6 +284,17 @@ impl Store {
                 });
             }
         }
+        // CR claude for claude: [bug/high] The last child at or before the path is not
+        // always its nearest ancestor: -, . and space sort before /, so with children /us
+        // and /us-east, /us/x finds /us-east and gets no referral. We then keep the path
+        // ourselves, where the /us cluster's subscribers never see it. Tests:
+        // a_publisher_at_the_root_reaches_both_similar_children,
+        // a_child_beside_a_longer_name_is_still_referred,
+        // a_path_under_a_child_is_referred_whatever_its_sibling_is_called. Fix (tried):
+        // walk up Path::dirnames(path).rev(). Needs (rv-server-01) first. The same lookup
+        // is in resolve_default, publisher subscribe, check_referrals, netidx-container
+        // get_root and netidx-archive record.rs, so give it one home. In 0.32.0.
+        // (rv-server-05)
         let r = self
             .children
             .range::<str, (Bound<&str>, Bound<&str>)>((
@@ -494,6 +512,14 @@ impl Store {
                 .entry(path.clone())
                 .or_insert(Z64(0));
             **cn += 1;
+            // CR claude for claude: [bug/high] This takes the path out of its level even
+            // when there are paths below it, so list no longer shows it or a way down to
+            // them. Always for a default publisher; for a value only when parent and
+            // child share a shard. Tests:
+            // a_default_going_away_leaves_the_paths_under_it_listed,
+            // unpublishing_a_parent_keeps_it_listed_while_it_has_children. Fix (tried):
+            // leave the level to add_parents and remove_parents. In 0.32.0.
+            // (rv-server-09)
             if !self.published_by_path.contains_key(&path)
                 && !self.defaults.contains_key(&path)
             {
@@ -569,6 +595,13 @@ impl Store {
         publishers: &mut IntMap<PublisherId, Publisher>,
         path: &Path,
     ) -> (u32, GPooled<Vec<PublisherRef>>) {
+        // CR claude for claude: [bug/high] The mistake in (rv-server-05), for default
+        // publishers: /app does not answer for /app/x if /app-two is also a default, nor
+        // for /app/b/x if /app/a is. Any publisher's default can hide another's. Tests:
+        // a_default_publisher_answers_beside_a_nested_one,
+        // a_default_beside_a_longer_name_still_answers,
+        // a_default_holding_another_default_still_answers. See also (rv-pub-05). In
+        // 0.32.0. (rv-server-08)
         let default = self
             .defaults
             .range::<str, (Bound<&str>, Bound<&str>)>((
@@ -700,6 +733,13 @@ impl Store {
     pub(super) fn list_matching(&self, pat: &GlobSet) -> GPooled<Vec<Path>> {
         let mut paths = PATH_POOL.take();
         let mut cur: Option<&str> = None;
+        // CR claude for claude: [bug/medium] A glob whose base is under the previous
+        // one's is skipped even if the previous one was shallower, so /a/* with /a/b/c/*
+        // loses the second's matches, and other sets give a path twice. Tests:
+        // a_glob_set_matches_what_its_globs_do,
+        // a_glob_set_with_one_base_matches_what_its_globs_do,
+        // a_glob_set_gives_each_path_once. Fix (tried): skip nothing and drop duplicates.
+        // In 0.32.0. (rv-server-17)
         for glob in pat.iter() {
             if !cur.map(|p| Path::is_parent(p, glob.base())).unwrap_or(false) {
                 let base = glob.base();
@@ -738,6 +778,13 @@ impl Store {
     }
 
     pub(super) fn get_change_nr(&self, path: &Path) -> Z64 {
+        // CR claude for claude: [bug/high] The number is dropped with the path and starts
+        // at 1 again when the path comes back, and the client compares the sum over all
+        // shards, so check_changed often says nothing changed when rows were replaced
+        // (missed 80 of 100). Its docs promise that false means no change. Tests:
+        // check_changed_hears_of_every_replaced_row,
+        // check_changed_hears_of_a_replaced_path, a_change_number_is_not_used_again. Fix
+        // (tried): one counter per shard that only goes up. In 0.32.0. (rv-server-07)
         self.published_by_level
             .get(&Path::levels(path))
             .and_then(|l| l.get(path).map(|cn| *cn))

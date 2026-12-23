@@ -73,6 +73,13 @@ fn subscribe(
                 Bound::Unbounded,
                 Bound::Included(path.as_ref()),
             ));
+            // CR claude for claude: [bug/high] The mistake in (rv-server-05) on our side:
+            // only the nearest base in sort order is tried, so with defaults /db and
+            // /db-old, everything under /db is NoSuchValue. starts_with below also gives
+            // /foo requests for /foobar. Tests:
+            // a_default_beside_another_does_not_hide_it,
+            // a_nested_default_does_not_hide_its_parent,
+            // a_default_gets_only_paths_under_it. In 0.32.0. (rv-pub-05)
             loop {
                 match r.next_back() {
                     Some((base, chan))
@@ -108,6 +115,11 @@ fn subscribe(
                     }
                 }
                 if let Some(cl) = t.clients.get_mut(&client) {
+                    // CR claude for claude: [bug/medium] Subscribing through an alias
+                    // replaces the permissions held through the first path, so a client
+                    // can lose the right to write. Test:
+                    // an_alias_does_not_take_away_write_permission. Fix (tried): take the
+                    // union. In 0.32.0. (rv-pub-15)
                     cl.subscribed.insert(id, permissions);
                 }
                 let subs = BTreeSet::from_iter(
@@ -124,6 +136,16 @@ fn subscribe(
                         e.insert(Arc::clone(&ut.subscribed));
                     }
                 }
+                // CR claude for claude: [bug/high] This goes straight to the socket,
+                // ahead of updates still in the client's queue. Drop and remake a
+                // subscription while the connection is backed up and the old updates
+                // arrive after the current value, under the same id, so the subscriber
+                // can end on an old value. Tests: a_new_dval_ends_on_the_current_value,
+                // a_new_dval_does_not_go_back_in_time,
+                // a_new_subscription_does_not_get_what_came_before_it,
+                // a_remade_subscription_only_moves_forward. Fix (tried): write out the
+                // client's queued updates before answering. Needs (rv-pub-02). In 0.32.0.
+                // (rv-pub-01)
                 let m = publisher::From::Subscribed(path, id, ut.current.clone());
                 con.queue_send(&m)?;
                 if let Some(waiters) = t.wait_clients.remove(&id) {
@@ -139,6 +161,11 @@ fn subscribe(
 }
 
 fn unsubscribe(t: &mut PublisherInner, client: ClId, id: Id) {
+    // CR claude for claude: [bug/medium] Does not check that the client is subscribed, so
+    // a connection without credentials can destroy an idle DESTROY_ON_IDLE value by
+    // guessing its id, and cause false Unsubscribe events. Test:
+    // a_client_can_not_destroy_what_it_is_not_subscribed_to. Fix (tried): return early.
+    // In 0.32.0. (rv-pub-13)
     if let Some(ut) = t.by_id.get_mut(&id) {
         let current_subs = BTreeSet::from_iter(ut.subscribed.iter().copied());
         let new_subs =
@@ -378,6 +405,16 @@ impl ClientCtx {
     fn set_user(&mut self, ifo: Option<UserInfo>) {
         if let Some(ifo) = ifo {
             if let Some(secret) = self.secrets.read().get(&ifo.resolver).copied() {
+                // CR claude for eric: [bug/high] The token covers the name, primary group
+                // and groups run together with no lengths, so a user can move the
+                // boundaries: ["not-admin"] passes as ["not-", "admin"], and
+                // publisher.example.com passes as publisher. It affects Publisher::user()
+                // and extended authorization; path permissions use another token. Tests:
+                // a_user_can_not_reword_its_groups,
+                // a_user_info_token_is_good_only_for_its_user. Fix: hash the lengths too,
+                // here and in Store::record_publisher. With one side old and the other
+                // new, user() is None. Is that acceptable, or do you want both forms
+                // accepted for a release? In 0.32.0. (rv-pub-12)
                 let expected = utils::make_sha3_token(
                     iter::once(&secret.to_be_bytes()[..])
                         .chain(iter::once(ifo.name.as_bytes()))
@@ -405,6 +442,12 @@ impl ClientCtx {
         if channel::read_raw::<u64, _, 1024>(&mut con).await? != 3 {
             bail!("incompatible protocol version")
         }
+        // CR claude for claude: [bug/high] The hello carries the names of all the user's
+        // groups, so someone in a few hundred groups cannot connect to any authenticated
+        // publisher and sees only a connection reset. Tests:
+        // a_user_in_many_groups_can_subscribe, a_user_in_many_groups_can_say_hello. Fix
+        // (tried): 64 KiB, but read into a heap buffer; read_raw keeps it in the future.
+        // In 0.32.0. (rv-chan-06)
         let hello: Hello = channel::read_raw::<_, _, 8124>(&mut con).await?;
         debug!("hello_client received {:?}", hello);
         match hello {
@@ -776,6 +819,13 @@ pub(super) async fn start(
                     let secrets = pb.resolver.secrets();
                     let (tx, rx) = channel(slack);
                     try_cf!("nodelay", continue, s.set_nodelay(true));
+                    // CR claude for claude: [bug/high] The resolver's ownership check
+                    // comes in as a client, so a publisher at max_clients refuses it and
+                    // cannot register again after a resolver restart until a client
+                    // leaves. Tests: a_full_publisher_survives_a_resolver_restart,
+                    // the_resolver_can_check_a_full_publisher. Fix (tried): apply the
+                    // limit after the hello, with a cap of its own on unfinished hellos.
+                    // In 0.32.0. (rv-pub-08)
                     if pb.clients.len() < max_clients {
                         pb.clients.insert(clid, Client {
                             msg_queue: tx,

@@ -243,6 +243,11 @@ pub fn make_sha3_token<'a>(data: impl IntoIterator<Item = &'a [u8]> + 'a) -> Byt
 pub fn pack<T: Pack>(t: &T) -> Result<BytesMut, PackError> {
     BUF.with(|buf| {
         let mut b = buf.borrow_mut();
+        // CR claude for claude: [bug/medium] A failed encode leaves what it wrote in the
+        // thread's buffer, and the next pack, bytes or make_sha3_token returns it as a
+        // prefix. I found no way to reach it inside netidx, but pack is public. Test:
+        // a_failed_pack_leaves_nothing_behind. Fix (tried): clear the buffer on error. In
+        // 0.32.0. (rv-chan-14)
         t.encode(&mut *b)?;
         Ok(b.split())
     })

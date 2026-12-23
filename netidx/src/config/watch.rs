@@ -157,6 +157,12 @@ async fn poll(mut current: Config, path: Arc<FsPath>, tx: watch::Sender<Arc<Refe
                 // otherwise be remembered as already applied.
                 last = running(&next);
                 let addrs = next.addrs.clone();
+                // CR claude for claude: [bug/medium] acceptable() then checks the next
+                // edit against identities this process never loaded, so it can move to a
+                // resolver it has no identity for. Test:
+                // an_identity_added_since_startup_is_not_a_loaded_one. Fix (tried): keep
+                // the tls section we started with. The auth kinds probably have the
+                // reverse problem. New since 0.32.0. (rv-chan-18)
                 current = next;
                 let referral = Referral {
                     path: current.base.clone(),
@@ -278,5 +284,86 @@ mod tests {
             Auth::Tls { name: ArcStr::from("resolver.example.com") },
         ));
         assert!(acceptable(&anonymous, &with_tls).is_err());
+    }
+
+    fn rev_json(addrs: &[&str]) -> String {
+        let addrs =
+            addrs.iter().map(|a| serde_json::json!([a, "Anonymous"])).collect::<Vec<_>>();
+        serde_json::json!({ "base": "/", "addrs": addrs, "default_auth": "Anonymous" })
+            .to_string()
+    }
+
+    async fn rev_next(rx: &mut watch::Receiver<Arc<Referral>>) -> Option<Vec<String>> {
+        tokio::time::timeout(Duration::from_secs(3), rx.changed()).await.ok()?.ok()?;
+        Some(rx.borrow_and_update().addrs.iter().map(|(a, _)| a.to_string()).collect())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-10"]
+    async fn a_config_behind_a_symlink_is_followed_when_the_link_moves() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        fs::create_dir(p("v1")).unwrap();
+        fs::create_dir(p("v2")).unwrap();
+        fs::write(p("v1/client.json"), rev_json(&["192.0.2.1:4564"])).unwrap();
+        // times come from a clock that ticks every few ms
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(p("v2/client.json"), rev_json(&["192.0.2.2:4564"])).unwrap();
+        symlink("v1/client.json", p("client.json")).unwrap();
+        let cfg = Config::load(p("client.json")).unwrap();
+        let (tx, mut rx) = watch::channel(Arc::new(cfg.clone().to_referral()));
+        follow(&cfg, tx);
+        symlink("v2/client.json", p("new")).unwrap();
+        fs::rename(p("new"), p("client.json")).unwrap();
+        assert_eq!(rev_next(&mut rx).await, Some(vec!["192.0.2.2:4564".to_string()]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-18"]
+    async fn an_identity_added_since_startup_is_not_a_loaded_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let write = |identities: &[&str], addrs: &[(&str, &str)]| {
+            let id = serde_json::json!({
+                "trusted": "../cfg/tls/ca/certificate",
+                "certificate": "../cfg/tls/publisher/certificate",
+                "private_key": "../cfg/tls/publisher/private.key"
+            });
+            let identities = identities
+                .iter()
+                .map(|n| (n.to_string(), id.clone()))
+                .collect::<serde_json::Map<_, _>>();
+            let addrs = addrs
+                .iter()
+                .map(|(a, n)| serde_json::json!([a, { "Tls": n }]))
+                .collect::<Vec<_>>();
+            let cfg = serde_json::json!({
+                "base": "/", "addrs": addrs, "default_auth": "Tls",
+                "tls": { "identities": identities, "default_identity": "example.com" }
+            });
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, cfg.to_string()).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        };
+        let (a, b, c) = ("192.0.2.1:4564", "192.0.2.2:4564", "192.0.2.3:4564");
+        write(&["example.com"], &[(a, "resolver.example.com")]);
+        let cfg = Config::load(&path).unwrap();
+        let connector = tls::CachedConnector::new(cfg.tls.clone().unwrap());
+        let (tx, mut rx) = watch::channel(Arc::new(cfg.clone().to_referral()));
+        follow(&cfg, tx);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        write(
+            &["example.com", "partner.com"],
+            &[(a, "resolver.example.com"), (b, "resolver.example.com")],
+        );
+        assert_eq!(rev_next(&mut rx).await.unwrap().len(), 2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        write(&["example.com", "partner.com"], &[(c, "resolver.partner.com")]);
+        if let Some(addrs) = rev_next(&mut rx).await {
+            let e = connector.load("resolver.partner.com").map(|_| ()).unwrap_err();
+            panic!("moved to {addrs:?}, but: {e:#}")
+        }
     }
 }

@@ -683,6 +683,11 @@ pub(super) fn check_referrals(
         if Path::levels(&*p) <= Path::levels(&*root) {
             bail!("child paths must be deeper than the root {}", p);
         }
+        // CR claude for claude: [bug/low] Looks only at the next entry, so a child nested
+        // in another is accepted if a similar name sorts between them (/app, /app-dev,
+        // /app/x). Test:
+        // a_child_nested_in_another_is_refused_whatever_its_sibling_is_called. Fix: check
+        // every ancestor, see (rv-server-05). (rv-server-22)
         let mut res = children.range::<str, (Bound<&str>, Bound<&str>)>((
             Excluded(r.path.as_ref()),
             Unbounded,

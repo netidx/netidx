@@ -71,6 +71,13 @@ impl Mapper {
     pub(crate) async fn groups(&self, user: &str) -> Result<(ArcStr, Vec<ArcStr>)> {
         let parse = |s: &str| {
             let mut primary = Mapper::parse_output(&s, "gid=")?;
+            // CR claude for claude: [bug/high] id translates this label (Gruppen=,
+            // groupes=), and a missing label is read as no groups. On a server in another
+            // language every user silently loses all but the primary group, so group
+            // allows fail and group denies are skipped. Test:
+            // groups_are_found_whatever_the_language (needs coreutils' German translation
+            // and a locale other than C, or it passes without testing anything). Fix
+            // (tried): run the command with LC_ALL=C. In 0.32.0. (rv-chan-02)
             let groups = Mapper::parse_output(&s, "groups=")?;
             let primary = if primary.is_empty() {
                 // No `gid=` in the mapper output ⇒ the identity resolved
@@ -149,6 +156,14 @@ impl Mapper {
             None => Ok(Vec::new()),
             Some(i) => {
                 let mut s = &out[i..];
+                // CR claude for claude: [bug/high] A group name with parentheses, which
+                // Active Directory allows, makes the slice below run backwards and panic.
+                // The user cannot log in, and with local auth the panic skips
+                // open.fetch_sub, so after 32 attempts nobody on the machine can get a
+                // token. Tests: a_group_name_may_have_parentheses,
+                // local_auth_survives_a_user_it_cannot_map. Fix (tried): match balanced
+                // parentheses. Also give the slot back in a Drop guard. os/windows.rs has
+                // the same parser. In 0.32.0. (rv-chan-03)
                 while let Some(i_op) = s.find('(') {
                     match s.find(')') {
                         None => {
@@ -356,5 +371,88 @@ pub(crate) mod local_auth {
                 tries += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rev_test {
+    use super::{Mapper, local_auth::AuthServer};
+    use crate::{
+        os::local_auth::AuthClient,
+        resolver_server::config::{Config, file},
+    };
+    use arcstr::ArcStr;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+    use tokio::{task, time};
+
+    fn script(path: &Path, prints: &str) -> ArcStr {
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, format!("#! /bin/sh\necho '{prints}'\n")).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&tmp, path).unwrap();
+        ArcStr::from(path.to_str().unwrap())
+    }
+
+    /// What sssd gives for a user in the AD group "sales (emea)".
+    const AD: &str = "uid=1000(eric) gid=100(domain users) \
+        groups=100(domain users),101(sales (emea)),102(admins)";
+    const PLAIN: &str = "uid=1000(eric) gid=100(users) groups=100(users)";
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-03"]
+    async fn a_group_name_may_have_parentheses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mapper = Mapper::Command(script(&dir.path().join("id"), AD));
+        let r = task::spawn(async move { mapper.groups("eric").await }).await;
+        let (primary, groups) = r.expect("looking up the user panicked").unwrap();
+        assert_eq!(&primary, "domain users");
+        assert_eq!(groups, ["domain users", "sales (emea)", "admins"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-03"]
+    async fn local_auth_survives_a_user_it_cannot_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("auth.sock");
+        let socket = socket.to_str().unwrap();
+        let id = dir.path().join("id");
+        let member = file::MemberServerBuilder::default()
+            .addr("127.0.0.1:4564".parse().unwrap())
+            .bind_addr("127.0.0.1".parse().unwrap())
+            .auth(file::Auth::Local(ArcStr::from(socket)))
+            .id_map_command(script(&id, AD))
+            .build()
+            .unwrap();
+        let cfg =
+            file::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
+        let cfg = Config::from_file(cfg).unwrap();
+        let _server =
+            AuthServer::start(socket, &cfg, &cfg.member_servers[0]).await.unwrap();
+        for _ in 0..12 {
+            // three connections each
+            let _ =
+                time::timeout(Duration::from_secs(20), AuthClient::token(socket)).await;
+        }
+        script(&id, PLAIN);
+        time::sleep(Duration::from_secs(1)).await;
+        let r = time::timeout(Duration::from_secs(20), AuthClient::token(socket)).await;
+        r.unwrap().expect("an ordinary user can't get a token any more");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "rv-chan-02"]
+    async fn groups_are_found_whatever_the_language() {
+        let user = String::from_utf8(
+            std::process::Command::new("id").arg("-un").output().unwrap().stdout,
+        )
+        .unwrap();
+        let mapper = Mapper::Command(ArcStr::from("/usr/bin/id"));
+        let english = mapper.groups(user.trim()).await.unwrap();
+        // a server set up in German
+        unsafe { std::env::set_var("LANGUAGE", "de") }
+        let german = mapper.groups(user.trim()).await.unwrap();
+        unsafe { std::env::remove_var("LANGUAGE") }
+        assert!(!english.1.is_empty());
+        assert_eq!(english, german);
     }
 }

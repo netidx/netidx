@@ -121,6 +121,11 @@ impl ClinfosInner {
         }
     }
 
+    // CR claude for claude: [bug/low] Goes by address and does not check the publisher
+    // id, so an old connection's timeout that waits for the lock behind a new
+    // registration removes the new one, and its paths then never expire. The window is
+    // narrow; the test stages it: a_late_timeout_removes_only_its_own_publisher. Fix
+    // (tried): compare the ids. In 0.32.0. (rv-server-21)
     async fn remove(
         &mut self,
         ctx: &Ctx,
@@ -786,6 +791,12 @@ async fn write_client_tls_auth(
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
+    // CR claude for claude: [bug/high] The tls handshake is the one step of the hello
+    // without hello_timeout, here and in the two other accepts. A client that connects
+    // and goes quiet holds a max_connections slot for as long as it likes, and it needs
+    // no login. Tests: a_stalled_tls_handshake_times_out,
+    // a_client_stalled_in_the_tls_handshake_is_dropped. Fix (tried): the timeout. In
+    // 0.32.0. (rv-server-13)
     let tls = a.0.acceptor().accept(con).await?;
     // held rather than propagated: the answer needs the channel that the
     // stream is about to become before it can be sent
@@ -916,6 +927,19 @@ async fn hello_client_write(
         .await?)
 }
 
+// CR claude for eric: [bug/high] The user's groups are read at hello and kept for the
+// life of the connection, so a revoked group stays in force for whoever is connected and
+// busy, for reads and writes. fcfbb86b promises revocation in seconds. Test:
+// a_revoked_group_is_revoked_for_who_is_connected. Either look the user up again for each
+// batch through the cache, or close the connections when the cache is flushed. I would
+// look it up again: it drops nobody whose groups did not change. In 0.32.0.
+// (rv-server-10)
+
+// CR claude for claude: [bug/medium] The batch is answered inside the select arm, so
+// neither the timeout nor the server's stop is looked at while sending, and a reader that
+// stops reading is held for good. client_loop_write has the same shape (not tested).
+// Test: a_reader_that_stops_reading_times_out. Fix (tried): reader_ttl around the answer,
+// which would cut off a very slow reader of a huge reply. In 0.32.0. (rv-server-14)
 async fn client_loop_read(
     ctx: Arc<Ctx>,
     mut con: Channel,
@@ -1026,6 +1050,11 @@ async fn hello_client(
     let hello: ClientHello = recv(ctx.cfg.hello_timeout, &mut s).await?;
     match hello {
         ClientHello::ReadOnly(hello) => {
+            // CR claude for claude: [bug/medium] The gate is checked only here, so
+            // shutting it does not stop answers to readers already connected. Test:
+            // a_shut_gate_stops_answers_to_who_is_connected. Fix (tried): check it for
+            // each batch in client_loop_read and drop the connection. New since 0.32.0.
+            // (rv-server-11)
             if !ctx.reads_allowed() {
                 bail!("no read clients allowed yet");
             }
@@ -1078,6 +1107,11 @@ async fn server_loop(
         read_gate: read_gate.clone(),
     });
     let mut stop = stop.fuse();
+    // CR claude for claude: [bug/medium] Never pruned, so every connection that closes
+    // leaves about 100 bytes. Idle publishers reconnect at each heartbeat, so I estimate
+    // 1,000 of them cost about 130 MB a day. Test:
+    // a_closed_connection_leaves_nothing_behind. Fix (tried): retain(|s|
+    // !s.is_canceled()). In 0.32.0. (rv-server-23)
     let mut client_stops: Vec<oneshot::Sender<()>> = Vec::new();
     // Hold a line open to the id-map daemon, if this member takes its
     // identities from one, so a group revoked by an administrator stops being
@@ -1111,6 +1145,10 @@ async fn server_loop(
                 return Ok(())
             },
             cl = listener.accept().fuse() => match cl {
+                // CR claude for claude: [bug/low] Out of file descriptors, this retries
+                // at once and uses a whole core. Test: out_of_files_is_not_a_busy_loop
+                // (alone, under ulimit -n 100). Fix (tried): sleep 100 ms. In 0.32.0.
+                // (rv-server-24)
                 Err(e) => warn!("accept failed: {}", e),
                 Ok((client, _)) => {
                     let (tx, rx) = oneshot::channel();
@@ -1125,10 +1163,18 @@ async fn server_loop(
                                 client,
                                 rx
                             ).await;
+                            // CR claude for claude: [bug/medium] A connection that panics
+                            // never gets here and keeps its slot. Test:
+                            // a_connection_that_panics_gives_its_slot_back. Fix (tried):
+                            // close it in a Drop guard. In 0.32.0. (rv-server-15)
                             ctx.ctracker.close(connection_id);
                             info!("server_loop client shutting down {:?}", r);
                         }
                     });
+                    // CR claude for claude: [bug/low] Ignores stop, so a server at its
+                    // connection limit does not stop when dropped. Test:
+                    // a_full_server_stops. Fix (tried): select on stop. In 0.32.0.
+                    // (rv-server-26)
                     while ctx.ctracker.num_open() > max_connections {
                         time::sleep(Duration::from_millis(10u64)).await;
                     }

@@ -122,6 +122,12 @@ impl Glob {
             } else {
                 Scope::Finite(Path::levels(&raw))
             };
+        // CR claude for eric: [bug/medium] * matches across /, though the docs say it
+        // does not: /a/*/x/** also matches /a/b/c/x/1. Test:
+        // a_star_does_not_match_the_separator. Fix (tried):
+        // GlobBuilder::literal_separator(true). Patterns that rely on today's behaviour
+        // would match less, so this is your call. I would follow the docs. In 0.32.0.
+        // (rv-server-18)
         let glob = globset::Glob::new(&*raw)?;
         Ok(Glob { raw, base, scope, glob })
     }

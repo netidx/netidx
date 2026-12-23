@@ -105,6 +105,17 @@ enum Unavailable {
 /// `FromWrite::Error` is free form text, so anything unrecognised collapses to
 /// `ResolverError`. Log the text first or it is lost.
 fn refusal(addr: SocketAddr, path: &Path, reply: &FromWrite) -> Option<PublishError> {
+    // CR claude for claude: [bug/high] A referral in reply to a publish counts as
+    // success, so nobody follows it. A publisher whose own cluster is down when it first
+    // publishes loses the paths other clusters hold: the first send goes to the default
+    // cluster and fails, publish_loop logs "will retry" and does not, and republish later
+    // sends the path to our own cluster, which answers Referral. Existing publishers lose
+    // paths the same way when the parent restarts with a new child cluster. Tests:
+    // a_path_sent_while_our_cluster_was_down_reaches_its_own_cluster,
+    // a_value_published_before_our_resolver_started_can_be_subscribed_to,
+    // a_path_under_a_new_child_moves_to_it. Fix: take a referred path out of this
+    // cluster's published map and tell the publisher through WriteEvent, so publish_loop
+    // sends it again if it is still published. In 0.32.0. (rv-client-01)
     match reply {
         FromWrite::Published | FromWrite::Referral(_) => None,
         FromWrite::Denied => Some(PublishError::Denied),
@@ -148,6 +159,12 @@ struct Connection {
     resolver_addr: SocketAddr,
     resolver_auth: Auth,
     write_addr: SocketAddr,
+    // CR claude for claude: [bug/high] Keyed by path alone, so a value and a default
+    // publisher at one path share an entry: only the last one sent comes back after a
+    // resolver restart, and unpublishing either forgets both. Tests:
+    // a_value_and_a_default_at_one_path_both_come_back,
+    // a_value_at_a_defaults_base_does_not_replace_it. Fix: key by path and kind. In
+    // 0.32.0. (rv-client-06)
     published: Published,
     /// A `Clear` that failed to reach *this* member, to retry on reconnect.
     pending_clear: bool,
@@ -230,6 +247,12 @@ impl Connection {
     /// Retries first, then the desired state: a pending `Clear` has to precede
     /// the republish it would otherwise wipe out.
     async fn republish(&mut self, con: &mut Channel, ttl_expired: bool) -> Result<()> {
+        // CR claude for claude: [bug/high] Nothing here has a timeout, nor do the two tls
+        // connects in connect() or the send in send_heartbeat. A resolver that accepts
+        // and then goes quiet holds this connection for good, and if it is the only
+        // member flushed() never returns. Test:
+        // a_resolver_that_stops_answering_is_given_up_on. Fix (tried for republish): a
+        // timeout that grows with the number of paths. In 0.32.0. (rv-client-09)
         let mut nretry = 0;
         if self.pending_clear {
             con.queue_send(&ToWrite::Clear)?;
@@ -536,6 +559,13 @@ impl Connection {
                 con.send_one(&ReadyForOwnershipCheck)
             )??;
         }
+        // CR claude for claude: [bug/high] An anonymous publisher that is killed and
+        // restarted at the same address within the ttl is told ttl_expired: false, so the
+        // old process's paths stay listed for as long as the new one runs. A member taken
+        // out of a config and put back within the ttl looks the same. Test:
+        // a_restarted_publisher_does_not_keep_the_old_ones_paths. Fix (tried): a new
+        // Connection starts with pending_clear set. See (rv-server-06) for the opposite
+        // case. In 0.32.0. (rv-client-08)
         if !r.ttl_expired && !self.degraded {
             info!("connected to resolver {:?} for write", self.resolver_addr);
         } else {
@@ -547,6 +577,12 @@ impl Connection {
     }
 
     fn handle_failed_connect(&mut self, e: anyhow::Error) {
+        // CR claude for claude: [bug/high] If a resolver restarts and the hello or the
+        // republish is then lost, the retry is told ttl_expired: false, and degraded is
+        // still false because only a finished republish sets it. So nothing is
+        // republished, and heartbeats keep the empty registration alive for good.
+        // Anonymous publishers only. Test: a_publisher_that_loses_the_hello_republishes.
+        // Fix (tried): set degraded here. In 0.32.0. (rv-server-06)
         self.security_context = None;
         self.secrets.write().remove(&self.resolver_addr);
         warn!("write connection {:?} failed {}", self.resolver_addr, e);
@@ -709,6 +745,12 @@ impl Connection {
                 batch = receiver.recv().fuse() => match batch {
                     Err(RecvError::Closed) => break,
                     Err(RecvError::Lagged(_)) => {
+                        // CR claude for claude: [bug/high] A member that falls behind
+                        // republishes what we hold but is never told of the unpublishes
+                        // and clears it missed. Its heartbeats then keep the stale paths
+                        // listed for good. Test:
+                        // a_connection_that_falls_behind_hears_of_unpublishes. Fix
+                        // (tried): set pending_clear as well. In 0.32.0. (rv-client-07)
                         t.con = None;
                         t.degraded = true;
                     }
@@ -829,6 +871,12 @@ impl Aggregate {
     /// What refused `path`, plus `NotPublished` if nobody who could have
     /// accepted it did.
     fn refusals(&self, path: &Path, live: usize) -> PublishErrors {
+        // CR claude for claude: [bug/medium] When our own cluster goes down this reports
+        // NotPublished and ResolverUnreachable for paths another cluster holds, because a
+        // path answered with a Referral stays in the published map of the cluster that
+        // referred it. It is also sent again at every reconnect. Test:
+        // our_cluster_down_is_not_an_error_for_paths_elsewhere. Goes away with
+        // (rv-client-01). New since 0.32.0. (rv-client-03)
         let mut errors = PublishErrors::default();
         let refused = match self.refused.get(path) {
             None => return errors,

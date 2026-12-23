@@ -814,6 +814,11 @@ impl ResolverRead {
         let deadline = Instant::now() + MAX_REQUEST;
         let mut pending: LPooled<Vec<Option<Arc<Referral>>>> = LPooled::take();
         pending.push(None);
+        // CR claude for claude: [bug/medium] Two referrals to one cluster are equal here
+        // only if they list the same members in the same order with the same auth, so
+        // list_matching asks our own cluster twice and returns its paths twice. Test:
+        // list_matching_names_each_path_once. Fix (tried): same_cluster. In 0.32.0.
+        // (rv-client-10)
         let mut done: LPooled<AHashSet<Arc<Referral>>> = LPooled::take();
         let mut referral_cycles = 0;
         while pending.len() > 0 {
@@ -1007,6 +1012,14 @@ impl ResolverWrite {
                 None => bail!("tls auth selected an no tls config"),
                 Some(tls) => {
                     if !tls.identities.contains_key(id) {
+                        // CR claude for claude: [bug/medium] No spelling of
+                        // DesiredAuth::Tls { identity: Some(..) } works for publishing.
+                        // Identities are stored reversed, so example.com fails here;
+                        // com.example. passes here and publisher/server.rs reverses it
+                        // again, so every subscriber's handshake fails. Test:
+                        // a_publisher_may_name_its_tls_identity. Fix: turn the name into
+                        // an identity once, exactly, in one place. In 0.32.0.
+                        // (rv-chan-09)
                         bail!("specified identity is invalid")
                     }
                 }

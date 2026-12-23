@@ -1343,6 +1343,21 @@ impl Subscriber {
                 None
             } else {
                 update_retry(&mut *subscriber.0.lock(), retry);
+                // CR claude for claude: [bug/high] While one child cluster is down, Dvals
+                // in healthy clusters are slow to subscribe or recover, or do not, and
+                // report ResolverUnreachable. With 200 Dvals under the dead cluster a
+                // healthy one came back after 17.7 s in 4 runs and not within 80 s in 10;
+                // without them it takes under 0.5 s. Two causes: the resubscription loop
+                // waits here for the resolver, so nothing else is started or finished
+                // meanwhile, and ResolverWrap::send fails the whole batch with the first
+                // cluster's error. Tests: a_dead_cluster_does_not_fail_paths_in_another,
+                // a_dead_cluster_does_not_hold_up_a_new_dval,
+                // a_dead_cluster_does_not_stop_dvals_in_another_recovering. Fix: send
+                // gives only the failed cluster's paths the error, and the loop polls the
+                // resolve with its other futures. Both are needed, and each cluster's
+                // paths must be answered when that cluster is, or a healthy path batched
+                // with a dead one still waits out the whole request. In 0.32.0.
+                // (rv-sub-01)
                 Some(subscriber.subscribe_nondurable_internal(batch, Some(timeout)).await)
             }
         }
@@ -1693,6 +1708,13 @@ impl Subscriber {
                 let sub_id = t.durable_id(&p).unwrap_or_else(SubId::new);
                 match t.subscribed.entry(p.clone()) {
                     Entry::Vacant(e) => {
+                        // CR claude for claude: [bug/high] Only the caller's own future
+                        // removes this entry. Cancel a subscribe, as the docs suggest
+                        // with tokio::time::timeout, and every later subscribe to the
+                        // path in this Subscriber waits for good, Dvals included. Test:
+                        // a_cancelled_subscribe_leaves_the_path_usable. Fix: a guard that
+                        // owns the entry, and on drop removes it and fails the waiters.
+                        // Needs the third part of (rv-sub-06). In 0.32.0. (rv-sub-02)
                         e.insert(SubStatus::pending(sub_id));
                         pending.insert(p, St::Resolve(sub_id, streams));
                     }
@@ -1700,6 +1722,13 @@ impl Subscriber {
                         SubStatus::Pending(v) => {
                             let (tx, rx) = oneshot::channel();
                             v.waiters.push(tx);
+                            // CR claude for claude: [bug/high] The same path twice in one
+                            // batch replaces its own St::Resolve here, so nobody resolves
+                            // it: the call hangs whatever its timeout, and so does every
+                            // later subscribe to the path. Test:
+                            // a_path_twice_in_one_batch_subscribes. Fix (tried): add the
+                            // channels to the entry already in pending. In 0.32.0.
+                            // (rv-sub-03)
                             pending.insert(p, St::WaitingOther(rx, streams));
                         }
                         SubStatus::Subscribed(r) => match r.upgrade() {
@@ -1858,6 +1887,11 @@ impl Subscriber {
                     Ok(Err(e)) => (path, Err(e)),
                     Ok(Ok(raw)) => {
                         for (f, tx) in streams {
+                            // CR claude for claude: [bug/medium] The other two paths add
+                            // BEGIN_WITH_LAST and this one does not, so a channel that
+                            // joins a subscribe in flight misses the first value. Test:
+                            // a_dval_joining_a_pending_subscribe_gets_the_first_value.
+                            // Fix (tried): add it. In 0.32.0. (rv-sub-09)
                             let m = ToCon::Stream { tx, flags: f, id: raw.0.id };
                             raw.0.connection.send(m);
                         }
@@ -1865,6 +1899,12 @@ impl Subscriber {
                     }
                 },
                 St::Subscribing(w) => {
+                    // CR claude for claude: [bug/medium] The deadline is only looked at
+                    // in the connection's 100 s heartbeat, and not at all while
+                    // connecting, so a 1 s timeout can take minutes. Test:
+                    // a_subscribe_ends_when_its_timeout_does. Fix: apply it here and to
+                    // WaitingOther. Needs the third part of (rv-sub-06). In 0.32.0.
+                    // (rv-sub-13)
                     let res = match w.await {
                         Err(_) => Err(SubscribeError::ConnectionLost
                             .err()
@@ -1884,6 +1924,16 @@ impl Subscriber {
                                 }
                             },
                             Ok(raw) => {
+                                // CR claude for claude: [bug/high] The Val may have died
+                                // before its result was collected, and unsubscribe leaves
+                                // pending entries alone, so a dead Val is recorded as
+                                // live: a Dval with STOP_COLLECTING_LAST can stay on it
+                                // for good, and others who subscribe get it too. Tests:
+                                // a_dval_is_not_left_on_a_val_that_died,
+                                // a_val_that_died_uncollected_is_not_a_live_dval,
+                                // a_val_that_died_uncollected_does_not_hold_its_path. Fix
+                                // (tried): unsubscribe always marks the Val, and this
+                                // checks it. In 0.32.0. (rv-sub-05)
                                 let s = mem::replace(
                                     e.get_mut(),
                                     SubStatus::Subscribed(raw.downgrade()),

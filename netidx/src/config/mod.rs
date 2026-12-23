@@ -51,6 +51,12 @@ impl Origin {
     /// Canonicalize best-effort so the origin survives a `chdir`, and fall
     /// back to the path as given when it can't be resolved.
     fn from_file(path: &FsPath, mtime: Option<std::time::SystemTime>) -> Origin {
+        // CR claude for claude: [bug/medium] Resolves a symlink once, so the watcher
+        // polls the old target for good after the link is switched (Kubernetes
+        // ConfigMaps, stow, current -> release-N). Test:
+        // a_config_behind_a_symlink_is_followed_when_the_link_moves. Fix (tried):
+        // std::path::absolute. The watcher must also compare device and inode, since two
+        // targets can have the same mtime. New since 0.32.0. (rv-chan-10)
         let path = match path.canonicalize() {
             Ok(path) => Arc::from(path.as_path()),
             Err(_) => Arc::from(path),
