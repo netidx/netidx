@@ -1,5 +1,11 @@
 # Unreleased
 
+- Fixed: `ResolverWrite` now follows referrals returned on reconnect or when
+  another cluster in the same batch fails or is cancelled, removes referred
+  paths from the referring cluster's publish set (and clears its errors and
+  stale copies on sibling members), and tracks values and default publishers
+  separately at the same path so neither overwrites or unpublishes the other.
+
 - Fixed: one subscriber that stopped reading could stop a publisher. Dropping a
   value it was subscribed to waited for it with no timeout, and turned off the
   timeout of the commits after it, so nothing more was published or

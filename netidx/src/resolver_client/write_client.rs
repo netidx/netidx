@@ -1,6 +1,10 @@
-use super::common::{
-    DesiredAuth, FROMWRITEPOOL, HELLO_TO, PUBLISHERPOOL, RAWFROMWRITEPOOL, Response,
-    ResponseChan, addrs_changed, krb5_authentication,
+use super::{
+    Rerouter,
+    common::{
+        DesiredAuth, FROMWRITEPOOL, HELLO_TO, PUBLISHERPOOL, RAWFROMWRITEPOOL, Response,
+        ResponseChan, TOWRITEPOOL, addrs_changed, krb5_authentication,
+    },
+    same_cluster,
 };
 use crate::{
     channel::{self, Channel, K5CtxWrap},
@@ -60,18 +64,59 @@ atomic_id!(ConId);
 /// grows past it is dropped instead of cached, so the two must agree.
 const EVENT_CHUNK: usize = 10_000;
 
-static WRITE_EVENTS: LazyLock<Pool<Vec<WriteEvent>>> =
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PubKind {
+    Val,
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct PubKey {
+    pub(super) path: Path,
+    pub(super) kind: PubKind,
+}
+
+impl PubKey {
+    pub(super) fn from_write(msg: &ToWrite) -> Option<Self> {
+        match msg {
+            ToWrite::Publish(p)
+            | ToWrite::PublishWithFlags(p, _)
+            | ToWrite::Unpublish(p) => Some(Self { path: p.clone(), kind: PubKind::Val }),
+            ToWrite::PublishDefault(p)
+            | ToWrite::PublishDefaultWithFlags(p, _)
+            | ToWrite::UnpublishDefault(p) => {
+                Some(Self { path: p.clone(), kind: PubKind::Default })
+            }
+            ToWrite::Clear | ToWrite::Heartbeat => None,
+        }
+    }
+
+    pub(super) fn is_publish(msg: &ToWrite) -> bool {
+        matches!(
+            msg,
+            ToWrite::Publish(_)
+                | ToWrite::PublishWithFlags(_, _)
+                | ToWrite::PublishDefault(_)
+                | ToWrite::PublishDefaultWithFlags(_, _)
+        )
+    }
+}
+
+pub(super) static WRITE_EVENTS: LazyLock<Pool<Vec<WriteEvent>>> =
     LazyLock::new(|| Pool::new(64, EVENT_CHUNK));
-static OUTCOMES: LazyLock<Pool<Vec<(Path, Option<PublishError>)>>> =
+static OUTCOMES: LazyLock<Pool<Vec<(PubKey, Option<PublishError>)>>> =
+    LazyLock::new(|| Pool::new(64, 10_000));
+static REFERRED: LazyLock<Pool<Vec<(PubKey, u64, Referral)>>> =
     LazyLock::new(|| Pool::new(64, 10_000));
 
-type Batch = (
-    GPooled<Vec<(usize, ToWrite)>>,
-    oneshot::Sender<std::result::Result<Response<FromWrite>, ResolverErrors>>,
-);
+struct WriteBatch {
+    batch: GPooled<Vec<(usize, (u64, ToWrite))>>,
+    hops: usize,
+    reply: oneshot::Sender<std::result::Result<Response<FromWrite>, ResolverErrors>>,
+}
 
 struct ToCon {
-    batch: GPooled<Vec<(usize, ToWrite)>>,
+    batch: Arc<GPooled<Vec<(usize, (u64, ToWrite))>>>,
     replies: Mutex<Vec<oneshot::Sender<Response<FromWrite>>>>,
 }
 
@@ -87,7 +132,9 @@ pub(crate) struct WriteEvent {
 /// is the only place that knows the whole member set.
 enum ConEvent {
     /// this member answered for these paths; `None` means it accepted
-    Outcome(ConId, GPooled<Vec<(Path, Option<PublishError>)>>),
+    Outcome(ConId, GPooled<Vec<(PubKey, Option<PublishError>)>>),
+    /// this member referred these publishes to another cluster
+    Referred(ConId, GPooled<Vec<(PubKey, u64, Referral)>>),
     /// this member is not usable
     Down(ConId, PublishError),
     /// this member is connected and taking writes
@@ -105,17 +152,6 @@ enum Unavailable {
 /// `FromWrite::Error` is free form text, so anything unrecognised collapses to
 /// `ResolverError`. Log the text first or it is lost.
 fn refusal(addr: SocketAddr, path: &Path, reply: &FromWrite) -> Option<PublishError> {
-    // CR claude for claude: [bug/high] A referral in reply to a publish counts as
-    // success, so nobody follows it. A publisher whose own cluster is down when it first
-    // publishes loses the paths other clusters hold: the first send goes to the default
-    // cluster and fails, publish_loop logs "will retry" and does not, and republish later
-    // sends the path to our own cluster, which answers Referral. Existing publishers lose
-    // paths the same way when the parent restarts with a new child cluster. Tests:
-    // a_path_sent_while_our_cluster_was_down_reaches_its_own_cluster,
-    // a_value_published_before_our_resolver_started_can_be_subscribed_to,
-    // a_path_under_a_new_child_moves_to_it. Fix: take a referred path out of this
-    // cluster's published map and tell the publisher through WriteEvent, so publish_loop
-    // sends it again if it is still published. In 0.32.0. (rv-client-01)
     match reply {
         FromWrite::Published | FromWrite::Referral(_) => None,
         FromWrite::Denied => Some(PublishError::Denied),
@@ -149,9 +185,11 @@ macro_rules! wt {
 const HB: Duration = Duration::from_secs(TTL / 2);
 const LINGER: Duration = Duration::from_secs(TTL / 10);
 
+type PublishedMap = IndexMap<PubKey, (u64, ToWrite), BuildHasherDefault<AHasher>>;
+
 /// What every member of this referral's cluster should be holding for us.
 /// `write_mgr` is the only writer; connections only read it.
-type Published = Arc<RwLock<IndexMap<Path, ToWrite, BuildHasherDefault<AHasher>>>>;
+type Published = Arc<RwLock<PublishedMap>>;
 
 struct Connection {
     id: ConId,
@@ -159,18 +197,12 @@ struct Connection {
     resolver_addr: SocketAddr,
     resolver_auth: Auth,
     write_addr: SocketAddr,
-    // CR claude for claude: [bug/high] Keyed by path alone, so a value and a default
-    // publisher at one path share an entry: only the last one sent comes back after a
-    // resolver restart, and unpublishing either forgets both. Tests:
-    // a_value_and_a_default_at_one_path_both_come_back,
-    // a_value_at_a_defaults_base_does_not_replace_it. Fix: key by path and kind. In
-    // 0.32.0. (rv-client-06)
     published: Published,
     /// A `Clear` that failed to reach *this* member, to retry on reconnect.
     pending_clear: bool,
     /// Unpublishes that failed to reach *this* member. They are already gone
     /// from `published`, so nothing else would ever remove them there.
-    pending_unpublish: AHashMap<Path, ToWrite>,
+    pending_unpublish: AHashMap<PubKey, ToWrite>,
     secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
     security_context: Option<K5CtxWrap<ClientCtx>>,
     tls: Option<tls::CachedConnector>,
@@ -182,7 +214,7 @@ struct Connection {
     priority: PublisherPriority,
     events: mpsc::UnboundedSender<ConEvent>,
     /// what this member has refused, so that only changes are reported
-    refused: AHashMap<Path, PublishError>,
+    refused: AHashMap<PubKey, PublishError>,
     /// what we last told `write_mgr` about this member. `None` is usable.
     reported_down: Option<Unavailable>,
 }
@@ -195,29 +227,54 @@ impl Connection {
     /// is not that: it heard us and said no.
     fn note(
         &mut self,
-        outcomes: &mut GPooled<Vec<(Path, Option<PublishError>)>>,
-        path: &Path,
+        outcomes: &mut GPooled<Vec<(PubKey, Option<PublishError>)>>,
+        key: &PubKey,
         reply: &FromWrite,
     ) -> bool {
-        match refusal(self.resolver_addr, path, reply) {
+        match refusal(self.resolver_addr, &key.path, reply) {
             Some(e) => {
-                if self.refused.insert(path.clone(), e) != Some(e) {
-                    outcomes.push((path.clone(), Some(e)))
+                if self.refused.insert(key.clone(), e) != Some(e) {
+                    outcomes.push((key.clone(), Some(e)))
                 }
                 !matches!(e, PublishError::Denied | PublishError::InvalidPath)
             }
             None => {
-                if self.refused.remove(path).is_some() {
-                    outcomes.push((path.clone(), None))
+                if self.refused.remove(key).is_some() {
+                    outcomes.push((key.clone(), None))
                 }
                 false
             }
         }
     }
 
-    fn report(&self, outcomes: GPooled<Vec<(Path, Option<PublishError>)>>) {
+    fn record_publish_reply(
+        &mut self,
+        outcomes: &mut GPooled<Vec<(PubKey, Option<PublishError>)>>,
+        referred: &mut GPooled<Vec<(PubKey, u64, Referral)>>,
+        key: &PubKey,
+        seq: u64,
+        reply: &FromWrite,
+    ) -> bool {
+        if let FromWrite::Referral(r) = reply {
+            if self.refused.remove(key).is_some() {
+                outcomes.push((key.clone(), None));
+            }
+            referred.push((key.clone(), seq, Referral::from(r.clone())));
+            false
+        } else {
+            self.note(outcomes, key, reply)
+        }
+    }
+
+    fn report(&self, outcomes: GPooled<Vec<(PubKey, Option<PublishError>)>>) {
         if !outcomes.is_empty() {
             let _ = self.events.unbounded_send(ConEvent::Outcome(self.id, outcomes));
+        }
+    }
+
+    fn report_referred(&self, referred: GPooled<Vec<(PubKey, u64, Referral)>>) {
+        if !referred.is_empty() {
+            let _ = self.events.unbounded_send(ConEvent::Referred(self.id, referred));
         }
     }
 
@@ -263,12 +320,12 @@ impl Connection {
             nretry += 1;
         }
         // in send order, so each reply can be attributed
-        let mut sent: LPooled<Vec<Path>> = LPooled::take();
+        let mut sent: LPooled<Vec<(PubKey, u64)>> = LPooled::take();
         {
             let published = self.published.read();
-            for (path, msg) in published.iter() {
+            for (key, (seq, msg)) in published.iter() {
                 con.queue_send(msg)?;
-                sent.push(path.clone());
+                sent.push((key.clone(), *seq));
             }
         }
         let npub = sent.len();
@@ -306,19 +363,22 @@ impl Connection {
             self.pending_unpublish.clear();
         }
         let mut outcomes = OUTCOMES.take();
-        for path in sent.drain(..) {
+        let mut referred = REFERRED.take();
+        for (key, seq) in sent.drain(..) {
             let r: FromWrite = match con.receive().await {
                 Ok(r) => r,
                 Err(e) => {
                     self.report(outcomes);
+                    self.report_referred(referred);
                     return Err(e);
                 }
             };
-            if !self.note(&mut outcomes, &path, &r) {
+            if !self.record_publish_reply(&mut outcomes, &mut referred, &key, seq, &r) {
                 settled += 1
             }
         }
         self.report(outcomes);
+        self.report_referred(referred);
         self.degraded = settled != len;
         info!(
             "connected to resolver {:?} for write (settled {}) degraded: {}",
@@ -632,7 +692,7 @@ impl Connection {
             },
         };
         let timeout = max(HELLO_TO, Duration::from_micros(tx.batch.len() as u64 * 100));
-        for (_, m) in &*tx.batch {
+        for (_, (_, m)) in tx.batch.iter() {
             c.queue_send(m)?;
         }
         c.flush_timeout(timeout).await?;
@@ -641,30 +701,40 @@ impl Connection {
             time::timeout(timeout, c.receive_batch(&mut *rx_batch)).await??
         }
         let mut outcomes = OUTCOMES.take();
-        for ((_, tx), rx) in tx.batch.iter().zip(rx_batch.iter()) {
+        let mut referred = REFERRED.take();
+        for ((_, (seq, tx)), rx) in tx.batch.iter().zip(rx_batch.iter()) {
             match tx {
-                ToWrite::Publish(p)
-                | ToWrite::PublishDefault(p)
-                | ToWrite::PublishWithFlags(p, _)
-                | ToWrite::PublishDefaultWithFlags(p, _) => {
-                    if self.note(&mut outcomes, p, rx) {
+                ToWrite::Publish(_)
+                | ToWrite::PublishDefault(_)
+                | ToWrite::PublishWithFlags(_, _)
+                | ToWrite::PublishDefaultWithFlags(_, _) => {
+                    let key = PubKey::from_write(tx).unwrap();
+                    if self.record_publish_reply(
+                        &mut outcomes,
+                        &mut referred,
+                        &key,
+                        *seq,
+                        rx,
+                    ) {
                         self.degraded = true
                     }
                 }
-                ToWrite::Unpublish(p) | ToWrite::UnpublishDefault(p) => {
-                    if self.refused.remove(p).is_some() {
-                        outcomes.push((p.clone(), None))
+                ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
+                    let key = PubKey::from_write(tx).unwrap();
+                    if self.refused.remove(&key).is_some() {
+                        outcomes.push((key, None))
                     }
                 }
                 ToWrite::Clear => {
-                    for (p, _) in self.refused.drain() {
-                        outcomes.push((p, None))
+                    for (key, _) in self.refused.drain() {
+                        outcomes.push((key, None))
                     }
                 }
                 ToWrite::Heartbeat => (),
             }
         }
         self.report(outcomes);
+        self.report_referred(referred);
         let mut result = FROMWRITEPOOL.take();
         // not relevant for writes
         let publishers = PUBLISHERPOOL.take();
@@ -761,14 +831,15 @@ impl Connection {
                             t.degraded = true;
                             // removals are already gone from `published`, so
                             // only this connection remembers them
-                            for (_, tx) in batch.batch.iter() {
+                            for (_, (_, tx)) in batch.batch.iter() {
                                 match tx {
                                     ToWrite::Publish(_)
                                     | ToWrite::PublishDefault(_)
                                     | ToWrite::PublishWithFlags(_, _)
                                     | ToWrite::PublishDefaultWithFlags(_, _) => (),
-                                    ToWrite::Unpublish(p) | ToWrite::UnpublishDefault(p) => {
-                                        t.pending_unpublish.insert(p.clone(), tx.clone());
+                                    ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
+                                        let key = PubKey::from_write(tx).unwrap();
+                                        t.pending_unpublish.insert(key, tx.clone());
                                     }
                                     ToWrite::Clear => t.pending_clear = true,
                                     ToWrite::Heartbeat => (),
@@ -858,7 +929,7 @@ struct Aggregate {
     unavailable: AHashMap<ConId, Unavailable>,
     /// paths some member refused, and which members refused them. Empty in
     /// the healthy case.
-    refused: AHashMap<Path, AHashMap<ConId, PublishError>>,
+    refused: AHashMap<PubKey, AHashMap<ConId, PublishError>>,
     /// the global condition as of the last report. When this moves, every
     /// path's condition moves with it.
     last_global: PublishErrors,
@@ -868,17 +939,11 @@ struct Aggregate {
 }
 
 impl Aggregate {
-    /// What refused `path`, plus `NotPublished` if nobody who could have
+    /// What refused `key`, plus `NotPublished` if nobody who could have
     /// accepted it did.
-    fn refusals(&self, path: &Path, live: usize) -> PublishErrors {
-        // CR claude for claude: [bug/medium] When our own cluster goes down this reports
-        // NotPublished and ResolverUnreachable for paths another cluster holds, because a
-        // path answered with a Referral stays in the published map of the cluster that
-        // referred it. It is also sent again at every reconnect. Test:
-        // our_cluster_down_is_not_an_error_for_paths_elsewhere. Goes away with
-        // (rv-client-01). New since 0.32.0. (rv-client-03)
+    fn refusals(&self, key: &PubKey, live: usize) -> PublishErrors {
         let mut errors = PublishErrors::default();
-        let refused = match self.refused.get(path) {
+        let refused = match self.refused.get(key) {
             None => return errors,
             Some(r) => r,
         };
@@ -920,16 +985,27 @@ impl Aggregate {
         });
     }
 
-    /// Everything true of `path`: what refused it, and what is true of
-    /// everything.
-    fn condition(
+    /// Everything true of `path` across the kinds currently in `published`:
+    /// what refused them, and what is true of everything.
+    fn condition_for_path(
         &self,
+        published: &PublishedMap,
         path: &Path,
         live: usize,
         global: PublishErrors,
     ) -> PublishErrors {
-        let mut errors = self.refusals(path, live);
-        errors.insert(global.0);
+        let mut errors = PublishErrors::default();
+        let mut present = false;
+        for kind in [PubKind::Val, PubKind::Default] {
+            let key = PubKey { path: path.clone(), kind };
+            if published.contains_key(&key) {
+                present = true;
+                errors.insert(self.refusals(&key, live).0);
+            }
+        }
+        if present {
+            errors.insert(global.0);
+        }
         errors
     }
 
@@ -951,13 +1027,59 @@ impl Aggregate {
         batch.push(ev)
     }
 
+    /// Remove `key` from `published` and `refused`, recording an update in
+    /// `batch` if the reported condition for `key.path` changed.
+    fn remove_key_into(
+        &mut self,
+        published: &mut PublishedMap,
+        key: &PubKey,
+        live: usize,
+        global: PublishErrors,
+        batch: &mut GPooled<Vec<WriteEvent>>,
+    ) -> Option<(u64, ToWrite)> {
+        let before = self.condition_for_path(published, &key.path, live, global);
+        let removed = published.swap_remove(key);
+        self.refused.remove(key);
+        let after = self.condition_for_path(published, &key.path, live, global);
+        if after != before {
+            self.emit(batch, WriteEvent { path: key.path.clone(), errors: after })
+        }
+        removed
+    }
+
+    fn clear_published_into(
+        &mut self,
+        published: &mut PublishedMap,
+        seq: u64,
+        live: usize,
+        global: PublishErrors,
+        batch: &mut GPooled<Vec<WriteEvent>>,
+    ) {
+        let mut to_remove: LPooled<Vec<PubKey>> = LPooled::take();
+        for (k, (s, _)) in published.iter() {
+            if *s < seq {
+                to_remove.push(k.clone());
+            }
+        }
+        for key in to_remove.drain(..) {
+            self.remove_key_into(published, &key, live, global, batch);
+        }
+    }
+
     /// Say what every published path's condition is.
     fn emit_all(&mut self, live: usize, global: PublishErrors) {
         let mut batch = WRITE_EVENTS.take();
         let published = self.published.clone();
-        for path in published.read().keys() {
-            let errors = self.condition(path, live, global);
-            self.emit(&mut batch, WriteEvent { path: path.clone(), errors })
+        let published = published.read();
+        for key in published.keys() {
+            if key.kind == PubKind::Default
+                && published
+                    .contains_key(&PubKey { path: key.path.clone(), kind: PubKind::Val })
+            {
+                continue;
+            }
+            let errors = self.condition_for_path(&published, &key.path, live, global);
+            self.emit(&mut batch, WriteEvent { path: key.path.clone(), errors })
         }
         if batch.len() > 0 {
             self.send(batch)
@@ -967,10 +1089,22 @@ impl Aggregate {
     /// The condition of every refused path, to compare `settle` against.
     fn snapshot(&self, live: usize) -> LPooled<Vec<(Path, PublishErrors)>> {
         let global = self.global(live);
-        self.refused
-            .keys()
-            .map(|p| (p.clone(), self.condition(p, live, global)))
-            .collect()
+        let published = self.published.read();
+        let mut out: LPooled<Vec<(Path, PublishErrors)>> = LPooled::take();
+        for key in self.refused.keys() {
+            if key.kind == PubKind::Default
+                && self
+                    .refused
+                    .contains_key(&PubKey { path: key.path.clone(), kind: PubKind::Val })
+            {
+                continue;
+            }
+            out.push((
+                key.path.clone(),
+                self.condition_for_path(&published, &key.path, live, global),
+            ));
+        }
+        out
     }
 
     /// Report what changed since `before`, or every path if what changed was
@@ -982,9 +1116,11 @@ impl Aggregate {
             self.last_global = global;
             return self.emit_all(live, global);
         }
+        let published = self.published.clone();
+        let published = published.read();
         let mut batch = WRITE_EVENTS.take();
         for (path, was) in before.iter() {
-            let now = self.condition(path, live, global);
+            let now = self.condition_for_path(&published, path, live, global);
             if now != *was {
                 self.emit(&mut batch, WriteEvent { path: path.clone(), errors: now })
             }
@@ -996,9 +1132,11 @@ impl Aggregate {
     /// born into. Nothing else would tell them.
     fn note_published(&mut self, paths: &mut LPooled<Vec<Path>>, live: usize) {
         let global = self.global(live);
+        let published = self.published.clone();
+        let published = published.read();
         let mut batch = WRITE_EVENTS.take();
         for path in paths.drain(..) {
-            let errors = self.condition(&path, live, global);
+            let errors = self.condition_for_path(&published, &path, live, global);
             if !errors.is_empty() {
                 self.emit(&mut batch, WriteEvent { path, errors })
             }
@@ -1008,7 +1146,10 @@ impl Aggregate {
 
     fn handle(&mut self, ev: ConEvent, live: &[Live]) {
         let id = match &ev {
-            ConEvent::Up(id) | ConEvent::Down(id, _) | ConEvent::Outcome(id, _) => *id,
+            ConEvent::Up(id)
+            | ConEvent::Down(id, _)
+            | ConEvent::Outcome(id, _)
+            | ConEvent::Referred(id, _) => *id,
         };
         if !live.iter().any(|l| l.id == id) {
             return;
@@ -1030,43 +1171,67 @@ impl Aggregate {
                 let mut batch = WRITE_EVENTS.take();
                 let published = self.published.clone();
                 let published = published.read();
-                for (path, outcome) in outcomes.drain(..) {
+                for (key, outcome) in outcomes.drain(..) {
                     // an unpublished path has no condition, and keeping one
                     // would leave an entry nothing can clear
-                    if !published.contains_key(&path) {
-                        self.refused.remove(&path);
+                    if !published.contains_key(&key) {
+                        self.refused.remove(&key);
                         continue;
                     }
-                    let before = self.condition(&path, live, global);
+                    let before =
+                        self.condition_for_path(&published, &key.path, live, global);
                     match outcome {
                         Some(e) => {
                             self.refused
-                                .entry(path.clone())
+                                .entry(key.clone())
                                 .or_insert_with(AHashMap::default)
                                 .insert(id, e);
                         }
                         None => {
-                            if let Some(r) = self.refused.get_mut(&path) {
+                            if let Some(r) = self.refused.get_mut(&key) {
                                 r.remove(&id);
                                 if r.is_empty() {
-                                    self.refused.remove(&path);
+                                    self.refused.remove(&key);
                                 }
                             }
                         }
                     }
-                    let after = self.condition(&path, live, global);
+                    let after =
+                        self.condition_for_path(&published, &key.path, live, global);
                     if after != before {
-                        self.emit(&mut batch, WriteEvent { path, errors: after })
+                        self.emit(
+                            &mut batch,
+                            WriteEvent { path: key.path, errors: after },
+                        )
                     }
                 }
                 self.send(batch)
             }
+            ConEvent::Referred(_, _) => (),
         }
     }
 }
 
+fn broadcast_unpublish(
+    sender: &broadcast::Sender<Arc<ToCon>>,
+    handed_off: &[(PubKey, u64, ToWrite, Referral)],
+) {
+    let mut unpubs = TOWRITEPOOL.take();
+    for (idx, (key, seq, _, _)) in handed_off.iter().enumerate() {
+        let msg = match key.kind {
+            PubKind::Val => ToWrite::Unpublish(key.path.clone()),
+            PubKind::Default => ToWrite::UnpublishDefault(key.path.clone()),
+        };
+        unpubs.push((idx, (*seq, msg)));
+    }
+    let _ = sender.send(Arc::new(ToCon {
+        batch: Arc::new(unpubs),
+        replies: Mutex::new(Vec::new()),
+    }));
+}
+
 async fn write_mgr(
-    mut receiver: mpsc::UnboundedReceiver<Batch>,
+    mut receiver: mpsc::UnboundedReceiver<WriteBatch>,
     mut resolver: watch::Receiver<Arc<Referral>>,
     desired_auth: DesiredAuth,
     secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
@@ -1074,8 +1239,9 @@ async fn write_mgr(
     priority: PublisherPriority,
     tls: Option<tls::CachedConnector>,
     events: Option<mpsc::UnboundedSender<GPooled<Vec<WriteEvent>>>>,
+    published: Published,
+    rerouter: Option<Rerouter>,
 ) -> Result<()> {
-    let published: Published = Arc::new(RwLock::new(IndexMap::default()));
     let (sender, _) = broadcast::channel(100);
     let (con_events, mut con_events_rx) = mpsc::unbounded();
     let mut agg = Aggregate {
@@ -1105,7 +1271,7 @@ async fn write_mgr(
     let referral = resolver.borrow_and_update().clone();
     reconcile_now(&mut live, &mut agg, &referral);
     loop {
-        let (batch, reply) = select_biased! {
+        let WriteBatch { batch, hops, reply } = select_biased! {
             () = addrs_changed(&mut resolver).fuse() => {
                 let referral = resolver.borrow_and_update().clone();
                 let before = agg.snapshot(live.len());
@@ -1115,6 +1281,45 @@ async fn write_mgr(
             },
             ev = con_events_rx.next().fuse() => match ev {
                 None => break,
+                Some(ConEvent::Referred(id, mut referred)) => {
+                    if !live.iter().any(|l| l.id == id) {
+                        continue;
+                    }
+                    let source = resolver.borrow().clone();
+                    let mut to_reroute: LPooled<Vec<(PubKey, u64, ToWrite, Referral)>> =
+                        LPooled::take();
+                    let mut clear_events = WRITE_EVENTS.take();
+                    {
+                        let mut published = published.write();
+                        let global = agg.last_global;
+                        for (key, seq, r) in referred.drain(..) {
+                            if same_cluster(&r, &source) {
+                                continue;
+                            }
+                            if published.get(&key).is_some_and(|(s, _)| *s == seq) {
+                                if let Some((_, msg)) = agg.remove_key_into(
+                                    &mut published,
+                                    &key,
+                                    live.len(),
+                                    global,
+                                    &mut clear_events,
+                                ) {
+                                    to_reroute.push((key, seq, msg, r));
+                                }
+                            }
+                        }
+                    }
+                    agg.send(clear_events);
+                    if !to_reroute.is_empty() {
+                        if live.len() > 1 {
+                            broadcast_unpublish(&sender, &to_reroute);
+                        }
+                        if let Some(rerouter) = &rerouter {
+                            rerouter.reroute(&source, &mut to_reroute, 1);
+                        }
+                    }
+                    continue
+                }
                 Some(ev) => {
                     agg.handle(ev, &live);
                     continue
@@ -1128,28 +1333,49 @@ async fn write_mgr(
         // record what the publisher wants before broadcasting it: a
         // connection that misses this batch finds it here when it connects
         let mut fresh: LPooled<Vec<Path>> = LPooled::take();
+        let mut clear_events = WRITE_EVENTS.take();
         let note = !agg.last_global.is_empty();
         {
             let mut published = published.write();
-            for (_, m) in batch.iter() {
+            let global = agg.last_global;
+            for (_, (seq, m)) in batch.iter() {
                 match m {
                     ToWrite::Publish(p)
                     | ToWrite::PublishDefault(p)
                     | ToWrite::PublishWithFlags(p, _)
                     | ToWrite::PublishDefaultWithFlags(p, _) => {
-                        published.insert(p.clone(), m.clone());
-                        if note {
-                            fresh.push(p.clone())
+                        let key = PubKey::from_write(m).unwrap();
+                        if published.get(&key).map(|(s, _)| *seq >= *s).unwrap_or(true) {
+                            published.insert(key, (*seq, m.clone()));
+                            if note {
+                                fresh.push(p.clone())
+                            }
                         }
                     }
-                    ToWrite::Unpublish(p) | ToWrite::UnpublishDefault(p) => {
-                        published.swap_remove(p);
+                    ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
+                        let key = PubKey::from_write(m).unwrap();
+                        if published.get(&key).is_some_and(|(s, _)| *s < *seq) {
+                            agg.remove_key_into(
+                                &mut published,
+                                &key,
+                                live.len(),
+                                global,
+                                &mut clear_events,
+                            );
+                        }
                     }
-                    ToWrite::Clear => published.clear(),
+                    ToWrite::Clear => agg.clear_published_into(
+                        &mut published,
+                        *seq,
+                        live.len(),
+                        global,
+                        &mut clear_events,
+                    ),
                     ToWrite::Heartbeat => (),
                 }
             }
         }
+        agg.send(clear_events);
         agg.note_published(&mut fresh, live.len());
         let mut replies = vec![];
         let mut waiters = vec![];
@@ -1158,15 +1384,100 @@ async fn write_mgr(
             replies.push(tx);
             waiters.push(rx);
         }
-        let tx_batch = Arc::new(ToCon { batch, replies: Mutex::new(replies) });
+        let batch = Arc::new(batch);
+        let tx_batch =
+            Arc::new(ToCon { batch: batch.clone(), replies: Mutex::new(replies) });
         let _ = sender.send(tx_batch);
-        match select_ok(waiters).await {
+        let source = resolver.borrow().clone();
+        let mut merged: Option<Response<FromWrite>> = None;
+        let mut remaining = waiters;
+        let winner = loop {
+            match select_ok(remaining).await {
+                Err(e) => match merged {
+                    Some(rx) => break Ok(rx),
+                    None => break Err(e),
+                },
+                Ok((mut rx_batch, rest)) => {
+                    match &mut merged {
+                        None => merged = Some(rx_batch),
+                        Some(cur) => {
+                            for ((_, dst), (_, src)) in
+                                cur.1.iter_mut().zip(rx_batch.1.drain(..))
+                            {
+                                if matches!(
+                                    dst,
+                                    FromWrite::Referral(r) if same_cluster(r, &source)
+                                ) && !matches!(
+                                    &src,
+                                    FromWrite::Referral(r) if same_cluster(r, &source)
+                                ) {
+                                    *dst = src;
+                                }
+                            }
+                        }
+                    }
+                    let has_self_ref =
+                        merged.as_ref().unwrap().1.iter().any(|(_, rx)| {
+                            matches!(
+                                rx,
+                                FromWrite::Referral(r) if same_cluster(r, &source)
+                            )
+                        });
+                    if has_self_ref && !rest.is_empty() {
+                        remaining = rest;
+                        continue;
+                    }
+                    break Ok(merged.unwrap());
+                }
+            }
+        };
+        match winner {
             Err(e) => {
                 warn!("write_mgr: write failed on all writers {}", e);
                 let _ = reply.send(Err(ResolverError::Unreachable.into()));
             }
-            Ok((rx_batch, _)) => {
-                let _ = reply.send(Ok(rx_batch));
+            Ok(rx_batch) => {
+                let mut to_reroute: LPooled<Vec<(PubKey, u64, ToWrite, Referral)>> =
+                    LPooled::take();
+                let mut clear_events = WRITE_EVENTS.take();
+                {
+                    let mut published = published.write();
+                    let global = agg.last_global;
+                    for ((_, (seq, msg)), (_, rx)) in batch.iter().zip(rx_batch.1.iter())
+                    {
+                        if let FromWrite::Referral(r) = rx
+                            && PubKey::is_publish(msg)
+                            && !same_cluster(r, &source)
+                        {
+                            let key = PubKey::from_write(msg).unwrap();
+                            if published.get(&key).is_some_and(|(s, _)| *s == *seq) {
+                                agg.remove_key_into(
+                                    &mut published,
+                                    &key,
+                                    live.len(),
+                                    global,
+                                    &mut clear_events,
+                                );
+                                to_reroute.push((
+                                    key,
+                                    *seq,
+                                    msg.clone(),
+                                    Referral::from(r.clone()),
+                                ));
+                            }
+                        }
+                    }
+                }
+                agg.send(clear_events);
+                if !to_reroute.is_empty() && live.len() > 1 {
+                    broadcast_unpublish(&sender, &to_reroute);
+                }
+                if reply.send(Ok(rx_batch)).is_err()
+                    && !to_reroute.is_empty()
+                    && let Some(rerouter) = &rerouter
+                {
+                    rerouter.reroute(&source, &mut to_reroute, hops + 1);
+                }
             }
         }
     }
@@ -1174,7 +1485,10 @@ async fn write_mgr(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WriteClient(mpsc::UnboundedSender<Batch>);
+pub(crate) struct WriteClient {
+    tx: mpsc::UnboundedSender<WriteBatch>,
+    published: Published,
+}
 
 impl WriteClient {
     pub(crate) fn new(
@@ -1185,32 +1499,51 @@ impl WriteClient {
         secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
         tls: Option<tls::CachedConnector>,
         events: Option<mpsc::UnboundedSender<GPooled<Vec<WriteEvent>>>>,
+        rerouter: Option<Rerouter>,
     ) -> Self {
         let (to_tx, to_rx) = mpsc::unbounded();
-        task::spawn(async move {
-            let r = write_mgr(
-                to_rx,
-                resolver,
-                desired_auth,
-                secrets,
-                write_addr,
-                priority,
-                tls,
-                events,
-            )
-            .await;
-            info!("write manager exited {:?}", r);
+        let published: Published = Arc::new(RwLock::new(IndexMap::default()));
+        task::spawn({
+            let published = published.clone();
+            async move {
+                let r = write_mgr(
+                    to_rx,
+                    resolver,
+                    desired_auth,
+                    secrets,
+                    write_addr,
+                    priority,
+                    tls,
+                    events,
+                    published,
+                    rerouter,
+                )
+                .await;
+                info!("write manager exited {:?}", r);
+            }
         });
-        Self(to_tx)
+        Self { tx: to_tx, published }
     }
 
     pub(crate) fn send(
         &mut self,
-        batch: GPooled<Vec<(usize, ToWrite)>>,
+        batch: GPooled<Vec<(usize, (u64, ToWrite))>>,
+    ) -> ResponseChan<FromWrite> {
+        self.send_with_hops(batch, 0)
+    }
+
+    pub(crate) fn send_with_hops(
+        &mut self,
+        batch: GPooled<Vec<(usize, (u64, ToWrite))>>,
+        hops: usize,
     ) -> ResponseChan<FromWrite> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.0.unbounded_send((batch, tx));
+        let _ = self.tx.unbounded_send(WriteBatch { batch, hops, reply: tx });
         rx
+    }
+
+    pub(crate) fn has_published(&self, key: &PubKey, before_seq: u64) -> bool {
+        self.published.read().get(key).is_some_and(|(s, _)| *s < before_seq)
     }
 }
 
@@ -1232,7 +1565,10 @@ mod tests {
         fn new() -> Self {
             let path = Path::from("/test");
             let published: Published = Arc::new(RwLock::new(IndexMap::default()));
-            published.write().insert(path.clone(), ToWrite::Publish(path.clone()));
+            published.write().insert(
+                PubKey { path: path.clone(), kind: PubKind::Val },
+                (0, ToWrite::Publish(path.clone())),
+            );
             let (sender, _) = broadcast::channel(10);
             let (con_events, con_events_rx) = mpsc::unbounded();
             Self {
@@ -1283,13 +1619,20 @@ mod tests {
 
         fn outcome(&self, id: ConId, error: Option<PublishError>) -> ConEvent {
             let mut outcomes = OUTCOMES.take();
-            outcomes.push((self.path.clone(), error));
+            outcomes
+                .push((PubKey { path: self.path.clone(), kind: PubKind::Val }, error));
             ConEvent::Outcome(id, outcomes)
         }
 
         fn errors(&self) -> PublishErrors {
             let live = self.live.len();
-            self.agg.condition(&self.path, live, self.agg.global(live))
+            let published = self.agg.published.read();
+            self.agg.condition_for_path(
+                &published,
+                &self.path,
+                live,
+                self.agg.global(live),
+            )
         }
     }
 
@@ -1319,14 +1662,21 @@ mod tests {
                         cluster
                             .agg
                             .refused
-                            .entry(cluster.path.clone())
+                            .entry(PubKey {
+                                path: cluster.path.clone(),
+                                kind: PubKind::Val,
+                            })
                             .or_default()
                             .insert(*id, PublishError::Denied);
                     }
                     accepted |= outcome == 0;
                 }
-                let errors =
-                    cluster.agg.condition(&cluster.path, live, cluster.agg.global(live));
+                let errors = cluster.agg.condition_for_path(
+                    &cluster.agg.published.read(),
+                    &cluster.path,
+                    live,
+                    cluster.agg.global(live),
+                );
                 assert_eq!(errors.contains(PublishError::NotPublished), !accepted);
             }
         }
@@ -1458,11 +1808,10 @@ mod tests {
             let listener = TcpListener::bind(addr(0)).await?;
             let mut cluster = Cluster::new();
             let second = Path::from("/second");
-            cluster
-                .agg
-                .published
-                .write()
-                .insert(second.clone(), ToWrite::Publish(second));
+            cluster.agg.published.write().insert(
+                PubKey { path: second.clone(), kind: PubKind::Val },
+                (0, ToWrite::Publish(second)),
+            );
             cluster.reconcile(&[listener.local_addr()?]);
             let mut con = accept(&listener).await?;
             assert_eq!(
@@ -1480,5 +1829,42 @@ mod tests {
             Ok(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn val_and_default_errors_are_tracked_separately() {
+        let mut cluster = Cluster::new();
+        let val_key = PubKey { path: cluster.path.clone(), kind: PubKind::Val };
+        let def_key = PubKey { path: cluster.path.clone(), kind: PubKind::Default };
+        cluster
+            .agg
+            .published
+            .write()
+            .insert(def_key.clone(), (1, ToWrite::PublishDefault(cluster.path.clone())));
+        cluster.reconcile(&[addr(1)]);
+        let id = cluster.live[0].id;
+        cluster.handle(ConEvent::Up(id));
+        cluster.handle(cluster.outcome(id, Some(PublishError::Denied)));
+        assert!(cluster.errors().contains(PublishError::Denied));
+        assert!(cluster.errors().contains(PublishError::NotPublished));
+
+        let mut batch = WRITE_EVENTS.take();
+        {
+            let published_arc = cluster.agg.published.clone();
+            let mut published = published_arc.write();
+            let global = cluster.agg.last_global;
+            cluster.agg.remove_key_into(
+                &mut published,
+                &val_key,
+                cluster.live.len(),
+                global,
+                &mut batch,
+            );
+        }
+        assert!(cluster.agg.published.read().contains_key(&def_key));
+        assert!(cluster.errors().is_empty());
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].path, cluster.path);
+        assert!(batch[0].errors.is_empty());
     }
 }

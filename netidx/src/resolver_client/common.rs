@@ -29,7 +29,7 @@ pub(super) static RAWTOWRITEPOOL: LazyLock<Pool<Vec<ToWrite>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
 pub(super) static RAWFROMWRITEPOOL: LazyLock<Pool<Vec<FromWrite>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
-pub(super) static TOWRITEPOOL: LazyLock<Pool<Vec<(usize, ToWrite)>>> =
+pub(super) static TOWRITEPOOL: LazyLock<Pool<Vec<(usize, (u64, ToWrite))>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
 pub(super) static FROMWRITEPOOL: LazyLock<Pool<Vec<(usize, FromWrite)>>> =
     LazyLock::new(|| Pool::new(100, 10_000));

@@ -1247,6 +1247,184 @@ mod republish {
         .unwrap()
     }
 
+    /// The reader may pick the member that moved, which refers it to /eu.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_on_a_member_that_moved_finds_its_old_cluster() {
+        let _ = env_logger::try_init();
+        let (_servers, addrs) = a_member_moved_to_a_child().await;
+        let a = [p("/eu/a")];
+        let w = writer(&addrs[..1]);
+        w.publish(a.iter().cloned()).await.unwrap();
+        let mut failed = 0;
+        for _ in 0..20 {
+            if published(&reader_at("/eu", &addrs), &a).await.is_empty() {
+                failed += 1
+            }
+        }
+        assert_eq!(failed, 0, "{failed} of 20 readers did not find it");
+    }
+
+    /// root, two members of /eu, and /eu/sub, which /eu does not know of until
+    /// its members are restarted with the new config.
+    struct Domain {
+        ports: [u16; 4],
+        cfgs: [sfile::Config; 4],
+        eu_with_sub: sfile::Config,
+        sub_added: bool,
+        /// what is running, and whether it was started after `sub_added`
+        up: [Option<(Server, bool)>; 4],
+    }
+
+    impl Domain {
+        fn new() -> Self {
+            let ports = [free_port(), free_port(), free_port(), free_port()];
+            let [root, eu0, eu1, sub] = ports;
+            let eu_at = |path: &str| {
+                let mut r = child(path, eu0);
+                r.addrs.push((addr(eu1), sfile::RefAuth::Anonymous));
+                r
+            };
+            let eu =
+                |children| cfg_with(&[eu0, eu1], 120, Some(child("/eu", root)), children);
+            Domain {
+                ports,
+                cfgs: [
+                    cfg_with(&[root], 120, None, vec![eu_at("/eu")]),
+                    eu(vec![]),
+                    eu(vec![]),
+                    cfg_with(&[sub], 120, Some(eu_at("/eu/sub")), vec![]),
+                ],
+                eu_with_sub: eu(vec![child("/eu/sub", sub)]),
+                sub_added: false,
+                up: [None, None, None, None],
+            }
+        }
+
+        async fn start(&mut self, i: usize) {
+            let eu = i == 1 || i == 2;
+            let cfg =
+                if eu && self.sub_added { &self.eu_with_sub } else { &self.cfgs[i] };
+            let id = if i == 2 { 1 } else { 0 };
+            self.up[i] = Some((start(cfg.clone(), id).await, self.sub_added || !eu));
+        }
+
+        async fn start_all_with_sub(&mut self) {
+            self.sub_added = true;
+            for i in 0..self.up.len() {
+                if !matches!(self.up[i], Some((_, true))) {
+                    self.up[i] = None;
+                    self.start(i).await
+                }
+            }
+        }
+
+        fn writer(&self, base: usize, us: &str) -> ResolverWrite {
+            let [root, eu0, eu1, sub] = self.ports.map(addr);
+            match base {
+                0 => writer_at("/", &[root], us),
+                1 => writer_at("/eu", &[eu0, eu1], us),
+                _ => writer_at("/eu/sub", &[sub], us),
+            }
+        }
+    }
+
+    async fn random_restarts(seed: u64) -> std::result::Result<(), String> {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        const BASES: [&str; 3] = ["/t", "/eu", "/eu/sub"];
+        let mut rng = StdRng::seed_from_u64(seed);
+        let names: Vec<Path> = BASES
+            .iter()
+            .flat_map(|b| (0..4).map(move |i| p(&format!("{b}/{i}"))))
+            .collect();
+        let some = |rng: &mut StdRng| -> Vec<Path> {
+            let n = rng.random_range(1..5);
+            (0..n).map(|_| names[rng.random_range(0..names.len())].clone()).collect()
+        };
+        let long = Duration::from_secs(2);
+        let mut d = Domain::new();
+        for i in 0..4 {
+            if rng.random_range(0..4) > 0 {
+                d.start(i).await
+            }
+        }
+        let w = d.writer(rng.random_range(0..3), &format!("127.0.0.1:{}", seed + 1));
+        let mut want = BTreeSet::new();
+        let mut log = vec![];
+        for _ in 0..24 {
+            let i = rng.random_range(0..4);
+            match rng.random_range(0..12) {
+                0..=4 => {
+                    let paths = some(&mut rng);
+                    let give_up = if i == 0 { Duration::from_millis(3) } else { long };
+                    log.push(format!("publish {paths:?} for {give_up:?}"));
+                    want.extend(paths.iter().cloned());
+                    let _ = time::timeout(give_up, w.publish(paths)).await;
+                }
+                5 | 6 => {
+                    let paths = some(&mut rng);
+                    log.push(format!("unpublish {paths:?}"));
+                    want.retain(|p| !paths.contains(p));
+                    let _ = time::timeout(long, w.unpublish(paths)).await;
+                }
+                7 | 8 => {
+                    log.push(format!("stop {i}"));
+                    d.up[i] = None
+                }
+                9 | 10 if d.up[i].is_none() => {
+                    log.push(format!("start {i}"));
+                    d.start(i).await
+                }
+                9 | 10 => (),
+                _ if i < 2 => {
+                    log.push("add /eu/sub".into());
+                    d.sub_added = true
+                }
+                _ => time::sleep(Duration::from_millis(rng.random_range(1..80))).await,
+            }
+        }
+        d.start_all_with_sub().await;
+        // a reason to reconnect; the first may find the old connection dead
+        for i in 0..3 {
+            for b in BASES {
+                let path = p(&format!("{b}/again{i}"));
+                let _ = time::timeout(long, w.publish([path])).await;
+            }
+        }
+        let mut wrong = vec![];
+        for _ in 0..90 {
+            wrong.clear();
+            for port in d.ports {
+                let found = published(&reader(addr(port)), &names).await;
+                if found != want {
+                    let missing: Vec<_> = want.difference(&found).collect();
+                    let stale: Vec<_> = found.difference(&want).collect();
+                    wrong.push(format!("{port}: missing {missing:?} stale {stale:?}"))
+                }
+            }
+            if wrong.is_empty() {
+                return Ok(());
+            }
+            time::sleep(Duration::from_millis(500)).await
+        }
+        let (wrong, log) = (wrong.join("\n  "), log.join("\n  "));
+        Err(format!("seed {seed}, servers {:?}\n  {wrong}\n  {log}", d.ports))
+    }
+
+    /// Restart resolvers at random while a child cluster is added, and publish,
+    /// unpublish and give up on publishes at random. Then every server has to
+    /// find the paths that are still published, and no others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn random_restarts_lose_no_path_and_leave_none_behind() {
+        let _ = env_logger::try_init();
+        let runs = (0..20).map(|seed| tokio::spawn(random_restarts(seed)));
+        let failed: Vec<String> = futures::future::join_all(runs)
+            .await
+            .into_iter()
+            .filter_map(|r| r.unwrap().err())
+            .collect();
+        assert!(failed.is_empty(), "{} of 20 runs failed\n{}", failed.len(), failed[0]);
+    }
+
     /// `/us-east` sorts between `/us` and `/us/x`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_beside_a_longer_name_is_still_referred() {
@@ -1509,6 +1687,290 @@ mod republish {
             let r = subscriber.subscribe_nondurable_one(p(path), to).await;
             assert!(r.is_ok(), "{path}: {:?}", r.err());
         }
+    }
+
+    /// Unpublishing a path on a referred cluster reaches that cluster even
+    /// after its referral TTL expires while the default cluster is down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unpublish_reaches_a_referred_cluster_after_its_ttl_expires() {
+        let _ = env_logger::try_init();
+        let (root, eu) = (free_port(), free_port());
+        let root_srv = start(root_cfg_file(root, &[eu]), 0).await;
+        let _eu = start(cfg_with(&[eu], 120, Some(child("/eu", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        let paths = [p("/eu/x")];
+        w.publish(paths.iter().cloned()).await.unwrap();
+        let eu_r = reader(addr(eu));
+        converges_to("eu-before", &eu_r, &paths, &paths).await;
+        // root_cfg_file sets /eu's referral TTL to 1 s; let it expire and take root down.
+        time::sleep(Duration::from_secs(2)).await;
+        drop(root_srv);
+        let _ = w.unpublish(paths.iter().cloned()).await;
+        converges_to("eu-after", &eu_r, &paths, &[]).await;
+    }
+
+    /// A path published with flags before our cluster started moves across two
+    /// referral hops (/eu/west -> /eu -> root) and preserves its flags.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_referred_across_two_hops_keeps_its_flags() {
+        let _ = env_logger::try_init();
+        let (root, eu, west) = (free_port(), free_port(), free_port());
+        let _root = start(cfg_with(&[root], 120, None, vec![child("/eu", eu)]), 0).await;
+        let _eu = start(
+            cfg_with(&[eu], 120, Some(child("/eu", root)), vec![child("/eu/west", west)]),
+            0,
+        )
+        .await;
+        let w = writer_at("/eu/west", &[addr(west)], "127.0.0.1:1");
+        let flags = 0x5u32;
+        assert!(w.publish_with_flags([(p("/t/deep"), Some(flags))]).await.is_err());
+        let _west =
+            start(cfg_with(&[west], 120, Some(child("/eu/west", eu)), vec![]), 0).await;
+        w.publish([p("/eu/west/x")]).await.unwrap();
+        let r = reader(addr(root));
+        converges_to("root", &r, &[p("/t/deep")], &[p("/t/deep")]).await;
+        let (_, res) = r.resolve([p("/t/deep")]).await.unwrap();
+        assert_eq!(res[0].as_ref().unwrap().flags, flags);
+    }
+
+    /// When a path moves off a degraded cluster via referral onto a healthy one,
+    /// its error condition clears even while the original cluster stays degraded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_referred_path_clears_errors_from_a_degraded_cluster() {
+        use crate::publisher::{PublishError, PublishErrors};
+        use futures::StreamExt;
+        let _ = env_logger::try_init();
+        let (root, eu0, eu1) = (free_port(), free_port(), free_port());
+        let mut to_eu = child("/eu", eu0);
+        to_eu.addrs.push((addr(eu1), sfile::RefAuth::Anonymous));
+        let _root = start(cfg_with(&[root], 120, None, vec![to_eu]), 0).await;
+        let w = writer_at("/eu", &[addr(eu0), addr(eu1)], "127.0.0.1:1");
+        let mut events = w.events().unwrap();
+        assert!(w.publish([p("/t/early")]).await.is_err());
+        // Bring up only eu0 (leaving eu1 down, so /eu remains degraded).
+        let eu_cfg = cfg_with(&[eu0, eu1], 120, Some(child("/eu", root)), vec![]);
+        let _eu0 = start(eu_cfg, 0).await;
+        w.publish([p("/eu/local")]).await.unwrap();
+        converges_to("root", &reader(addr(root)), &[p("/t/early")], &[p("/t/early")])
+            .await;
+        let mut last: std::collections::HashMap<Path, PublishErrors> =
+            std::collections::HashMap::new();
+        while let Ok(Some(mut b)) =
+            time::timeout(Duration::from_secs(2), events.next()).await
+        {
+            for ev in b.drain(..) {
+                last.insert(ev.path, ev.errors);
+            }
+        }
+        assert_eq!(
+            last.get(&p("/t/early")).copied().unwrap_or_default(),
+            PublishErrors::default(),
+            "/t/early error should clear after moving to healthy root: {last:?}"
+        );
+        assert!(
+            last.get(&p("/eu/local"))
+                .copied()
+                .unwrap_or_default()
+                .contains(PublishError::ResolverUnreachable),
+            "/eu/local should still reflect eu1 being down: {last:?}"
+        );
+    }
+
+    /// eu1 has left /eu to serve /eu/sub. The addresses are what a client that
+    /// has not heard of it still lists for /eu.
+    async fn a_member_moved_to_a_child() -> ([Server; 3], [SocketAddr; 2]) {
+        let (root, eu0, eu1) = (free_port(), free_port(), free_port());
+        let r = start(cfg_with(&[root], 120, None, vec![child("/eu", eu0)]), 0).await;
+        let eu =
+            cfg_with(&[eu0], 120, Some(child("/eu", root)), vec![child("/eu/sub", eu1)]);
+        let e0 = start(eu, 0).await;
+        let sub = cfg_with(&[eu1], 120, Some(child("/eu/sub", eu0)), vec![]);
+        let e1 = start(sub, 0).await;
+        ([r, e0, e1], [addr(eu0), addr(eu1)])
+    }
+
+    fn reader_at(base: &str, addrs: &[SocketAddr]) -> ResolverRead {
+        let mut cfg = client_cfg(addrs);
+        cfg.base = p(base);
+        ResolverRead::new(cfg, DesiredAuth::Anonymous)
+    }
+
+    /// A reader asks one member, picked at random, so ask with many.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_follows_a_referral_to_a_member_it_still_lists() {
+        let _ = env_logger::try_init();
+        let (_servers, addrs) = a_member_moved_to_a_child().await;
+        let x = [p("/eu/sub/x")];
+        let w = writer(&addrs[1..]);
+        w.publish(x.iter().cloned()).await.unwrap();
+        let mut failed = 0;
+        for _ in 0..20 {
+            if published(&reader_at("/eu", &addrs), &x).await.is_empty() {
+                failed += 1
+            }
+        }
+        assert_eq!(failed, 0, "{failed} of 20 readers did not find it");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_matching_reaches_a_member_it_still_lists() {
+        let _ = env_logger::try_init();
+        let (_servers, addrs) = a_member_moved_to_a_child().await;
+        let paths = BTreeSet::from([p("/eu/a"), p("/eu/sub/x")]);
+        let w = writer(&addrs[..1]);
+        w.publish(paths.iter().cloned()).await.unwrap();
+        let all = crate::resolver_client::Glob::new(literal!("/eu/**")).unwrap();
+        let all = crate::resolver_client::GlobSet::new(true, iter::once(all)).unwrap();
+        let mut wrong = 0;
+        for _ in 0..20 {
+            let found = reader_at("/eu", &addrs).list_matching(&all).await;
+            let found: BTreeSet<Path> = found
+                .iter()
+                .flat_map(|batches| batches.iter())
+                .flat_map(|batch| batch.iter().cloned())
+                .collect();
+            if found != paths {
+                wrong += 1
+            }
+        }
+        assert_eq!(wrong, 0, "{wrong} of 20 lists were incomplete");
+    }
+
+    /// Each member holds one of the paths and refers the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_two_members_accept_between_them_is_not_an_error() {
+        let _ = env_logger::try_init();
+        let (_servers, addrs) = a_member_moved_to_a_child().await;
+        let w = writer_at("/eu", &addrs, "127.0.0.1:1");
+        let (a, x) = ([p("/eu/a")], [p("/eu/sub/x")]);
+        let r = w.publish(a.iter().chain(x.iter()).cloned()).await;
+        converges_to("eu0", &reader(addrs[0]), &a, &a).await;
+        converges_to("eu1", &reader(addrs[1]), &x, &x).await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// The root mounts the child at /a, and the child thinks it is at /a/z, so
+    /// they refer /a/p to each other until the child's config is fixed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_error_from_too_many_referrals_clears_once_the_path_is_published() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let bad = cfg_with(&[sub], 120, Some(child("/a/z", root)), vec![]);
+        let good = cfg_with(&[sub], 120, Some(child("/a", root)), vec![]);
+        let s = start(bad, 0).await;
+        let w = writer(&[addr(root)]);
+        let mut events = w.events().unwrap();
+        let path = [p("/a/p")];
+        assert!(w.publish(path.iter().cloned()).await.is_err());
+        let _root = start(cfg_with(&[root], 120, None, vec![child("/a", sub)]), 0).await;
+        w.publish([p("/t/x")]).await.unwrap();
+        time::sleep(Duration::from_secs(2)).await;
+        drop(s);
+        let _s = start(good, 0).await;
+        // the first may find the old connection dead
+        let _ = w.publish([p("/a/y")]).await;
+        w.publish(path.iter().cloned()).await.unwrap();
+        converges_to("sub", &reader(addr(sub)), &path, &path).await;
+        time::sleep(Duration::from_millis(500)).await;
+        let mut last = crate::publisher::PublishErrors::default();
+        while let Ok(mut batch) = events.try_recv() {
+            for ev in batch.drain(..).filter(|ev| ev.path == path[0]) {
+                last = ev.errors
+            }
+        }
+        assert!(last.is_empty(), "it is published, and we are told {last:?}");
+    }
+
+    /// One cluster of a batch is down; another path of it is referred.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_referral_is_followed_when_another_cluster_is_down() {
+        let _ = env_logger::try_init();
+        let (root, eu, us) = (free_port(), free_port(), free_port());
+        let children = vec![child("/eu", eu), child("/us", us)];
+        let _root = start(cfg_with(&[root], 120, None, children), 0).await;
+        let eu_srv =
+            start(cfg_with(&[eu], 120, Some(child("/eu", root)), vec![]), 0).await;
+        let _us = start(cfg_with(&[us], 120, Some(child("/us", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        w.publish([p("/eu/known")]).await.unwrap();
+        drop(eu_srv);
+        // the first may find the old connection dead
+        let _ = w.publish([p("/eu/a")]).await;
+        assert!(w.publish([p("/eu/b"), p("/us/x")]).await.is_err());
+        converges_to("us", &reader(addr(us)), &[p("/us/x")], &[p("/us/x")]).await;
+    }
+
+    /// The writer still lists eu1 as a member of /eu; it now serves /eu/sub.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_on_a_member_moved_to_a_child_survives_its_restart() {
+        let _ = env_logger::try_init();
+        let (eu0, eu1) = (free_port(), free_port());
+        let root = free_port();
+        let _e0 = start(
+            cfg_with(&[eu0], 120, Some(child("/eu", root)), vec![child("/eu/sub", eu1)]),
+            0,
+        )
+        .await;
+        let sub_cfg = cfg_with(&[eu1], 120, Some(child("/eu/sub", eu0)), vec![]);
+        let e1 = start(sub_cfg.clone(), 0).await;
+        let w = writer_at("/eu", &[addr(eu0), addr(eu1)], "127.0.0.1:1");
+        let x = [p("/eu/sub/x")];
+        w.publish(x.iter().cloned()).await.unwrap();
+        converges_to("before", &reader(addr(eu1)), &x, &x).await;
+        drop(e1);
+        let _e1 = start(sub_cfg, 0).await;
+        for i in 0..4 {
+            let _ = w.publish([p(&format!("/eu/sub/tick{i}"))]).await;
+            time::sleep(Duration::from_millis(300)).await;
+        }
+        converges_to("after", &reader(addr(eu1)), &x, &x).await;
+    }
+
+    /// Half way through a rolling restart that adds a child.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unpublish_reaches_a_member_that_still_holds_the_path() {
+        let _ = env_logger::try_init();
+        let (eu, sub, root) = ([free_port(), free_port()], free_port(), free_port());
+        let old = cfg_with(&eu, 120, Some(child("/eu", root)), vec![]);
+        let new =
+            cfg_with(&eu, 120, Some(child("/eu", root)), vec![child("/eu/sub", sub)]);
+        let e0 = start(old.clone(), 0).await;
+        let _e1 = start(old, 1).await;
+        let _sub =
+            start(cfg_with(&[sub], 120, Some(child("/eu/sub", eu[0])), vec![]), 0).await;
+        let w = writer_at("/eu", &[addr(eu[0]), addr(eu[1])], "127.0.0.1:1");
+        let x = [p("/eu/sub/x")];
+        w.publish(x.iter().cloned()).await.unwrap();
+        converges_to("e0", &reader(addr(eu[0])), &x, &x).await;
+        converges_to("e1", &reader(addr(eu[1])), &x, &x).await;
+        drop(e0);
+        let _e0 = start(new, 0).await;
+        for i in 0..4 {
+            let _ = w.publish([p(&format!("/eu/tick{i}"))]).await;
+            time::sleep(Duration::from_millis(300)).await;
+        }
+        w.unpublish(x.iter().cloned()).await.unwrap();
+        time::sleep(Duration::from_millis(500)).await;
+        converges_to("e1 after", &reader(addr(eu[1])), &x, &[]).await;
+    }
+
+    /// The caller gives up while it waits for a cluster that does not answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_publish_still_follows_its_referral() {
+        let _ = env_logger::try_init();
+        let (root, us) = (free_port(), free_port());
+        // accepts and says nothing
+        let deaf = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eu = deaf.local_addr().unwrap().port();
+        let children = vec![child("/eu", eu), child("/us", us)];
+        let _root = start(cfg_with(&[root], 120, None, children), 0).await;
+        let _us = start(cfg_with(&[us], 120, Some(child("/us", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        let short = Duration::from_secs(1);
+        let _ = time::timeout(short, w.publish([p("/eu/known")])).await;
+        let r = time::timeout(short, w.publish([p("/eu/b"), p("/us/x")])).await;
+        assert!(r.is_err());
+        converges_to("us", &reader(addr(us)), &[p("/us/x")], &[p("/us/x")]).await;
     }
 }
 

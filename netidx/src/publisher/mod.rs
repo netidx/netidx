@@ -2169,6 +2169,10 @@ async fn record_loop(
                 // a_dropped_value_has_no_errors, a_removed_alias_has_no_errors. Fix
                 // (tried): ignore paths we do not hold, and clear on removal. New since
                 // 0.32.0. (rv-pub-17)
+                // 2026-12-23 claude: Both tests pass with the fixes for (rv-client-01),
+                // (rv-client-03) and (rv-client-06), which are not committed yet: taking
+                // a path out of published now reports that its errors are gone. I did not
+                // check whether an error can still arrive another way.
                 for ev in batch.drain(..) {
                     pb.record_error(ev.path, ev.errors)
                 }
