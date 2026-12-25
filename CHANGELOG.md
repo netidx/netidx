@@ -1,5 +1,30 @@
 # Unreleased
 
+- Fixed: a parent referral (`"/"`) from a server further down the tree no
+  longer overwrites the client's own root (or caches `"/"` from non-default
+  servers) in the referral router for either `ResolverRead` or `ResolverWrite`.
+
+- Fixed: `ResolverWrite` now manages all desired publishes and per-member
+  resolver connections from a single `WriteMgr` (sharing one publish map per
+  target cluster and keying member connections by `SocketAddr` alone while
+  still replacing a connection on config auth changes) instead of splitting
+  state across per-cluster clients keyed by address overlap. Publishes that
+  hit a referral cycle or hop limit during a rolling restart now retry until
+  accepted; members that move down the tree or split out of a cluster no
+  longer collide with or disconnect sibling halves; paths under a child cluster
+  that is removed or merged into its parent migrate back when the referring
+  parent reconnects or the referral expires (even if the old child stays up);
+  cross-cluster unpublishes are batched per member; a down member's connect
+  retry backoff no longer stalls its queue or healthy siblings; and publishes
+  or unpublishes overtaken by `clear()` or a newer write no longer follow
+  referrals to another cluster.
+
+- Fixed: after a resolver returns a referral, the client now sends each
+  referred request directly to the cluster the referral names instead of
+  re-routing through the prefix cache, where a longer cached prefix (such as
+  the default cluster or a stale child referral) could override a parent
+  referral and loop until the referral limit.
+
 - Fixed: `ResolverWrite` now follows referrals returned on reconnect or when
   another cluster in the same batch fails or is cancelled, removes referred
   paths from the referring cluster's publish set (and clears its errors and

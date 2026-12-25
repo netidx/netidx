@@ -14,7 +14,6 @@ use crate::{
     protocol::resolver::{
         FromRead, FromWrite, Publisher, PublisherId, Referral, ToRead, ToWrite,
     },
-    publisher::{PublishError, PublishErrors},
     tls,
 };
 use ahash::{AHashMap, AHashSet};
@@ -22,16 +21,12 @@ use anyhow::{Error, Result};
 use arcstr::ArcStr;
 pub use common::DesiredAuth;
 use common::{
-    FROMREADPOOL, FROMWRITEPOOL, LISTPOOL, PATHPOOL, PUBLISHERPOOL, RAWFROMREADPOOL,
-    RAWFROMWRITEPOOL, RAWTOREADPOOL, RAWTOWRITEPOOL, RESOLVEDPOOL, ResponseChan,
-    TOREADPOOL, TOWRITEPOOL,
+    FROMREADPOOL, LISTPOOL, PATHPOOL, PUBLISHERPOOL, RAWFROMREADPOOL, RAWTOREADPOOL,
+    RAWTOWRITEPOOL, RESOLVEDPOOL, ResponseChan, TOREADPOOL,
 };
 use compact_str::format_compact;
 use enumflags2::{BitFlags, bitflags};
-use futures::{
-    channel::mpsc::{self, UnboundedReceiver, UnboundedSender},
-    future,
-};
+use futures::{channel::mpsc::UnboundedReceiver, future};
 use log::warn;
 use netidx_netproto::resolver::PublisherPriority;
 use parking_lot::{Mutex, RwLock};
@@ -50,17 +45,15 @@ use std::{
     error, fmt,
     future::Future,
     iter::IntoIterator,
-    marker::PhantomData,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
-    result,
-    sync::{Arc, Weak},
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
+use write_client::WriteClient;
 pub(crate) use write_client::WriteEvent;
-use write_client::{PubKey, WriteClient};
 
 const MAX_REFERRALS: usize = 128;
 
@@ -201,66 +194,28 @@ fn insert_publisher(table: &mut PublisherTable, publisher: Publisher) {
     table.insert(PublisherKey::from(&publisher), publisher);
 }
 
-trait ToPath {
-    fn path(&self) -> Option<&Path>;
-
-    fn as_publish(&self) -> Option<(PubKey, u64, ToWrite)> {
-        None
-    }
-}
-
-impl ToPath for ToRead {
-    fn path(&self) -> Option<&Path> {
-        match self {
-            ToRead::List(p) | ToRead::Table(p) | ToRead::Resolve(p) => Some(p),
-            ToRead::ListMatching(_) | ToRead::GetChangeNr(_) => None,
-        }
-    }
-}
-
-impl ToPath for ToWrite {
-    fn path(&self) -> Option<&Path> {
-        match self {
-            ToWrite::Clear | ToWrite::Heartbeat => None,
-            ToWrite::Publish(p)
-            | ToWrite::Unpublish(p)
-            | ToWrite::UnpublishDefault(p)
-            | ToWrite::PublishDefault(p)
-            | ToWrite::PublishWithFlags(p, _)
-            | ToWrite::PublishDefaultWithFlags(p, _) => Some(p),
-        }
-    }
-}
-
-impl ToPath for (u64, ToWrite) {
-    fn path(&self) -> Option<&Path> {
-        self.1.path()
-    }
-
-    fn as_publish(&self) -> Option<(PubKey, u64, ToWrite)> {
-        if PubKey::is_publish(&self.1) {
-            Some((PubKey::from_write(&self.1)?, self.0, self.1.clone()))
-        } else {
-            None
-        }
+fn read_path(msg: &ToRead) -> Option<&Path> {
+    match msg {
+        ToRead::List(p) | ToRead::Table(p) | ToRead::Resolve(p) => Some(p),
+        ToRead::ListMatching(_) | ToRead::GetChangeNr(_) => None,
     }
 }
 
 #[derive(Debug)]
-struct Router {
+pub(super) struct Router {
     cached: BTreeMap<Path, (Option<Instant>, Arc<Referral>)>,
 }
 
 impl Router {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Router { cached: BTreeMap::new() }
     }
 
-    fn lookup_path(
+    pub(super) fn lookup_path(
         &self,
         now: Instant,
         path: &Path,
-        gc: &mut LPooled<Vec<Path>>,
+        gc: &mut LPooled<Vec<(Path, Arc<Referral>)>>,
     ) -> Option<Arc<Referral>> {
         let mut r = self.cached.range::<str, (Bound<&str>, Bound<&str>)>((
             Unbounded,
@@ -275,228 +230,90 @@ impl Router {
                     } else if exp.is_none() || now < exp.unwrap() {
                         return Some(r.clone());
                     } else {
-                        gc.push(p.clone());
-                        return None;
+                        gc.push((p.clone(), r.clone()));
                     }
                 }
             }
         }
     }
 
-    fn route_indexed<T>(
+    pub(super) fn remove_expired(&mut self, gc: &[(Path, Arc<Referral>)]) {
+        for (p, _) in gc {
+            self.cached.remove(p.as_ref());
+        }
+    }
+
+    fn route_indexed(
         &mut self,
-        pool: &Pool<Vec<(usize, T)>>,
-        batch: &[(usize, T)],
-    ) -> LPooled<Vec<(Option<Arc<Referral>>, GPooled<Vec<(usize, T)>>)>>
-    where
-        T: ToPath + Clone + Send + Sync + 'static,
-    {
+        pool: &Pool<Vec<(usize, ToRead)>>,
+        batch: &[(usize, ToRead)],
+    ) -> LPooled<Vec<(Option<Arc<Referral>>, GPooled<Vec<(usize, ToRead)>>)>> {
         let now = Instant::now();
         let mut batches: LPooled<
-            AHashMap<Option<Arc<Referral>>, GPooled<Vec<(usize, T)>>>,
+            AHashMap<Option<Arc<Referral>>, GPooled<Vec<(usize, ToRead)>>>,
         > = LPooled::take();
-        let mut gc: LPooled<Vec<Path>> = LPooled::take();
+        let mut gc: LPooled<Vec<(Path, Arc<Referral>)>> = LPooled::take();
         for (id, v) in batch.iter() {
-            let target = match v.path() {
+            let target = match read_path(v) {
                 None => None,
                 Some(path) => self.lookup_path(now, path, &mut gc),
             };
             batches.entry(target).or_insert_with(|| pool.take()).push((*id, v.clone()));
         }
-        for p in gc.drain(..) {
-            self.cached.remove(p.as_ref());
-        }
+        self.remove_expired(&gc);
         batches.drain().collect()
     }
 
-    fn add_referral(&mut self, r: Arc<Referral>) -> Arc<Referral> {
+    pub(super) fn remove_path(&mut self, path: &Path) {
+        self.cached.remove(path.as_ref());
+    }
+
+    pub(super) fn live_entries(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = (&Path, &Arc<Referral>)> {
+        self.cached
+            .iter()
+            .filter(move |(_, (exp, _))| exp.is_none() || now < exp.unwrap())
+            .map(|(p, (_, r))| (p, r))
+    }
+
+    pub(super) fn set_default(&mut self, r: Arc<Referral>) {
+        self.cached.insert(r.path.clone(), (None, r));
+    }
+
+    pub(super) fn next_expiry(&self) -> Option<Instant> {
+        self.cached.values().filter_map(|(exp, _)| *exp).min()
+    }
+
+    pub(super) fn take_expired(
+        &mut self,
+        now: Instant,
+        out: &mut LPooled<Vec<(Path, Arc<Referral>)>>,
+    ) {
+        for (p, (exp, r)) in self.cached.iter() {
+            if exp.is_some_and(|e| e <= now) {
+                out.push((p.clone(), r.clone()));
+            }
+        }
+        for (p, _) in out.iter() {
+            self.cached.remove(p.as_ref());
+        }
+    }
+
+    pub(super) fn add_referral(
+        &mut self,
+        default_path: &Path,
+        from_default: bool,
+        r: Arc<Referral>,
+    ) -> Arc<Referral> {
+        if r.path == *default_path || (&*r.path == "/" && !from_default) {
+            return r;
+        }
         let exp = r.ttl.map(|ttl| Instant::now() + Duration::from_secs(ttl as u64));
         let key = r.path.clone();
         self.cached.insert(key, (exp, r.clone()));
         r
-    }
-
-    fn add_referral_checked(&mut self, default: &Arc<Referral>, r: Referral) {
-        if !same_cluster(&r, default) || r.path != default.path {
-            self.add_referral(Arc::new(r));
-        }
-    }
-}
-
-trait ToReferral: Sized {
-    fn referral(self) -> result::Result<Referral, Self>;
-}
-
-impl ToReferral for FromRead {
-    fn referral(self) -> result::Result<Referral, Self> {
-        match self {
-            FromRead::Referral(r) => Ok(r),
-            m => Err(m),
-        }
-    }
-}
-
-impl ToReferral for FromWrite {
-    fn referral(self) -> result::Result<Referral, Self> {
-        match self {
-            FromWrite::Referral(r) => Ok(r.into()),
-            m => Err(m),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct Rerouter(Weak<Mutex<ResolverWrapInner<WriteClient, (u64, ToWrite), FromWrite>>>);
-
-impl fmt::Debug for Rerouter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Rerouter")
-    }
-}
-
-impl Rerouter {
-    fn reroute(
-        &self,
-        source: &Referral,
-        entries: &mut LPooled<Vec<(PubKey, u64, ToWrite, Referral)>>,
-        hops: usize,
-    ) {
-        let Some(wrap) = self.0.upgrade() else { return };
-        let mut inner = wrap.lock();
-        if hops > MAX_REFERRALS {
-            warn!(
-                "dropping {} referred publishes after {MAX_REFERRALS} hops",
-                entries.len()
-            );
-            inner.record_hop_errors(entries.drain(..).map(|(key, seq, _, _)| (key, seq)));
-            return;
-        }
-        let default = inner.refresh_default();
-        let mut by_target: LPooled<
-            Vec<(Arc<Referral>, GPooled<Vec<(usize, (u64, ToWrite))>>)>,
-        > = LPooled::take();
-        for (key, seq, msg, r) in entries.drain(..) {
-            if inner.desired.get(&key) != Some(&seq) {
-                continue;
-            }
-            if same_cluster(&r, source) {
-                warn!("resolver referred {} back to its own cluster, dropping", key.path);
-                continue;
-            }
-            let batch = match by_target.iter_mut().find(|(t, _)| same_cluster(t, &r)) {
-                Some((t, batch)) => {
-                    if t.path != r.path {
-                        inner.router.add_referral_checked(&default, r);
-                    }
-                    batch
-                }
-                None => {
-                    let r = Arc::new(r);
-                    if !same_cluster(&r, &default) || r.path != default.path {
-                        inner.router.add_referral(r.clone());
-                    }
-                    let batch = inner.ti_pool.take();
-                    by_target.push((r, batch));
-                    &mut by_target.last_mut().unwrap().1
-                }
-            };
-            let idx = batch.len();
-            batch.push((idx, (seq, msg)));
-        }
-        for (r, batch) in by_target.drain(..) {
-            let _ = inner.get_server_con(&default, Some(r)).send_with_hops(batch, hops);
-        }
-    }
-}
-
-/// A referral that will never change. The channel is created, the value
-/// published, and the sender dropped: `borrow` keeps working forever and
-/// `changed` never fires, so a connection to a referral learned at runtime
-/// needs no special case.
-trait Connection<T, F>
-where
-    T: ToPath + Send + Sync + 'static,
-    F: ToReferral + Send + Sync + 'static,
-{
-    fn new(
-        resolver: watch::Receiver<Arc<Referral>>,
-        desired_auth: DesiredAuth,
-        writer_addr: SocketAddr,
-        priority: PublisherPriority,
-        secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
-        tls: Option<tls::CachedConnector>,
-        events: Option<UnboundedSender<GPooled<Vec<WriteEvent>>>>,
-        rerouter: Option<Rerouter>,
-    ) -> Self;
-    /// True if dropping the connection loses nothing. A write connection
-    /// holds what was published through it, so it is never dropped.
-    const STATELESS: bool;
-    /// `deadline` is the budget for the whole request, referrals included.
-    fn send(
-        &mut self,
-        deadline: Instant,
-        batch: GPooled<Vec<(usize, T)>>,
-    ) -> ResponseChan<F>;
-}
-
-impl Connection<ToRead, FromRead> for ReadClient {
-    const STATELESS: bool = true;
-
-    fn new(
-        resolver: watch::Receiver<Arc<Referral>>,
-        desired_auth: DesiredAuth,
-        _writer_addr: SocketAddr,
-        _priority: PublisherPriority,
-        _secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
-        tls: Option<tls::CachedConnector>,
-        _events: Option<UnboundedSender<GPooled<Vec<WriteEvent>>>>,
-        _rerouter: Option<Rerouter>,
-    ) -> Self {
-        ReadClient::new(resolver, desired_auth, tls)
-    }
-
-    fn send(
-        &mut self,
-        deadline: Instant,
-        batch: GPooled<Vec<(usize, ToRead)>>,
-    ) -> ResponseChan<FromRead> {
-        ReadClient::send(self, deadline, batch)
-    }
-}
-
-impl Connection<(u64, ToWrite), FromWrite> for WriteClient {
-    const STATELESS: bool = false;
-
-    fn new(
-        resolver: watch::Receiver<Arc<Referral>>,
-        desired_auth: DesiredAuth,
-        writer_addr: SocketAddr,
-        priority: PublisherPriority,
-        secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
-        tls: Option<tls::CachedConnector>,
-        events: Option<UnboundedSender<GPooled<Vec<WriteEvent>>>>,
-        rerouter: Option<Rerouter>,
-    ) -> Self {
-        WriteClient::new(
-            resolver,
-            desired_auth,
-            writer_addr,
-            priority,
-            secrets,
-            tls,
-            events,
-            rerouter,
-        )
-    }
-
-    /// The write side has no request budget; every step it takes is bounded
-    /// on its own.
-    fn send(
-        &mut self,
-        _deadline: Instant,
-        batch: GPooled<Vec<(usize, (u64, ToWrite))>>,
-    ) -> ResponseChan<FromWrite> {
-        WriteClient::send(self, batch)
     }
 }
 
@@ -509,151 +326,50 @@ fn same_cluster(a: &Referral, b: &Referral) -> bool {
 }
 
 #[derive(Debug)]
-struct ResolverWrapInner<C, T, F>
-where
-    T: Send + Sync + 'static,
-    F: Send + Sync + 'static,
-{
+struct ResolverReadInner {
     router: Router,
     desired_auth: DesiredAuth,
-    /// The local cluster, which can change under us as members are added and
-    /// removed. Its members come from the config, through this watch, so its
-    /// connection is kept apart from `referred`.
     default: watch::Receiver<Arc<Referral>>,
-    default_con: Option<C>,
-    /// The clusters referrals have led to, see `same_cluster`. When one names
-    /// other members its connection hears of it through the watch, so the
-    /// connection follows the cluster and keeps what it holds.
-    referred: Vec<(watch::Sender<Arc<Referral>>, C)>,
-    writer_addr: SocketAddr,
-    priority: PublisherPriority,
-    secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
+    default_con: Option<ReadClient>,
+    referred: Vec<(watch::Sender<Arc<Referral>>, ReadClient)>,
     tls: Option<tls::CachedConnector>,
-    /// where write connections report what the cluster is doing with our
-    /// paths, handed to every connection as it is created
-    events: Option<UnboundedSender<GPooled<Vec<WriteEvent>>>>,
-    rerouter: Option<Rerouter>,
-    next_seq: u64,
-    /// latest publish generation for each `(Path, PubKind)` that this writer
-    /// still wants published; guards background referral reroutes against
-    /// racing unpublishes, clears, or flag updates
-    desired: AHashMap<PubKey, u64>,
-    /// publishes for which a hop-limit `WriteEvent` was emitted; cleared on the
-    /// next publish, unpublish, or clear of the same key
-    hop_errors: AHashSet<PubKey>,
-    phantom: PhantomData<(T, F)>,
-    f_pool: Pool<Vec<F>>,
-    fi_pool: Pool<Vec<(usize, F)>>,
-    ti_pool: Pool<Vec<(usize, T)>>,
 }
 
-impl<C, T, F> ResolverWrapInner<C, T, F>
-where
-    C: Connection<T, F> + Clone + 'static,
-    T: ToPath + Clone + Send + Sync + 'static,
-    F: ToReferral + Clone + Send + Sync + 'static,
-{
-    /// Pick up an address change before routing anything. The router caches
-    /// the default referral by path, so a new one has to replace it there too
-    /// or batches would keep routing to the copy it already has.
+impl ResolverReadInner {
     fn refresh_default(&mut self) -> Arc<Referral> {
         if self.default.has_changed().unwrap_or(false) {
+            let old_path = self.default.borrow().path.clone();
             let referral = self.default.borrow_and_update().clone();
-            self.router.add_referral(referral.clone());
+            if old_path != referral.path {
+                self.router.remove_path(&old_path);
+            }
+            self.router.set_default(referral.clone());
             referral
         } else {
             self.default.borrow().clone()
         }
     }
 
-    fn record_hop_errors(&mut self, keys: impl IntoIterator<Item = (PubKey, u64)>) {
-        let mut batch = write_client::WRITE_EVENTS.take();
-        let mut errors = PublishErrors::default();
-        errors.insert(PublishError::ResolverError);
-        errors.insert(PublishError::NotPublished);
-        for (key, seq) in keys {
-            if self.desired.get(&key) == Some(&seq) && self.hop_errors.insert(key.clone())
-            {
-                batch.push(WriteEvent { path: key.path, errors });
-            }
-        }
-        if !batch.is_empty()
-            && let Some(events) = &self.events
-        {
-            let _ = events.unbounded_send(batch);
-        }
-    }
-
-    fn clear_hop_error(&mut self, key: &PubKey, batch: &mut GPooled<Vec<WriteEvent>>) {
-        if self.hop_errors.remove(key) {
-            let other = PubKey {
-                path: key.path.clone(),
-                kind: match key.kind {
-                    write_client::PubKind::Val => write_client::PubKind::Default,
-                    write_client::PubKind::Default => write_client::PubKind::Val,
-                },
-            };
-            if !self.hop_errors.contains(&other) {
-                batch.push(WriteEvent {
-                    path: key.path.clone(),
-                    errors: PublishErrors::default(),
-                });
-            }
-        }
-    }
-
-    fn clear_all_hop_errors(&mut self) {
-        if self.hop_errors.is_empty() {
-            return;
-        }
-        let mut batch = write_client::WRITE_EVENTS.take();
-        let mut seen: LPooled<AHashSet<Path>> = LPooled::take();
-        for key in self.hop_errors.drain() {
-            if seen.insert(key.path.clone()) {
-                batch.push(WriteEvent {
-                    path: key.path,
-                    errors: PublishErrors::default(),
-                });
-            }
-        }
-        if !batch.is_empty()
-            && let Some(events) = &self.events
-        {
-            let _ = events.unbounded_send(batch);
-        }
-    }
-
-    fn get_server_con(
+    fn send_to_server(
         &mut self,
+        deadline: Instant,
         default: &Arc<Referral>,
         server: Option<Arc<Referral>>,
-    ) -> &mut C {
+        batch: GPooled<Vec<(usize, ToRead)>>,
+    ) -> ResponseChan<FromRead> {
         let r = match server {
             None => None,
-            Some(r)
-                if Arc::ptr_eq(&r, default)
-                    || (!C::STATELESS && same_cluster(&r, default)) =>
-            {
-                None
-            }
+            Some(r) if Arc::ptr_eq(&r, default) => None,
             Some(r) => Some(r),
         };
-        match r {
-            None => {
-                if self.default_con.is_none() {
-                    self.default_con = Some(C::new(
-                        self.default.clone(),
-                        self.desired_auth.clone(),
-                        self.writer_addr,
-                        self.priority,
-                        self.secrets.clone(),
-                        self.tls.clone(),
-                        self.events.clone(),
-                        self.rerouter.clone(),
-                    ));
-                }
-                self.default_con.as_mut().unwrap()
-            }
+        let con = match r {
+            None => self.default_con.get_or_insert_with(|| {
+                ReadClient::new(
+                    self.default.clone(),
+                    self.desired_auth.clone(),
+                    self.tls.clone(),
+                )
+            }),
             Some(r) => {
                 let idx = match self
                     .referred
@@ -669,25 +385,13 @@ where
                     }
                     None => {
                         if self.referred.len() >= MAX_REFERRALS {
-                            if C::STATELESS {
-                                self.referred.clear()
-                            } else {
-                                warn!(
-                                    "a writer referred to more than {MAX_REFERRALS} clusters; \
-                                     is the resolver hierarchy misconfigured?"
-                                )
-                            }
+                            self.referred.clear()
                         }
                         let (referral, rx) = watch::channel(r);
-                        let con = C::new(
+                        let con = ReadClient::new(
                             rx,
                             self.desired_auth.clone(),
-                            self.writer_addr,
-                            self.priority,
-                            self.secrets.clone(),
                             self.tls.clone(),
-                            self.events.clone(),
-                            self.rerouter.clone(),
                         );
                         self.referred.push((referral, con));
                         self.referred.len() - 1
@@ -695,427 +399,8 @@ where
                 };
                 &mut self.referred[idx].1
             }
-        }
-    }
-
-    fn send_to_server(
-        &mut self,
-        deadline: Instant,
-        default: &Arc<Referral>,
-        server: Option<Arc<Referral>>,
-        batch: GPooled<Vec<(usize, T)>>,
-    ) -> ResponseChan<F> {
-        self.get_server_con(default, server).send(deadline, batch)
-    }
-}
-
-struct SendGuard<T: ToPath, F: ToReferral> {
-    rerouter: Option<Rerouter>,
-    hops: usize,
-    pending: LPooled<Vec<(usize, T)>>,
-    waiters: LPooled<Vec<(Arc<Referral>, Option<ResponseChan<F>>)>>,
-    referred: LPooled<Vec<(usize, Arc<Referral>, Referral)>>,
-}
-
-impl<T: ToPath, F: ToReferral> Drop for SendGuard<T, F> {
-    fn drop(&mut self) {
-        let Some(rerouter) = self.rerouter.take() else { return };
-        // Close every unfinished ResponseChan before draining: anything sent
-        // before close() is caught by try_recv() here, anything sent after sees
-        // Err in write_mgr and reroutes there.
-        for (source, slot) in self.waiters.drain(..) {
-            let Some(mut rx) = slot else { continue };
-            rx.close();
-            if let Ok(Some(Ok((_, mut replies)))) = rx.try_recv() {
-                for (id, reply) in replies.drain(..) {
-                    if let Ok(r) = reply.referral()
-                        && !same_cluster(&r, &source)
-                    {
-                        self.referred.push((id, source.clone(), r));
-                    }
-                }
-            }
-        }
-        if self.referred.is_empty() {
-            return;
-        }
-        let mut by_source: LPooled<
-            Vec<(Arc<Referral>, LPooled<Vec<(PubKey, u64, ToWrite, Referral)>>)>,
-        > = LPooled::take();
-        for (id, source, target) in self.referred.drain(..) {
-            let Ok(idx) = self.pending.binary_search_by_key(&id, |(i, _)| *i) else {
-                continue;
-            };
-            let item = &self.pending[idx].1;
-            let Some((key, seq, msg)) = item.as_publish() else { continue };
-            let list = match by_source.iter_mut().find(|(s, _)| same_cluster(s, &source))
-            {
-                Some((_, list)) => list,
-                None => {
-                    by_source.push((source, LPooled::take()));
-                    &mut by_source.last_mut().unwrap().1
-                }
-            };
-            list.push((key, seq, msg, target));
-        }
-        for (source, mut entries) in by_source.drain(..) {
-            rerouter.reroute(&source, &mut entries, self.hops + 1);
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ResolverWrap<C, T, F>(Arc<Mutex<ResolverWrapInner<C, T, F>>>)
-where
-    T: Send + Sync + 'static,
-    F: Send + Sync + 'static;
-
-impl<C, T, F> ResolverWrap<C, T, F>
-where
-    C: Connection<T, F> + Clone + 'static,
-    T: ToPath + Clone + Send + Sync + 'static,
-    F: ToReferral + Clone + Send + Sync + 'static,
-{
-    fn new(
-        default: Config,
-        desired_auth: DesiredAuth,
-        writer_addr: SocketAddr,
-        priority: PublisherPriority,
-        events: Option<UnboundedSender<GPooled<Vec<WriteEvent>>>>,
-        f_pool: Pool<Vec<F>>,
-        fi_pool: Pool<Vec<(usize, F)>>,
-        ti_pool: Pool<Vec<(usize, T)>>,
-    ) -> ResolverWrap<C, T, F> {
-        let secrets = Arc::new(RwLock::new(AHashMap::default()));
-        let tls = default.tls.clone().map(tls::CachedConnector::new);
-        let mut router = Router::new();
-        let referral: Arc<Referral> = Arc::new(default.clone().to_referral());
-        router.add_referral(referral.clone());
-        let (tx, rx) = watch::channel(referral);
-        // Dropped immediately for a config that has no origin, which leaves
-        // `rx` frozen on the value it was created with.
-        crate::config::watch::follow(&default, tx);
-        ResolverWrap(Arc::new(Mutex::new(ResolverWrapInner {
-            router,
-            desired_auth,
-            default: rx,
-            default_con: None,
-            referred: Vec::new(),
-            writer_addr,
-            priority,
-            secrets,
-            tls,
-            events,
-            rerouter: None,
-            next_seq: 0,
-            desired: AHashMap::default(),
-            hop_errors: AHashSet::default(),
-            f_pool,
-            fi_pool,
-            ti_pool,
-            phantom: PhantomData,
-        })))
-    }
-
-    fn secrets(&self) -> Arc<RwLock<AHashMap<SocketAddr, u128>>> {
-        Arc::clone(&self.0.lock().secrets)
-    }
-
-    /// Send `msg`, which names no path, to the default cluster and to every
-    /// cluster a referral has led this client to, and return each one's
-    /// replies.
-    async fn send_everywhere(&self, msg: T) -> Result<LPooled<Vec<F>>> {
-        let deadline = Instant::now() + MAX_REQUEST;
-        let mut waiters: LPooled<Vec<ResponseChan<F>>> = LPooled::take();
-        {
-            let mut guard = self.0.lock();
-            let inner = &mut *guard;
-            let default = inner.refresh_default();
-            let mut batch = inner.ti_pool.take();
-            batch.push((0, msg.clone()));
-            waiters.push(inner.send_to_server(deadline, &default, None, batch));
-            for (_, con) in inner.referred.iter_mut() {
-                let mut batch = inner.ti_pool.take();
-                batch.push((0, msg.clone()));
-                waiters.push(con.send(deadline, batch));
-            }
-        }
-        let mut replies: LPooled<Vec<F>> = LPooled::take();
-        for r in future::join_all(waiters.drain(..)).await {
-            let (_, mut r) = match r {
-                Err(_) => return Err(ResolverError::Unreachable.err()),
-                Ok(r) => r.map_err(Error::from)?,
-            };
-            replies.extend(r.drain(..).map(|(_, m)| m));
-        }
-        Ok(replies)
-    }
-
-    async fn send(
-        &self,
-        batch: &GPooled<Vec<T>>,
-    ) -> Result<(GPooled<PublisherTable>, GPooled<Vec<F>>)> {
-        let pending: LPooled<Vec<(usize, T)>> =
-            batch.iter().cloned().enumerate().collect();
-        self.send_indexed(pending).await
-    }
-
-    async fn send_indexed(
-        &self,
-        pending: LPooled<Vec<(usize, T)>>,
-    ) -> Result<(GPooled<PublisherTable>, GPooled<Vec<F>>)> {
-        // one budget for the walk, not one per hop
-        let deadline = Instant::now() + MAX_REQUEST;
-        let (mut finished, rerouter) = {
-            let inner = self.0.lock();
-            (inner.fi_pool.take(), inner.rerouter.clone())
         };
-        let mut guard = SendGuard {
-            rerouter,
-            hops: 0,
-            pending,
-            waiters: LPooled::take(),
-            referred: LPooled::take(),
-        };
-        let mut publishers: Option<GPooled<PublisherTable>> = None;
-        let mut first_err: Option<Error> = None;
-        loop {
-            {
-                let mut inner = self.0.lock();
-                let inner = &mut *inner;
-                let default = inner.refresh_default();
-                // CR claude for gemini: [bug/medium] After a referral the path is routed
-                // again by the cache, not sent where the referral says, and the entry for
-                // our own cluster wins if its path is longer. When a member has left /eu
-                // for a child and a reader's config still lists it in /eu, a reader that
-                // picks that member is referred to `/` for /eu/a, routes it to /eu, and
-                // asks the same member again until it reaches the referral limit. 7 to 12
-                // of 20 readers do not find the path. A writer is not affected, since it
-                // sends to every member. Not new: it is the same on 811bce7b, and in
-                // 0.32.0 from reading it. Test:
-                // a_reader_on_a_member_that_moved_finds_its_old_cluster. Fix (tried): for
-                // a reader, send each referred item to the cluster its referral names.
-                // (rv-client-26)
-                let mut routed =
-                    inner.router.route_indexed(&inner.ti_pool, &guard.pending);
-                for (r, batch) in routed.drain(..) {
-                    let source = match &r {
-                        None => default.clone(),
-                        Some(r)
-                            if Arc::ptr_eq(r, &default)
-                                || (!C::STATELESS && same_cluster(r, &default)) =>
-                        {
-                            default.clone()
-                        }
-                        Some(r) => r.clone(),
-                    };
-                    let chan = inner.send_to_server(deadline, &default, r, batch);
-                    guard.waiters.push((source, Some(chan)));
-                }
-            }
-            while let Some((idx, res)) = future::poll_fn(|cx| {
-                let mut any = false;
-                for (i, (_, slot)) in guard.waiters.iter_mut().enumerate() {
-                    if let Some(rx) = slot.as_mut() {
-                        any = true;
-                        if let Poll::Ready(r) = Pin::new(rx).poll(cx) {
-                            *slot = None;
-                            return Poll::Ready(Some((i, r)));
-                        }
-                    }
-                }
-                if any { Poll::Pending } else { Poll::Ready(None) }
-            })
-            .await
-            {
-                let source = guard.waiters[idx].0.clone();
-                // a task that gave up says why; one that died says nothing,
-                // and there is nothing to say about it but that it is gone
-                let (mut p, mut r) = match res {
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(ResolverError::Unreachable.err());
-                        }
-                        continue;
-                    }
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(Error::from(e));
-                        }
-                        continue;
-                    }
-                    Ok(Ok(v)) => v,
-                };
-                match publishers.as_mut() {
-                    None => publishers = Some(p),
-                    Some(publishers) => publishers.extend(p.drain()),
-                };
-                for (id, reply) in r.drain(..) {
-                    match reply.referral() {
-                        Err(m) => finished.push((id, m)),
-                        Ok(r) => {
-                            if !C::STATELESS && same_cluster(&r, &source) {
-                                if first_err.is_none() {
-                                    first_err = Some(ResolverError::Unreachable.err());
-                                }
-                                continue;
-                            }
-                            let mut inner = self.0.lock();
-                            if C::STATELESS {
-                                inner.router.add_referral(Arc::new(r.clone()));
-                            } else {
-                                let default = inner.default.borrow().clone();
-                                inner.router.add_referral_checked(&default, r.clone());
-                            }
-                            guard.referred.push((id, source.clone(), r));
-                        }
-                    }
-                }
-            }
-            guard.waiters.clear();
-            if guard.referred.is_empty() {
-                if let Some(e) = first_err {
-                    return Err(e);
-                }
-                finished.sort_by_key(|(id, _)| *id);
-                let mut res = self.0.lock().f_pool.take();
-                res.extend(finished.drain(..).map(|(_, m)| m));
-                let publishers = publishers.unwrap_or_else(|| PUBLISHERPOOL.take());
-                break Ok((publishers, res));
-            }
-            if C::STATELESS
-                && let Some(e) = first_err
-            {
-                return Err(e);
-            }
-            let mut referred_ids: LPooled<AHashSet<usize>> = LPooled::take();
-            for (id, _, _) in guard.referred.drain(..) {
-                referred_ids.insert(id);
-            }
-            guard.pending.retain(|(id, _)| referred_ids.contains(id));
-            guard.hops += 1;
-            if guard.hops > MAX_REFERRALS {
-                if !C::STATELESS {
-                    let mut inner = self.0.lock();
-                    inner.record_hop_errors(
-                        guard
-                            .pending
-                            .iter()
-                            .filter_map(|(_, item)| item.as_publish())
-                            .map(|(key, seq, _)| (key, seq)),
-                    );
-                }
-                return Err(ResolverError::ReferralLimit
-                    .err()
-                    .context(format_compact!("giving up after {MAX_REFERRALS}")));
-            }
-        }
-    }
-}
-
-impl ResolverWrap<WriteClient, (u64, ToWrite), FromWrite> {
-    fn prepare_write_batch(
-        &self,
-        batch: &GPooled<Vec<ToWrite>>,
-    ) -> LPooled<Vec<(usize, (u64, ToWrite))>> {
-        let mut inner = self.0.lock();
-        let mut indexed: LPooled<Vec<(usize, (u64, ToWrite))>> = LPooled::take();
-        let mut unpublishes: LPooled<Vec<(PubKey, u64, ToWrite)>> = LPooled::take();
-        let mut clear_hop_events = write_client::WRITE_EVENTS.take();
-        let had_hop_errors = !inner.hop_errors.is_empty();
-        for (idx, msg) in batch.iter().enumerate() {
-            inner.next_seq += 1;
-            let seq = inner.next_seq;
-            match msg {
-                ToWrite::Publish(_)
-                | ToWrite::PublishDefault(_)
-                | ToWrite::PublishWithFlags(_, _)
-                | ToWrite::PublishDefaultWithFlags(_, _) => {
-                    let key = PubKey::from_write(msg).unwrap();
-                    if had_hop_errors {
-                        inner.clear_hop_error(&key, &mut clear_hop_events);
-                    }
-                    inner.desired.insert(key, seq);
-                }
-                ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
-                    let key = PubKey::from_write(msg).unwrap();
-                    if had_hop_errors {
-                        inner.clear_hop_error(&key, &mut clear_hop_events);
-                    }
-                    inner.desired.remove(&key);
-                    if !inner.referred.is_empty() {
-                        unpublishes.push((key, seq, msg.clone()));
-                    }
-                }
-                ToWrite::Clear => {
-                    inner.desired.clear();
-                    inner.clear_all_hop_errors();
-                }
-                ToWrite::Heartbeat => (),
-            }
-            indexed.push((idx, (seq, msg.clone())));
-        }
-        if !clear_hop_events.is_empty()
-            && let Some(events) = &inner.events
-        {
-            let _ = events.unbounded_send(clear_hop_events);
-        }
-        if !unpublishes.is_empty() {
-            let default = inner.refresh_default();
-            let now = Instant::now();
-            let mut gc: LPooled<Vec<Path>> = LPooled::take();
-            let mut extra_default: Option<GPooled<Vec<(usize, (u64, ToWrite))>>> = None;
-            let mut extra_referred: LPooled<
-                Vec<(usize, GPooled<Vec<(usize, (u64, ToWrite))>>)>,
-            > = LPooled::take();
-            for (key, seq, msg) in unpublishes.drain(..) {
-                let target = inner.router.lookup_path(now, &key.path, &mut gc);
-                let is_default = match &target {
-                    None => true,
-                    Some(r) => Arc::ptr_eq(r, &default) || same_cluster(r, &default),
-                };
-                if !is_default
-                    && inner
-                        .default_con
-                        .as_ref()
-                        .is_some_and(|c| c.has_published(&key, seq))
-                {
-                    let b = extra_default.get_or_insert_with(|| inner.ti_pool.take());
-                    let i = b.len();
-                    b.push((i, (seq, msg.clone())));
-                }
-                for (r_idx, (r_tx, con)) in inner.referred.iter().enumerate() {
-                    let is_target = !is_default
-                        && target
-                            .as_ref()
-                            .is_some_and(|t| same_cluster(&r_tx.borrow(), t));
-                    if !is_target && con.has_published(&key, seq) {
-                        let b = match extra_referred.iter_mut().find(|(i, _)| *i == r_idx)
-                        {
-                            Some((_, b)) => b,
-                            None => {
-                                extra_referred.push((r_idx, inner.ti_pool.take()));
-                                &mut extra_referred.last_mut().unwrap().1
-                            }
-                        };
-                        let i = b.len();
-                        b.push((i, (seq, msg.clone())));
-                    }
-                }
-            }
-            for p in gc.drain(..) {
-                inner.router.cached.remove(p.as_ref());
-            }
-            if let Some(b) = extra_default
-                && let Some(con) = &mut inner.default_con
-            {
-                let _ = con.send_with_hops(b, 0);
-            }
-            for (r_idx, b) in extra_referred.drain(..) {
-                let _ = inner.referred[r_idx].1.send_with_hops(b, 0);
-            }
-        }
-        indexed
+        con.send(deadline, batch)
     }
 }
 
@@ -1145,20 +430,26 @@ impl ChangeTracker {
 /// paths, and query the namespace structure. Handles referrals and cluster
 /// topology automatically.
 #[derive(Debug, Clone)]
-pub struct ResolverRead(ResolverWrap<ReadClient, ToRead, FromRead>);
+pub struct ResolverRead(Arc<Mutex<ResolverReadInner>>);
 
 impl ResolverRead {
     pub fn new(default: Config, desired_auth: DesiredAuth) -> Self {
-        ResolverRead(ResolverWrap::new(
-            default,
+        let tls = default.tls.clone().map(tls::CachedConnector::new);
+        let mut router = Router::new();
+        let referral = Arc::new(default.clone().to_referral());
+        router.set_default(referral.clone());
+        let (tx, rx) = watch::channel(referral);
+        // Dropped immediately for a config that has no origin, which leaves
+        // `rx` frozen on the value it was created with.
+        crate::config::watch::follow(&default, tx);
+        ResolverRead(Arc::new(Mutex::new(ResolverReadInner {
+            router,
             desired_auth,
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0),
-            PublisherPriority::Normal,
-            None,
-            RAWFROMREADPOOL.clone(),
-            FROMREADPOOL.clone(),
-            TOREADPOOL.clone(),
-        ))
+            default: rx,
+            default_con: None,
+            referred: Vec::new(),
+            tls,
+        })))
     }
 
     /// Send the specified messages to the resolver and return answers in send order.
@@ -1166,7 +457,118 @@ impl ResolverRead {
         &self,
         batch: &GPooled<Vec<ToRead>>,
     ) -> Result<(GPooled<PublisherTable>, GPooled<Vec<FromRead>>)> {
-        self.0.send(batch).await
+        // one budget for the walk, not one per hop
+        let deadline = Instant::now() + MAX_REQUEST;
+        let mut pending: LPooled<Vec<(usize, ToRead)>> =
+            batch.iter().cloned().enumerate().collect();
+        let mut finished = FROMREADPOOL.take();
+        let mut waiters: LPooled<Vec<Option<(bool, ResponseChan<FromRead>)>>> =
+            LPooled::take();
+        let mut referred: LPooled<Vec<(usize, Arc<Referral>)>> = LPooled::take();
+        let mut next_targets: LPooled<Vec<Arc<Referral>>> = LPooled::take();
+        let mut publishers: Option<GPooled<PublisherTable>> = None;
+        let mut hops = 0;
+        loop {
+            {
+                let mut inner = self.0.lock();
+                let inner = &mut *inner;
+                let default = inner.refresh_default();
+                let mut routed = if next_targets.is_empty() {
+                    inner.router.route_indexed(&TOREADPOOL, &pending)
+                } else {
+                    let mut batches: LPooled<
+                        AHashMap<Arc<Referral>, GPooled<Vec<(usize, ToRead)>>>,
+                    > = LPooled::take();
+                    for ((id, item), target) in pending.iter().zip(next_targets.drain(..))
+                    {
+                        batches
+                            .entry(target)
+                            .or_insert_with(|| TOREADPOOL.take())
+                            .push((*id, item.clone()));
+                    }
+                    batches.drain().map(|(r, b)| (Some(r), b)).collect()
+                };
+                for (r, batch) in routed.drain(..) {
+                    let from_default =
+                        r.as_ref().is_none_or(|r| Arc::ptr_eq(r, &default));
+                    waiters.push(Some((
+                        from_default,
+                        inner.send_to_server(deadline, &default, r, batch),
+                    )));
+                }
+            }
+            while let Some((from_default, res)) = future::poll_fn(|cx| {
+                let mut any = false;
+                for slot in waiters.iter_mut() {
+                    if let Some((from_default, rx)) = slot.as_mut() {
+                        any = true;
+                        if let Poll::Ready(r) = Pin::new(rx).poll(cx) {
+                            let from_default = *from_default;
+                            *slot = None;
+                            return Poll::Ready(Some((from_default, r)));
+                        }
+                    }
+                }
+                if any { Poll::Pending } else { Poll::Ready(None) }
+            })
+            .await
+            {
+                // a task that gave up says why; one that died says nothing,
+                // and there is nothing to say about it but that it is gone
+                let (mut p, mut r) = match res {
+                    Err(_) => return Err(ResolverError::Unreachable.err()),
+                    Ok(Err(e)) => return Err(Error::from(e)),
+                    Ok(Ok(v)) => v,
+                };
+                match publishers.as_mut() {
+                    None => publishers = Some(p),
+                    Some(publishers) => publishers.extend(p.drain()),
+                };
+                let mut batch_refs: LPooled<Vec<Arc<Referral>>> = LPooled::take();
+                for (id, reply) in r.drain(..) {
+                    match reply {
+                        FromRead::Referral(r) => {
+                            let r = Arc::new(r);
+                            if !batch_refs.iter().any(|prev| *prev == r) {
+                                batch_refs.push(r.clone());
+                            }
+                            referred.push((id, r));
+                        }
+                        m => finished.push((id, m)),
+                    }
+                }
+                if !batch_refs.is_empty() {
+                    let mut inner = self.0.lock();
+                    let default_path = inner.default.borrow().path.clone();
+                    for r in batch_refs.drain(..) {
+                        inner.router.add_referral(&default_path, from_default, r);
+                    }
+                }
+            }
+            waiters.clear();
+            if referred.is_empty() {
+                finished.sort_by_key(|(id, _)| *id);
+                let mut res = RAWFROMREADPOOL.take();
+                res.extend(finished.drain(..).map(|(_, m)| m));
+                let publishers = publishers.unwrap_or_else(|| PUBLISHERPOOL.take());
+                break Ok((publishers, res));
+            }
+            referred.sort_unstable_by_key(|(id, _)| *id);
+            let mut next_pending: LPooled<Vec<(usize, ToRead)>> = LPooled::take();
+            for (id, target) in referred.drain(..) {
+                if let Ok(idx) = pending.binary_search_by_key(&id, |(i, _)| *i) {
+                    next_pending.push((id, pending[idx].1.clone()));
+                    next_targets.push(target);
+                }
+            }
+            pending = next_pending;
+            hops += 1;
+            if hops > MAX_REFERRALS {
+                return Err(ResolverError::ReferralLimit
+                    .err()
+                    .context(format_compact!("giving up after {MAX_REFERRALS}")));
+            }
+        }
     }
 
     /// Resolve the specified paths to publisher addresses.
@@ -1198,7 +600,7 @@ impl ResolverRead {
         }
         let mut out = RESOLVEDPOOL.take();
         out.extend(result.drain(..).zip(to.iter()).map(|(r, t)| {
-            let path = t.path().map(|p| &**p).unwrap_or("");
+            let path = read_path(t).map(|p| &**p).unwrap_or("");
             match r {
                 FromRead::Resolved(r) => Ok(r),
                 FromRead::Denied => Err(ResolverError::Denied.err()),
@@ -1234,7 +636,7 @@ impl ResolverRead {
             // which are only dropped when something under them is asked for, so a child
             // cluster that was removed can stay in list and table. Read, not tested. Fix:
             // skip the expired ones here, in list_matching and in table. (rv-client-12)
-            for p in (self.0).0.lock().router.cached.keys() {
+            for p in self.0.lock().router.cached.keys() {
                 if Path::is_immediate_parent(&path, p) {
                     if let Err(i) = from_server.binary_search(p) {
                         from_server.insert(i, p.clone())
@@ -1252,7 +654,7 @@ impl ResolverRead {
     ) -> Result<()> {
         // one budget for the walk, not one per hop
         let deadline = Instant::now() + MAX_REQUEST;
-        let mut pending: LPooled<Vec<Option<Arc<Referral>>>> = LPooled::take();
+        let mut pending: LPooled<Vec<Option<(bool, Arc<Referral>)>>> = LPooled::take();
         pending.push(None);
         // CR claude for claude: [bug/medium] Two referrals to one cluster are equal here
         // only if they list the same members in the same order with the same auth, so
@@ -1264,33 +666,43 @@ impl ResolverRead {
         while pending.len() > 0 {
             let mut waiters = Vec::new();
             {
-                let mut inner = self.0.0.lock();
+                let mut inner = self.0.lock();
                 let default = inner.refresh_default();
-                for referral in pending.drain(..) {
-                    let referral = referral.unwrap_or_else(|| default.clone());
+                for item in pending.drain(..) {
+                    let (from_default, referral) = match item {
+                        None => (true, default.clone()),
+                        Some((fd, r)) => (fd, r),
+                    };
                     if !done.contains(&referral) {
                         done.insert(referral.clone());
-                        let referral = inner.router.add_referral(referral);
+                        let is_default = Arc::ptr_eq(&referral, &default);
+                        let referral = if is_default {
+                            referral
+                        } else {
+                            inner.router.add_referral(
+                                &default.path,
+                                from_default,
+                                referral,
+                            )
+                        };
                         let mut to = TOREADPOOL.take();
                         to.push((0, message.clone()));
-                        waiters.push(inner.send_to_server(
-                            deadline,
-                            &default,
-                            Some(referral),
-                            to,
+                        waiters.push((
+                            is_default,
+                            inner.send_to_server(deadline, &default, Some(referral), to),
                         ));
                     }
                 }
             }
-            for r in future::join_all(waiters).await {
-                let (_, mut r) = match r {
+            for (is_default, fut) in waiters {
+                let (_, mut r) = match fut.await {
                     Err(_) => return Err(ResolverError::Unreachable.err()),
                     Ok(r) => r.map_err(Error::from)?,
                 };
                 for (_, reply) in r.drain(..) {
                     let mut referrals = process_reply(reply)?;
                     for r in referrals.drain(..) {
-                        pending.push(Some(Arc::new(r.into())));
+                        pending.push(Some((is_default, Arc::new(r.into()))));
                     }
                 }
             }
@@ -1324,7 +736,7 @@ impl ResolverRead {
         .await?;
         if !globset.published_only() {
             let mut refs = PATHPOOL.take();
-            for p in (self.0).0.lock().router.cached.keys() {
+            for p in self.0.lock().router.cached.keys() {
                 if globset.is_match(p) {
                     refs.push(p.clone());
                 }
@@ -1412,7 +824,7 @@ impl ResolverRead {
                 FromRead::Table(mut table) => {
                     let skip = Path::levels(&path) + 1;
                     table.rows.sort();
-                    for p in (self.0).0.lock().router.cached.keys() {
+                    for p in self.0.lock().router.cached.keys() {
                         if Path::is_immediate_parent(&path, p) {
                             if let Some(part) = Path::dirnames(p).skip(skip).next() {
                                 let part = Path::from(ArcStr::from(part));
@@ -1436,7 +848,7 @@ impl ResolverRead {
 /// default publishers. Handles authentication and referrals automatically.
 #[derive(Debug, Clone)]
 pub struct ResolverWrite {
-    inner: ResolverWrap<WriteClient, (u64, ToWrite), FromWrite>,
+    inner: WriteClient,
     /// taken once, by the publisher
     events: Arc<Mutex<Option<UnboundedReceiver<GPooled<Vec<WriteEvent>>>>>>,
 }
@@ -1470,18 +882,8 @@ impl ResolverWrite {
                 }
             },
         }
-        let (events_tx, events_rx) = mpsc::unbounded();
-        let inner = ResolverWrap::new(
-            default,
-            desired_auth,
-            writer_addr,
-            priority,
-            Some(events_tx),
-            RAWFROMWRITEPOOL.clone(),
-            FROMWRITEPOOL.clone(),
-            TOWRITEPOOL.clone(),
-        );
-        inner.0.lock().rerouter = Some(Rerouter(Arc::downgrade(&inner.0)));
+        let (inner, events_rx) =
+            WriteClient::new(default, desired_auth, writer_addr, priority);
         Ok(ResolverWrite { inner, events: Arc::new(Mutex::new(Some(events_rx))) })
     }
 
@@ -1499,9 +901,7 @@ impl ResolverWrite {
         &self,
         batch: &GPooled<Vec<ToWrite>>,
     ) -> Result<GPooled<Vec<FromWrite>>> {
-        let pending = self.inner.prepare_write_batch(batch);
-        let (_, r) = self.inner.send_indexed(pending).await?;
-        Ok(r)
+        self.inner.send(batch).await
     }
 
     async fn send_expect<V, F, I>(
@@ -1583,133 +983,10 @@ impl ResolverWrite {
 
     /// Clear all published paths from this publisher.
     pub async fn clear(&self) -> Result<()> {
-        let seq = {
-            let mut inner = self.inner.0.lock();
-            inner.next_seq += 1;
-            inner.desired.clear();
-            inner.clear_all_hop_errors();
-            inner.next_seq
-        };
-        for m in self.inner.send_everywhere((seq, ToWrite::Clear)).await?.drain(..) {
-            match m {
-                FromWrite::Unpublished => (),
-                m => bail!("unexpected response to clear command {:?}", m),
-            }
-        }
-        Ok(())
+        self.inner.clear().await
     }
 
     pub(crate) fn secrets(&self) -> Arc<RwLock<AHashMap<SocketAddr, u128>>> {
         self.inner.secrets()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        config::{DefaultAuthMech, file},
-        protocol::resolver::Auth,
-        resolver_client::write_client::{PubKey, PubKind},
-    };
-
-    fn test_config(addr: SocketAddr) -> Config {
-        let cfg = file::ConfigBuilder::default()
-            .addrs(vec![(addr, file::Auth::Anonymous)])
-            .default_auth(DefaultAuthMech::Anonymous)
-            .build()
-            .unwrap();
-        Config::from_file(cfg).unwrap()
-    }
-
-    fn test_referral(path: &str, port: u16) -> Referral {
-        Referral {
-            path: Path::from(path.to_string()),
-            ttl: Some(60),
-            addrs: GPooled::orphan(vec![(
-                SocketAddr::from(([127, 0, 0, 1], port)),
-                Auth::Anonymous,
-            )]),
-        }
-    }
-
-    #[tokio::test]
-    async fn reroute_ignores_stale_unpublished_self_and_over_hop_entries() {
-        let source_addr = SocketAddr::from(([127, 0, 0, 1], 19001));
-        let w = ResolverWrite::new(
-            test_config(source_addr),
-            DesiredAuth::Anonymous,
-            SocketAddr::from(([127, 0, 0, 1], 1)),
-            PublisherPriority::Normal,
-        )
-        .unwrap();
-        let mut events = w.events().unwrap();
-        let rerouter = w.inner.0.lock().rerouter.clone().unwrap();
-        let source = test_referral("/", 19001);
-        let target = test_referral("/other", 19002);
-
-        let p_gone = Path::from("/other/gone");
-        let p_stale = Path::from("/other/stale");
-        let p_self = Path::from("/other/self");
-        let p_hops = Path::from("/other/hops");
-        {
-            let mut inner = w.inner.0.lock();
-            inner.desired.insert(PubKey { path: p_stale.clone(), kind: PubKind::Val }, 2);
-            inner.desired.insert(PubKey { path: p_self.clone(), kind: PubKind::Val }, 3);
-            inner.desired.insert(PubKey { path: p_hops.clone(), kind: PubKind::Val }, 4);
-        }
-
-        let mut entries: LPooled<Vec<(PubKey, u64, ToWrite, Referral)>> = LPooled::take();
-        // unpublished: absent from desired
-        entries.push((
-            PubKey { path: p_gone.clone(), kind: PubKind::Val },
-            1,
-            ToWrite::Publish(p_gone),
-            target.clone(),
-        ));
-        // stale seq: desired is at seq 2, entry is at seq 1
-        entries.push((
-            PubKey { path: p_stale.clone(), kind: PubKind::Val },
-            1,
-            ToWrite::Publish(p_stale),
-            target.clone(),
-        ));
-        // self-referral: target shares member with source
-        entries.push((
-            PubKey { path: p_self.clone(), kind: PubKind::Val },
-            3,
-            ToWrite::Publish(p_self),
-            source.clone(),
-        ));
-        rerouter.reroute(&source, &mut entries, 1);
-        {
-            let inner = w.inner.0.lock();
-            assert!(
-                inner.default_con.is_none() && inner.referred.is_empty(),
-                "stale, unpublished, and self-referred entries must not open any cluster"
-            );
-        }
-
-        // over MAX_REFERRALS hops
-        let mut over: LPooled<Vec<(PubKey, u64, ToWrite, Referral)>> = LPooled::take();
-        over.push((
-            PubKey { path: p_hops.clone(), kind: PubKind::Val },
-            4,
-            ToWrite::Publish(p_hops.clone()),
-            target,
-        ));
-        rerouter.reroute(&source, &mut over, MAX_REFERRALS + 1);
-        {
-            let inner = w.inner.0.lock();
-            assert!(
-                inner.default_con.is_none() && inner.referred.is_empty(),
-                "entries past MAX_REFERRALS must be dropped"
-            );
-        }
-        let evs = events.try_recv().expect("hop limit must report a WriteEvent");
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].path, p_hops);
-        assert!(evs[0].errors.contains(PublishError::ResolverError));
-        assert!(evs[0].errors.contains(PublishError::NotPublished));
     }
 }

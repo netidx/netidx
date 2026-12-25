@@ -606,6 +606,8 @@ mod resolver {
 /// write connection has to be able to reconstruct the whole picture on
 /// reconnect. These tests pin that contract.
 mod republish {
+    mod hammer;
+
     use crate::{
         config::{
             Config as ClientConfig, DefaultAuthMech, file as cfile, watch::POLL_INTERVAL,
@@ -624,11 +626,18 @@ mod republish {
         collections::BTreeSet,
         iter,
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
         time::Duration,
     };
     use tokio::{
-        net::{TcpListener, TcpStream},
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{
+            TcpListener, TcpStream,
+            tcp::{OwnedReadHalf, OwnedWriteHalf},
+        },
         sync::watch,
         task, time,
     };
@@ -788,7 +797,7 @@ mod republish {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Link {
         Up,
         /// New connections are refused and live ones are killed, but the
@@ -798,6 +807,8 @@ mod republish {
         /// its handshake for a hello timeout instead of failing fast — long
         /// enough to fall behind everything else the publisher is doing.
         BlackHole,
+        /// `BlackHole`, and live connections stay open and carry nothing.
+        Frozen,
     }
 
     /// A pass-through TCP proxy in front of one member. Dropping a `Server`
@@ -807,6 +818,8 @@ mod republish {
     struct Proxy {
         addr: SocketAddr,
         link: watch::Sender<Link>,
+        /// how late everything arrives, in milliseconds
+        delay: Arc<AtomicU64>,
         /// Held by every forwarding task, so `set` can tell when they are all
         /// gone. Without this a test that cuts the link and immediately sends
         /// something can have it arrive anyway, through a connection that has
@@ -814,48 +827,96 @@ mod republish {
         forwarding: Arc<()>,
     }
 
+    async fn forward(
+        mut from: OwnedReadHalf,
+        mut to: OwnedWriteHalf,
+        mut link: watch::Receiver<Link>,
+        delay: &AtomicU64,
+    ) -> std::io::Result<()> {
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = from.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            let ms = delay.load(Ordering::Relaxed);
+            if ms > 0 {
+                time::sleep(Duration::from_millis(ms)).await
+            }
+            let Ok(state) = link.wait_for(|l| *l != Link::Frozen).await.map(|s| *s)
+            else {
+                return Ok(());
+            };
+            if state != Link::Up {
+                return Ok(());
+            }
+            to.write_all(&buf[..n]).await?
+        }
+    }
+
     impl Proxy {
         async fn new(target: SocketAddr) -> Proxy {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            Self::at(addr(free_port()), target).await
+        }
+
+        async fn at(at: SocketAddr, target: SocketAddr) -> Proxy {
+            let listener = TcpListener::bind(at).await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (tx, rx) = watch::channel(Link::Up);
             let forwarding = Arc::new(());
+            let delay = Arc::new(AtomicU64::new(0));
+            let late = delay.clone();
             // Weak, so the only strong references are the `Proxy` itself and
             // the tasks actually carrying traffic. Otherwise the accept loop's
             // own clone would keep the count above one forever.
             let token = Arc::downgrade(&forwarding);
             task::spawn(async move {
-                while let Ok((client, _)) = listener.accept().await {
+                let mut proxy = rx.clone();
+                loop {
+                    let client = tokio::select! {
+                        _ = proxy.wait_for(|_| false) => break,
+                        client = listener.accept() => client,
+                    };
+                    let Ok((client, _)) = client else { break };
                     let mut link = rx.clone();
                     let state = *link.borrow_and_update();
                     match state {
                         Link::Cut => (),
-                        Link::BlackHole => {
+                        Link::BlackHole | Link::Frozen => {
                             task::spawn(async move {
                                 let _client = client;
-                                let _ = link.wait_for(|l| *l != Link::BlackHole).await;
+                                let _ = link.wait_for(|l| *l != state).await;
                             });
                         }
                         Link::Up => {
                             let Some(token) = token.upgrade() else { break };
+                            let late = late.clone();
                             task::spawn(async move {
                                 let _token = token;
                                 let Ok(server) = TcpStream::connect(target).await else {
                                     return;
                                 };
-                                let (mut cr, mut cw) = client.into_split();
-                                let (mut sr, mut sw) = server.into_split();
+                                let (cr, cw) = client.into_split();
+                                let (sr, sw) = server.into_split();
+                                let dead = |l: &Link| match l {
+                                    Link::Up | Link::Frozen => false,
+                                    Link::Cut | Link::BlackHole => true,
+                                };
                                 tokio::select! {
-                                    _ = tokio::io::copy(&mut cr, &mut sw) => (),
-                                    _ = tokio::io::copy(&mut sr, &mut cw) => (),
-                                    _ = link.wait_for(|l| *l != Link::Up) => (),
+                                    _ = forward(cr, sw, link.clone(), &late) => (),
+                                    _ = forward(sr, cw, link.clone(), &late) => (),
+                                    _ = link.wait_for(dead) => (),
                                 }
                             });
                         }
                     }
                 }
             });
-            Proxy { addr, link: tx, forwarding }
+            Proxy { addr, link: tx, delay, forwarding }
+        }
+
+        fn delay(&self, ms: u64) {
+            self.delay.store(ms, Ordering::Relaxed)
         }
 
         /// Change the link state and, when that means "stop carrying traffic",
@@ -864,7 +925,7 @@ mod republish {
         /// waiting.
         async fn set(&self, link: Link) {
             self.link.send_replace(link);
-            if link != Link::Up {
+            if link == Link::Cut || link == Link::BlackHole {
                 while Arc::strong_count(&self.forwarding) > 1 {
                     time::sleep(Duration::from_millis(10)).await
                 }
@@ -1235,6 +1296,579 @@ mod republish {
         b.build().unwrap()
     }
 
+    /// `/` was [root, moved]; now `moved` serves /a/b, below a new cluster at /a.
+    /// The writer's config is from before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_below_a_member_that_moved_two_levels_down_is_published() {
+        let _ = env_logger::try_init();
+        let (root, a, moved) = (free_port(), free_port(), free_port());
+        let _servers = [
+            start(cfg_with(&[root], 120, None, vec![child("/a", a)]), 0).await,
+            start(
+                cfg_with(&[a], 120, Some(child("/a", root)), vec![child("/a/b", moved)]),
+                0,
+            )
+            .await,
+            start(cfg_with(&[moved], 120, Some(child("/a/b", a)), vec![]), 0).await,
+        ];
+        let path = [p("/a/b/0")];
+        let w = writer(&[addr(root), addr(moved)]);
+        w.publish(path.clone()).await.unwrap();
+        let r = reader(addr(moved));
+        converges_to("moved", &r, &path, &path).await;
+        let mut gone = 0;
+        for _ in 0..100 {
+            gone += published(&r, &path).await.is_empty() as usize;
+            time::sleep(Duration::from_millis(20)).await
+        }
+        assert_eq!(gone, 0, "it was gone {gone} of 100 times")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publish_overtaken_by_a_clear_is_not_followed_to_another_cluster() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let _servers = [
+            start(cfg_with(&[root], 120, None, vec![child("/sub", sub)]), 0).await,
+            start(cfg_with(&[sub], 120, Some(child("/sub", root)), vec![]), 0).await,
+        ];
+        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow.local_addr().unwrap();
+        task::spawn(async move {
+            while let Ok((mut client, _)) = slow.accept().await {
+                task::spawn(async move {
+                    time::sleep(Duration::from_millis(300)).await;
+                    let mut server = TcpStream::connect(addr(sub)).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut server).await
+                });
+            }
+        });
+        let path = [p("/t/x")];
+        let w = writer(&[slow_addr]);
+        let mut publish = Box::pin(w.publish(path.clone()));
+        assert!(futures::poll!(&mut publish).is_pending());
+        let (_, cleared) = futures::future::join(publish, w.clear()).await;
+        cleared.unwrap();
+        time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(published(&reader(addr(root)), &path).await, BTreeSet::new());
+    }
+
+    /// /sub is served by its own cluster and then, for good, by `/` again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paths_under_a_child_that_was_removed_go_back_to_its_parent() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let mut below = child("/sub", sub);
+        below.ttl = Some(1);
+        let mut above = child("/sub", root);
+        above.ttl = Some(1);
+        let with_child = start(cfg_with(&[root], 120, None, vec![below]), 0).await;
+        let child = start(cfg_with(&[sub], 120, Some(above), vec![]), 0).await;
+        let path = [p("/sub/x")];
+        let w = writer(&[addr(root)]);
+        w.publish(path.clone()).await.unwrap();
+        converges_to("the child", &reader(addr(sub)), &path, &path).await;
+        drop(with_child);
+        drop(child);
+        let _root = start(cfg_with(&[root], 120, None, vec![]), 0).await;
+        time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..3 {
+            let nudge = w.publish([p("/t/x"), p("/sub/y")]);
+            let _ = time::timeout(Duration::from_secs(1), nudge).await;
+        }
+        converges_to("root", &reader(addr(root)), &path, &path).await;
+    }
+
+    /// /d is split off `/`: the member that will serve it is restarted last, and
+    /// accepts a path under /d while it still serves `/`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_kept_by_a_member_that_then_leaves_follows_it() {
+        let _ = env_logger::try_init();
+        let (root, moved, sub) = (free_port(), free_port(), free_port());
+        let sub_with = |parent: sfile::Referral| {
+            start(cfg_with(&[sub], 120, Some(parent), vec![]), 0)
+        };
+        let mut both = child("/sub", root);
+        both.addrs.push((addr(moved), sfile::RefAuth::Anonymous));
+        both.ttl = Some(1);
+        let old_sub = sub_with(both).await;
+        let old_moved =
+            start(cfg_with(&[root, moved], 120, None, vec![child("/sub", sub)]), 1).await;
+        let children = vec![child("/sub", sub), child("/d", moved)];
+        let _root = start(cfg_with(&[root], 120, None, children), 0).await;
+        let path = [p("/d/x")];
+        let w = writer(&[addr(sub)]);
+        w.publish(path.clone()).await.unwrap();
+        converges_to("before", &reader(addr(moved)), &path, &path).await;
+        let nudge = || async {
+            for _ in 0..3 {
+                let nudge = w.publish([p("/t/x"), p("/d/y")]);
+                let _ = time::timeout(Duration::from_secs(1), nudge).await;
+            }
+        };
+        drop(old_sub);
+        let _sub = sub_with(child("/sub", root)).await;
+        time::sleep(Duration::from_secs(1)).await;
+        nudge().await;
+        drop(old_moved);
+        let _moved =
+            start(cfg_with(&[moved], 120, Some(child("/d", root)), vec![]), 0).await;
+        nudge().await;
+        converges_to("after", &reader(addr(moved)), &path, &path).await;
+    }
+
+    /// The parent is restarted before the child that is to serve /a/b, so for a
+    /// while each refers /a/b/x to the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_referred_in_circles_during_a_restart_is_published_after_it() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let _root =
+            start(cfg_with(&[root], 120, None, vec![child("/a/b", sub)]), 0).await;
+        let old =
+            start(cfg_with(&[sub], 120, Some(child("/a/b/c", root)), vec![]), 0).await;
+        let path = [p("/a/b/x")];
+        let w = writer(&[addr(root)]);
+        let _ = time::timeout(Duration::from_secs(5), w.publish(path.clone())).await;
+        drop(old);
+        let _sub =
+            start(cfg_with(&[sub], 120, Some(child("/a/b", root)), vec![]), 0).await;
+        for _ in 0..3 {
+            let nudge = w.publish([p("/t/x"), p("/a/b/y")]);
+            let _ = time::timeout(Duration::from_secs(1), nudge).await;
+        }
+        converges_to("the child", &reader(addr(sub)), &path, &path).await;
+    }
+
+    /// 8 clusters, each with a member that is down and one that restarts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_that_is_down_does_not_hold_up_the_others() {
+        let _ = env_logger::try_init();
+        let late = futures::future::join_all((0..8).map(|_| async {
+            let (down, up) = (free_port(), free_port());
+            let cfg = || cfg_with(&[down, up], 120, None, vec![]);
+            let server = start(cfg(), 1).await;
+            let path = [p("/a")];
+            let w = writer(&[addr(down), addr(up)]);
+            w.publish(path.clone()).await.unwrap();
+            drop(server);
+            let _server = start(cfg(), 1).await;
+            let r = reader(addr(up));
+            let back = async {
+                while published(&r, &path).await.is_empty() {
+                    let nudge = w.publish([p("/b")]);
+                    let _ = time::timeout(Duration::from_millis(500), nudge).await;
+                }
+            };
+            time::timeout(Duration::from_secs(4), back).await.is_err()
+        }))
+        .await;
+        let late = late.iter().filter(|l| **l).count();
+        assert_eq!(late, 0, "{late} of 8 were not published again within 4 s");
+    }
+
+    async fn poke(w: &ResolverWrite) {
+        for _ in 0..3 {
+            let _ = time::timeout(Duration::from_secs(1), w.publish([p("/t/x")])).await;
+        }
+    }
+
+    /// More paths than a connection's queue has room for go to a new child.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_paths_that_move_at_once_all_leave_the_old_member() {
+        let _ = env_logger::try_init();
+        let (moving, staying, sub) = (free_port(), free_port(), free_port());
+        let both = [moving, staying];
+        let old = start_member(&both, 120, 0).await;
+        let _staying = start_member(&both, 120, 1).await;
+        let w = writer(&[addr(moving), addr(staying)]);
+        let paths = (0..300).map(|i| p(&format!("/s/{i}"))).collect::<Vec<_>>();
+        w.publish(paths.iter().cloned().chain([p("/keep")])).await.unwrap();
+        converges_to("before", &reader(addr(staying)), &paths, &paths).await;
+        drop(old);
+        let _sub =
+            start(cfg_with(&[sub], 120, Some(child("/s", moving)), vec![]), 0).await;
+        let _moving = start(cfg_with(&both, 120, None, vec![child("/s", sub)]), 0).await;
+        poke(&w).await;
+        converges_to("the child", &reader(addr(sub)), &paths, &paths).await;
+        converges_to("the old member", &reader(addr(staying)), &paths, &[]).await;
+    }
+
+    fn child_for_a_second(path: &str, port: u16) -> sfile::Referral {
+        sfile::Referral { ttl: Some(1), ..child(path, port) }
+    }
+
+    /// The parent serves /a itself again, and the old child is still up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_child_that_still_runs_gives_its_paths_back() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let children = vec![child_for_a_second("/a", sub)];
+        let old = start(cfg_with(&[root], 120, None, children), 0).await;
+        let _sub = start(cfg_with(&[sub], 120, Some(child("/a", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        let path = [p("/a/x")];
+        w.publish(path.clone()).await.unwrap();
+        drop(old);
+        let _root = start_member(&[root], 120, 0).await;
+        time::sleep(Duration::from_secs(2)).await;
+        poke(&w).await;
+        converges_to("root", &reader(addr(root)), &path, &path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_joins_its_parent_shares_its_paths() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let children = vec![child_for_a_second("/a", sub)];
+        let old_root = start(cfg_with(&[root], 120, None, children), 0).await;
+        let old_sub =
+            start(cfg_with(&[sub], 120, Some(child("/a", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        let path = [p("/a/x")];
+        w.publish(path.clone()).await.unwrap();
+        drop((old_root, old_sub));
+        let _root = start_member(&[root, sub], 120, 0).await;
+        let _sub = start_member(&[root, sub], 120, 1).await;
+        time::sleep(Duration::from_secs(2)).await;
+        poke(&w).await;
+        converges_to("root", &reader(addr(root)), &path, &path).await;
+    }
+
+    /// The client's config and a referral give one server a different auth.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_known_by_two_names_keeps_its_paths() {
+        let _ = env_logger::try_init();
+        let lost = futures::future::join_all((0..8).map(|_| async {
+            let (root, sub) = (free_port(), free_port());
+            let mut mount = child("/a", sub);
+            mount.addrs = vec![(addr(sub), sfile::RefAuth::Local("/none".into()))];
+            let _root = start(cfg_with(&[root], 120, None, vec![mount]), 0).await;
+            let _sub =
+                start(cfg_with(&[sub], 120, Some(child("/a", root)), vec![]), 0).await;
+            let w = writer(&[addr(root), addr(sub)]);
+            let path = [p("/a/x")];
+            for _ in 0..3 {
+                let publish = w.publish(path.clone());
+                let _ = time::timeout(Duration::from_secs(1), publish).await;
+            }
+            time::sleep(Duration::from_secs(2)).await;
+            published(&reader(addr(sub)), &path).await.is_empty()
+        }))
+        .await;
+        let lost = lost.iter().filter(|l| **l).count();
+        assert_eq!(lost, 0, "{lost} of 8 are not listed");
+    }
+
+    async fn fastest(mut f: impl AsyncFnMut() -> Duration) -> Duration {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            best = best.min(f().await)
+        }
+        best
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publishing_to_a_child_takes_time_in_proportion() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let _root = start(cfg_with(&[root], 120, None, vec![child("/a", sub)]), 0).await;
+        let _sub = start(cfg_with(&[sub], 120, Some(child("/a", root)), vec![]), 0).await;
+        let time_of = |n: usize| {
+            fastest(async move || {
+                let w = writer(&[addr(root)]);
+                let paths = (0..n).map(|i| p(&format!("/a/{i}"))).collect::<Vec<_>>();
+                let start = time::Instant::now();
+                w.publish(paths).await.unwrap();
+                start.elapsed()
+            })
+        };
+        let (few, many) = (time_of(1_000).await, time_of(8_000).await);
+        assert!(many < few * 24, "1000 paths took {few:?}, 8000 took {many:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publish_does_not_cost_more_the_more_is_published() {
+        let _ = env_logger::try_init();
+        let port = free_port();
+        let _s = start_member(&[port], 120, 0).await;
+        let w = writer(&[addr(port)]);
+        let a_hundred = || {
+            fastest(async || {
+                let start = time::Instant::now();
+                for i in 0..100 {
+                    w.publish([p(&format!("/one/{i}"))]).await.unwrap()
+                }
+                start.elapsed()
+            })
+        };
+        let few = a_hundred().await;
+        w.publish((0..100_000).map(|i| p(&format!("/held/{i}")))).await.unwrap();
+        let many = a_hundred().await;
+        assert!(many < few * 4, "took {few:?}, and {many:?} with 100000 published");
+    }
+
+    /// root, /a below it, and a server below /a that serves only /a/b/c, though
+    /// /a sends all of /a/b to it. It refers the rest to its parent, as `/`.
+    async fn a_server_that_refers_back_up() -> ([Server; 3], SocketAddr) {
+        let (root, mid, leaf) = (free_port(), free_port(), free_port());
+        let root_cfg = cfg_with(&[root], 120, None, vec![child("/a", mid)]);
+        let mid_cfg =
+            cfg_with(&[mid], 120, Some(child("/a", root)), vec![child("/a/b", leaf)]);
+        let leaf_cfg = cfg_with(&[leaf], 120, Some(child("/a/b/c", mid)), vec![]);
+        let servers =
+            [start(root_cfg, 0).await, start(mid_cfg, 0).await, start(leaf_cfg, 0).await];
+        (servers, addr(root))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_referral_to_a_parent_does_not_replace_a_writers_root() {
+        let _ = env_logger::try_init();
+        let ([_root, mid, _leaf], root) = a_server_that_refers_back_up().await;
+        let w = writer(&[root]);
+        let _ = time::timeout(Duration::from_secs(2), w.publish([p("/a/b/x")])).await;
+        drop(mid);
+        let path = [p("/t/y")];
+        let _ = time::timeout(Duration::from_secs(5), w.publish(path.clone())).await;
+        converges_to("root", &reader(root), &path, &path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_referral_to_a_parent_does_not_replace_a_readers_root() {
+        let _ = env_logger::try_init();
+        let ([_root, mid, _leaf], root) = a_server_that_refers_back_up().await;
+        let path = [p("/t/y")];
+        writer(&[root]).publish(path.clone()).await.unwrap();
+        let r = reader(root);
+        let _ = time::timeout(Duration::from_secs(2), r.resolve([p("/a/b/x")])).await;
+        drop(mid);
+        converges_to("the reader", &r, &path, &path).await;
+    }
+
+    /// /a is gone, and /a/b, which it served, has a cluster of its own. The old
+    /// servers of /a still run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_replaced_by_one_below_it_hands_its_paths_on() {
+        let _ = env_logger::try_init();
+        let (root, old, new) = (free_port(), free_port(), free_port());
+        let children = vec![child_for_a_second("/a", old)];
+        let before = start(cfg_with(&[root], 120, None, children), 0).await;
+        let _old = start(cfg_with(&[old], 120, Some(child("/a", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        let paths = [p("/a/b/0"), p("/a/b/1"), p("/a/c")];
+        w.publish(paths.clone()).await.unwrap();
+        drop(before);
+        let _new =
+            start(cfg_with(&[new], 120, Some(child("/a/b", root)), vec![]), 0).await;
+        let children = vec![child("/a/b", new)];
+        let _root = start(cfg_with(&[root], 120, None, children), 0).await;
+        time::sleep(Duration::from_secs(2)).await;
+        poke(&w).await;
+        let r = reader(addr(root));
+        converges_to("root", &r, &paths, &paths).await;
+        w.unpublish([paths[0].clone()]).await.unwrap();
+        converges_to("root", &r, &paths, &paths[1..]).await;
+    }
+
+    /// Nothing is published under /a for a moment before it is removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_child_that_was_empty_once_gives_its_paths_back() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let before = start(cfg_with(&[root], 120, None, vec![child("/a", sub)]), 0).await;
+        let _sub = start(cfg_with(&[sub], 120, Some(child("/a", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        w.publish([p("/a/x")]).await.unwrap();
+        w.unpublish([p("/a/x")]).await.unwrap();
+        let path = [p("/a/y")];
+        w.publish(path.clone()).await.unwrap();
+        drop(before);
+        let _root = start_member(&[root], 120, 0).await;
+        poke(&w).await;
+        converges_to("root", &reader(addr(root)), &path, &path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_child_that_grew_gives_its_paths_back() {
+        let _ = env_logger::try_init();
+        let (root, a, b) = (free_port(), free_port(), free_port());
+        let of = |ports: &[u16]| sfile::Referral {
+            addrs: ports.iter().map(|p| (addr(*p), sfile::RefAuth::Anonymous)).collect(),
+            ..child("/a", a)
+        };
+        let root_with = |children| start(cfg_with(&[root], 120, None, children), 0);
+        let up = || Some(child("/a", root));
+        let one = root_with(vec![of(&[a])]).await;
+        let _a = start(cfg_with(&[a, b], 120, up(), vec![]), 0).await;
+        let _b = start(cfg_with(&[a, b], 120, up(), vec![]), 1).await;
+        let w = writer(&[addr(root)]);
+        let path = [p("/a/x")];
+        w.publish(path.clone()).await.unwrap();
+        drop(one);
+        let two = root_with(vec![of(&[a, b])]).await;
+        poke(&w).await;
+        converges_to("b", &reader(addr(b)), &path, &path).await;
+        drop(two);
+        let _root = root_with(vec![]).await;
+        poke(&w).await;
+        converges_to("root", &reader(addr(root)), &path, &path).await;
+    }
+
+    /// The parent is asked whether it serves the path itself again, and the path is
+    /// unpublished before it answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_unpublished_while_its_parent_is_asked_for_it_is_gone() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let before = start(cfg_with(&[root], 120, None, vec![child("/a", sub)]), 0).await;
+        let _sub = start(cfg_with(&[sub], 120, Some(child("/a", root)), vec![]), 0).await;
+        let proxy = Proxy::new(addr(root)).await;
+        let w = writer(&[proxy.addr]);
+        let paths = [p("/a/0"), p("/a/1"), p("/a/2")];
+        w.publish(paths.clone()).await.unwrap();
+        drop(before);
+        proxy.delay(400);
+        let _root = start_member(&[root], 120, 0).await;
+        let r = reader(addr(root));
+        let poked = async {
+            loop {
+                let _ =
+                    time::timeout(Duration::from_secs(5), w.publish([p("/t/x")])).await;
+                time::sleep(Duration::from_millis(100)).await
+            }
+        };
+        let asked = async {
+            loop {
+                let have = published(&r, &paths).await;
+                if let Some(path) = have.into_iter().next() {
+                    break path;
+                }
+                time::sleep(Duration::from_millis(10)).await
+            }
+        };
+        let asked = tokio::select! {
+            path = asked => path,
+            () = poked => unreachable!(),
+            () = time::sleep(Duration::from_secs(30)) => panic!("root was never asked"),
+        };
+        w.unpublish([asked.clone()]).await.unwrap();
+        proxy.delay(0);
+        let want: Vec<_> = paths.iter().filter(|p| **p != asked).cloned().collect();
+        converges_to("root", &r, &paths, &want).await;
+    }
+
+    /// The parent's config had the wrong tls name for the child, and is corrected.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_whose_tls_name_is_corrected_is_published_to() {
+        use crate::{
+            publisher::{BindCfg, PublisherBuilder},
+            resolver_server::config::PMap,
+        };
+        use arcstr::{ArcStr, literal};
+        use std::collections::HashMap;
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let cfg = |port, parent: Option<sfile::Referral>, children| {
+            let m = sfile::MemberServerBuilder::default()
+                .auth(sfile::Auth::Tls {
+                    name: literal!("resolver.example.com"),
+                    trusted: literal!("../cfg/tls/ca/certificate"),
+                    certificate: literal!("../cfg/tls/resolver/certificate"),
+                    private_key: literal!("../cfg/tls/resolver/private.key"),
+                })
+                .addr(addr(port))
+                .bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .id_map_command(literal!("../cfg/tls/id"))
+                .build()
+                .unwrap();
+            let perms =
+                HashMap::from_iter([(ArcStr::from("user"), ArcStr::from("swlpd"))]);
+            let mut b = sfile::ConfigBuilder::default();
+            let at = parent.as_ref().map(|p| p.path.clone()).unwrap_or(literal!("/"));
+            b.member_servers(vec![m])
+                .children(children)
+                .perms(PMap(HashMap::from_iter([(at, perms)])));
+            if let Some(parent) = parent {
+                b.parent(parent);
+            }
+            b.build().unwrap()
+        };
+        let at = |port, name: &str| sfile::Referral {
+            path: literal!("/a"),
+            ttl: Some(1),
+            addrs: vec![(addr(port), sfile::RefAuth::Tls(ArcStr::from(name)))],
+        };
+        let good = "resolver.example.com";
+        let wrong = "wrong.example.com";
+        let before = start(cfg(root, None, vec![at(sub, wrong)]), 0).await;
+        let _sub = start(cfg(sub, Some(at(root, good)), vec![]), 0).await;
+        let client = |port| {
+            let mut c = ClientConfig::load("../cfg/tls/publisher/client.json").unwrap();
+            c.addrs[0].0 = addr(port);
+            c.detach();
+            c
+        };
+        let auth = DesiredAuth::Tls { identity: None };
+        let publisher = PublisherBuilder::new(client(root))
+            .desired_auth(auth.clone())
+            .bind_cfg(Some(BindCfg::Local))
+            .build()
+            .await
+            .unwrap();
+        let path = [p("/a/x")];
+        let _val = publisher.publish(path[0].clone(), 0).unwrap();
+        time::sleep(Duration::from_secs(2)).await;
+        drop(before);
+        let _root = start(cfg(root, None, vec![at(sub, good)]), 0).await;
+        time::sleep(Duration::from_secs(2)).await;
+        let _other = publisher.publish(p("/t/x"), 0).unwrap();
+        let r = ResolverRead::new(client(sub), auth);
+        converges_to("the child", &r, &path, &path).await;
+    }
+
+    /// The writer's own cluster is /a/b/c, and it publishes in the root by way of /a.
+    /// One member of the root leaves, and the writer hears of that before it notices
+    /// that the member is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_that_left_a_cluster_above_is_not_an_error() {
+        let _ = env_logger::try_init();
+        let (r0, r1, a, c) = (free_port(), free_port(), free_port(), free_port());
+        let above = |path: &str, ports: &[u16]| sfile::Referral {
+            addrs: ports.iter().map(|p| (addr(*p), sfile::RefAuth::Anonymous)).collect(),
+            ..child(path, a)
+        };
+        let root = cfg_with(&[r0, r1], 120, None, vec![child("/a", a)]);
+        let mid = |up: &[u16]| {
+            cfg_with(&[a], 120, Some(above("/a", up)), vec![child("/a/b/c", c)])
+        };
+        let _r0 = start(root.clone(), 0).await;
+        let gone = start(root, 1).await;
+        let before = start(mid(&[r0, r1]), 0).await;
+        let _c = start(cfg_with(&[c], 120, Some(above("/a/b/c", &[a])), vec![]), 0).await;
+        let w = writer_at("/a/b/c", &[addr(c)], "127.0.0.1:1");
+        let mut events = w.events().unwrap();
+        let paths = [p("/t/u"), p("/t/v")];
+        w.publish(paths.clone()).await.unwrap();
+        for port in [r0, r1] {
+            converges_to("the root", &reader(addr(port)), &paths, &paths).await;
+        }
+        drop(before);
+        let _mid = start(mid(&[r0]), 0).await;
+        for _ in 0..3 {
+            let _ = time::timeout(Duration::from_secs(1), w.publish([p("/t/w")])).await;
+        }
+        drop(gone);
+        w.unpublish([paths[0].clone()]).await.unwrap();
+        time::sleep(Duration::from_secs(15)).await;
+        let mut told = crate::publisher::PublishErrors::default();
+        while let Ok(batch) = events.try_recv() {
+            for ev in batch.iter().filter(|ev| ev.path == paths[1]) {
+                told = ev.errors
+            }
+        }
+        assert!(told.is_empty(), "the last we were told of {} is {told}", paths[1]);
+    }
+
     fn writer_at(base: &str, addrs: &[SocketAddr], us: &str) -> ResolverWrite {
         let mut cfg = client_cfg(addrs);
         cfg.base = p(base);
@@ -1264,165 +1898,48 @@ mod republish {
         assert_eq!(failed, 0, "{failed} of 20 readers did not find it");
     }
 
-    /// root, two members of /eu, and /eu/sub, which /eu does not know of until
-    /// its members are restarted with the new config.
-    struct Domain {
-        ports: [u16; 4],
-        cfgs: [sfile::Config; 4],
-        eu_with_sub: sfile::Config,
-        sub_added: bool,
-        /// what is running, and whether it was started after `sub_added`
-        up: [Option<(Server, bool)>; 4],
-    }
-
-    impl Domain {
-        fn new() -> Self {
-            let ports = [free_port(), free_port(), free_port(), free_port()];
-            let [root, eu0, eu1, sub] = ports;
-            let eu_at = |path: &str| {
-                let mut r = child(path, eu0);
-                r.addrs.push((addr(eu1), sfile::RefAuth::Anonymous));
-                r
-            };
-            let eu =
-                |children| cfg_with(&[eu0, eu1], 120, Some(child("/eu", root)), children);
-            Domain {
-                ports,
-                cfgs: [
-                    cfg_with(&[root], 120, None, vec![eu_at("/eu")]),
-                    eu(vec![]),
-                    eu(vec![]),
-                    cfg_with(&[sub], 120, Some(eu_at("/eu/sub")), vec![]),
-                ],
-                eu_with_sub: eu(vec![child("/eu/sub", sub)]),
-                sub_added: false,
-                up: [None, None, None, None],
-            }
-        }
-
-        async fn start(&mut self, i: usize) {
-            let eu = i == 1 || i == 2;
-            let cfg =
-                if eu && self.sub_added { &self.eu_with_sub } else { &self.cfgs[i] };
-            let id = if i == 2 { 1 } else { 0 };
-            self.up[i] = Some((start(cfg.clone(), id).await, self.sub_added || !eu));
-        }
-
-        async fn start_all_with_sub(&mut self) {
-            self.sub_added = true;
-            for i in 0..self.up.len() {
-                if !matches!(self.up[i], Some((_, true))) {
-                    self.up[i] = None;
-                    self.start(i).await
-                }
-            }
-        }
-
-        fn writer(&self, base: usize, us: &str) -> ResolverWrite {
-            let [root, eu0, eu1, sub] = self.ports.map(addr);
-            match base {
-                0 => writer_at("/", &[root], us),
-                1 => writer_at("/eu", &[eu0, eu1], us),
-                _ => writer_at("/eu/sub", &[sub], us),
-            }
-        }
-    }
-
-    async fn random_restarts(seed: u64) -> std::result::Result<(), String> {
-        use rand::{RngExt, SeedableRng, rngs::StdRng};
-        const BASES: [&str; 3] = ["/t", "/eu", "/eu/sub"];
-        let mut rng = StdRng::seed_from_u64(seed);
-        let names: Vec<Path> = BASES
-            .iter()
-            .flat_map(|b| (0..4).map(move |i| p(&format!("{b}/{i}"))))
-            .collect();
-        let some = |rng: &mut StdRng| -> Vec<Path> {
-            let n = rng.random_range(1..5);
-            (0..n).map(|_| names[rng.random_range(0..names.len())].clone()).collect()
-        };
-        let long = Duration::from_secs(2);
-        let mut d = Domain::new();
-        for i in 0..4 {
-            if rng.random_range(0..4) > 0 {
-                d.start(i).await
-            }
-        }
-        let w = d.writer(rng.random_range(0..3), &format!("127.0.0.1:{}", seed + 1));
-        let mut want = BTreeSet::new();
-        let mut log = vec![];
-        for _ in 0..24 {
-            let i = rng.random_range(0..4);
-            match rng.random_range(0..12) {
-                0..=4 => {
-                    let paths = some(&mut rng);
-                    let give_up = if i == 0 { Duration::from_millis(3) } else { long };
-                    log.push(format!("publish {paths:?} for {give_up:?}"));
-                    want.extend(paths.iter().cloned());
-                    let _ = time::timeout(give_up, w.publish(paths)).await;
-                }
-                5 | 6 => {
-                    let paths = some(&mut rng);
-                    log.push(format!("unpublish {paths:?}"));
-                    want.retain(|p| !paths.contains(p));
-                    let _ = time::timeout(long, w.unpublish(paths)).await;
-                }
-                7 | 8 => {
-                    log.push(format!("stop {i}"));
-                    d.up[i] = None
-                }
-                9 | 10 if d.up[i].is_none() => {
-                    log.push(format!("start {i}"));
-                    d.start(i).await
-                }
-                9 | 10 => (),
-                _ if i < 2 => {
-                    log.push("add /eu/sub".into());
-                    d.sub_added = true
-                }
-                _ => time::sleep(Duration::from_millis(rng.random_range(1..80))).await,
-            }
-        }
-        d.start_all_with_sub().await;
-        // a reason to reconnect; the first may find the old connection dead
-        for i in 0..3 {
-            for b in BASES {
-                let path = p(&format!("{b}/again{i}"));
-                let _ = time::timeout(long, w.publish([path])).await;
-            }
-        }
-        let mut wrong = vec![];
-        for _ in 0..90 {
-            wrong.clear();
-            for port in d.ports {
-                let found = published(&reader(addr(port)), &names).await;
-                if found != want {
-                    let missing: Vec<_> = want.difference(&found).collect();
-                    let stale: Vec<_> = found.difference(&want).collect();
-                    wrong.push(format!("{port}: missing {missing:?} stale {stale:?}"))
-                }
-            }
-            if wrong.is_empty() {
-                return Ok(());
-            }
-            time::sleep(Duration::from_millis(500)).await
-        }
-        let (wrong, log) = (wrong.join("\n  "), log.join("\n  "));
-        Err(format!("seed {seed}, servers {:?}\n  {wrong}\n  {log}", d.ports))
-    }
-
-    /// Restart resolvers at random while a child cluster is added, and publish,
-    /// unpublish and give up on publishes at random. Then every server has to
-    /// find the paths that are still published, and no others.
+    /// A cached child referral with a long TTL must not override a parent
+    /// referral returned when that child shrinks its mount point.
     #[tokio::test(flavor = "multi_thread")]
-    async fn random_restarts_lose_no_path_and_leave_none_behind() {
+    async fn a_writer_follows_a_parent_referral_past_a_stale_child_cache() {
         let _ = env_logger::try_init();
-        let runs = (0..20).map(|seed| tokio::spawn(random_restarts(seed)));
-        let failed: Vec<String> = futures::future::join_all(runs)
-            .await
-            .into_iter()
-            .filter_map(|r| r.unwrap().err())
-            .collect();
-        assert!(failed.is_empty(), "{} of 20 runs failed\n{}", failed.len(), failed[0]);
+        let (root, sub) = (free_port(), free_port());
+        let root_srv =
+            start(cfg_with(&[root], 120, None, vec![child("/eu/sub", sub)]), 0).await;
+        let sub_srv =
+            start(cfg_with(&[sub], 120, Some(child("/eu/sub", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        w.publish([p("/eu/sub/a")]).await.unwrap();
+        converges_to(
+            "sub-before",
+            &reader(addr(sub)),
+            &[p("/eu/sub/a")],
+            &[p("/eu/sub/a")],
+        )
+        .await;
+        // Shrink sub to /eu/sub/deep while w still caches /eu/sub -> sub (TTL 3600s).
+        drop(root_srv);
+        drop(sub_srv);
+        let _root =
+            start(cfg_with(&[root], 120, None, vec![child("/eu/sub/deep", sub)]), 0)
+                .await;
+        let _sub =
+            start(cfg_with(&[sub], 120, Some(child("/eu/sub/deep", root)), vec![]), 0)
+                .await;
+        // Reconnect both write connections after the server restarts without
+        // disturbing w's cached /eu/sub -> sub referral.
+        let _ = w.publish([p("/t/probe")]).await;
+        w.publish([p("/t/probe")]).await.unwrap();
+        let _ = w.publish([p("/eu/sub/deep/probe")]).await;
+        w.publish([p("/eu/sub/deep/probe")]).await.unwrap();
+        w.publish([p("/eu/sub/b")]).await.unwrap();
+        converges_to(
+            "root-after",
+            &reader(addr(root)),
+            &[p("/eu/sub/b")],
+            &[p("/eu/sub/b")],
+        )
+        .await;
     }
 
     /// `/us-east` sorts between `/us` and `/us/x`.
