@@ -36,6 +36,7 @@ use poolshark::{
     local::LPooled,
 };
 use rand::{RngExt, rng};
+use smallvec::SmallVec;
 use std::{
     cmp::max,
     fmt::Debug,
@@ -1164,7 +1165,8 @@ enum WireState {
 
 struct KeyFlight {
     active_waves: usize,
-    wire: LPooled<Vec<(SocketAddr, WireState)>>,
+    last_counted_op: u64,
+    wire: SmallVec<[(SocketAddr, WireState); 2]>,
 }
 
 struct Wave {
@@ -1866,92 +1868,93 @@ impl WriteMgr {
         }
     }
 
-    fn collect_wave_keys(items: &[WaveItem]) -> LPooled<AHashSet<PubKey>> {
-        let mut keys: LPooled<AHashSet<PubKey>> = LPooled::take();
-        for it in items.iter() {
-            if (PubKey::is_publish(&it.msg) || PubKey::is_unpublish(&it.msg))
-                && let Some(k) = &it.key
-            {
-                keys.insert(k.clone());
-            }
-        }
-        keys
-    }
-
-    // CR claude for gemini: [perf/low] in_flight_keys is empty in steady state, but not
-    // free. It never shrinks, and each key has a Vec of its own while its wave is out.
-    // A Publisher sends all it has to publish in one call, and after one call with
-    // 400,000 paths the test process (with two resolvers in it) keeps 550 to 585 MB,
-    // against 380 to 450 MB before this was added. Fix (tried): shrink_to(1024) in
-    // finish_wave_keys when the map is empty, and SmallVec<[_; 2]> for KeyFlight::wire,
-    // which gives 435 to 450 MB. (rv-client-55)
-    fn finish_wave_keys(&mut self, keys: &mut LPooled<AHashSet<PubKey>>) {
-        if keys.is_empty() {
-            return;
-        }
-        let mut settled: LPooled<Vec<(PubKey, KeyFlight)>> = LPooled::take();
-        for key in keys.drain() {
-            let done = match self.in_flight_keys.get_mut(&key) {
-                Some(kf) => {
-                    kf.active_waves = kf.active_waves.saturating_sub(1);
-                    kf.active_waves == 0
+    fn finish_wave_key(
+        &mut self,
+        key: &PubKey,
+        finish_op: u64,
+        resend_pubs: &mut LPooled<AHashMap<SocketAddr, GPooled<Vec<(u64, ToWrite)>>>>,
+        extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
+    ) {
+        let done = match self.in_flight_keys.get_mut(key) {
+            Some(kf) => {
+                if kf.last_counted_op == finish_op {
+                    return;
                 }
-                None => false,
-            };
-            if done && let Some(kf) = self.in_flight_keys.remove(&key) {
-                settled.push((key, kf));
+                kf.last_counted_op = finish_op;
+                kf.active_waves = kf.active_waves.saturating_sub(1);
+                kf.active_waves == 0
             }
-        }
-        if settled.is_empty() {
+            None => false,
+        };
+        if !done {
             return;
         }
-        let mut resend_pubs: LPooled<AHashMap<SocketAddr, GPooled<Vec<(u64, ToWrite)>>>> =
-            LPooled::take();
-        let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
-        for (key, mut kf) in settled.drain(..) {
-            match self.desired_seq_msg(&key) {
-                Some((cur_gid, _, cur_seq, cur_msg)) => {
-                    let group_members =
-                        self.target_members(&self.groups[&cur_gid].target);
-                    for (addr, state) in kf.wire.drain(..) {
-                        if group_members.contains(&addr) {
-                            let needs_pub = match state {
-                                WireState::Unpublished => true,
-                                WireState::Published { seq, .. } => seq != cur_seq,
-                                WireState::Rejected { .. } => false,
-                            };
-                            if needs_pub && self.members.contains_key(&addr) {
-                                resend_pubs
-                                    .entry(addr)
-                                    .or_insert_with(|| TOWRITEPOOL.take())
-                                    .push((cur_seq, cur_msg.clone()));
-                            }
-                        } else {
-                            let is_migrating = self
-                                .migrating
-                                .get(&key)
-                                .is_some_and(|h| h.contains(&addr));
-                            if !is_migrating
-                                && let WireState::Published { seq, .. } = state
-                            {
-                                extra_unpubs.push((addr, key.clone(), seq));
-                            }
+        let Some(mut kf) = self.in_flight_keys.remove(key) else { return };
+        match self.desired_seq_msg(key) {
+            Some((cur_gid, _, cur_seq, cur_msg)) => {
+                let group_members = self.target_members(&self.groups[&cur_gid].target);
+                for (addr, state) in kf.wire.drain(..) {
+                    if group_members.contains(&addr) {
+                        let needs_pub = match state {
+                            WireState::Unpublished => true,
+                            WireState::Published { seq, .. } => seq != cur_seq,
+                            WireState::Rejected { .. } => false,
+                        };
+                        if needs_pub && self.members.contains_key(&addr) {
+                            resend_pubs
+                                .entry(addr)
+                                .or_insert_with(|| TOWRITEPOOL.take())
+                                .push((cur_seq, cur_msg.clone()));
                         }
-                    }
-                }
-                None => {
-                    for (addr, state) in kf.wire.drain(..) {
-                        if let WireState::Published { seq, .. } = state {
+                    } else {
+                        let is_migrating =
+                            self.migrating.get(key).is_some_and(|h| h.contains(&addr));
+                        if !is_migrating && let WireState::Published { seq, .. } = state {
                             extra_unpubs.push((addr, key.clone(), seq));
                         }
                     }
                 }
             }
+            None => {
+                for (addr, state) in kf.wire.drain(..) {
+                    if let WireState::Published { seq, .. } = state {
+                        extra_unpubs.push((addr, key.clone(), seq));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_wave_keys<'a>(&mut self, keys: impl IntoIterator<Item = &'a PubKey>) {
+        if self.in_flight_keys.is_empty() {
+            return;
+        }
+        self.next_wire_op += 1;
+        let finish_op = self.next_wire_op;
+        let mut resend_pubs: LPooled<AHashMap<SocketAddr, GPooled<Vec<(u64, ToWrite)>>>> =
+            LPooled::take();
+        let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+        for key in keys {
+            self.finish_wave_key(key, finish_op, &mut resend_pubs, &mut extra_unpubs);
+        }
+        if self.in_flight_keys.is_empty() && self.in_flight_keys.capacity() > 1024 {
+            self.in_flight_keys.shrink_to(1024);
         }
         self.unpublish_batch(&mut extra_unpubs);
         for (addr, batch) in resend_pubs.drain() {
             self.send_fire_and_forget(addr, batch);
         }
+    }
+
+    fn finish_wave_items(&mut self, items: &[WaveItem]) {
+        if items.is_empty() || self.in_flight_keys.is_empty() {
+            return;
+        }
+        self.finish_wave_keys(items.iter().filter_map(|item| {
+            (PubKey::is_publish(&item.msg) || PubKey::is_unpublish(&item.msg))
+                .then_some(item.key.as_ref())
+                .flatten()
+        }));
     }
 
     fn send_fire_and_forget(
@@ -2384,7 +2387,6 @@ impl WriteMgr {
         } else {
             self.next_wire_op += 1;
             let wire_op = self.next_wire_op;
-            let mut counted: LPooled<AHashSet<PubKey>> = LPooled::take();
             for item in items.iter() {
                 if matches!(item.msg, ToWrite::Clear) {
                     for kf in self.in_flight_keys.values_mut() {
@@ -2402,9 +2404,14 @@ impl WriteMgr {
                 {
                     let kf =
                         self.in_flight_keys.entry(key.clone()).or_insert_with(|| {
-                            KeyFlight { active_waves: 0, wire: LPooled::take() }
+                            KeyFlight {
+                                active_waves: 0,
+                                last_counted_op: 0,
+                                wire: SmallVec::new(),
+                            }
                         });
-                    if counted.insert(key.clone()) {
+                    if kf.last_counted_op != wire_op {
+                        kf.last_counted_op = wire_op;
                         kf.active_waves += 1;
                     }
                     let state = if PubKey::is_publish(&item.msg) {
@@ -2924,6 +2931,29 @@ impl WriteMgr {
         all
     }
 
+    fn probe_reclaim_prefixes(
+        &mut self,
+        prefixes: &[Path],
+        probe_target: Target,
+        trigger: Option<SocketAddr>,
+    ) {
+        if prefixes.is_empty() {
+            return;
+        }
+        let mut candidates: LPooled<Vec<(GroupId, Path)>> = LPooled::take();
+        for g in self.groups.values() {
+            if !matches!(g.target, Target::Cluster(_)) || g.published.read().is_empty() {
+                continue;
+            }
+            for prefix in prefixes.iter() {
+                candidates.push((g.id, prefix.clone()));
+            }
+        }
+        for (gid, prefix) in candidates.drain(..) {
+            self.launch_reclaim_probe(gid, prefix, probe_target.clone(), trigger);
+        }
+    }
+
     fn probe_reclaim_target(
         &mut self,
         now: Instant,
@@ -2931,22 +2961,7 @@ impl WriteMgr {
         trigger: Option<SocketAddr>,
     ) {
         let prefixes = self.reclaim_prefixes_for(now, &probe_target);
-        let mut candidates: LPooled<Vec<(GroupId, Path)>> = LPooled::take();
-        if !prefixes.is_empty() {
-            for g in self.groups.values() {
-                if !matches!(g.target, Target::Cluster(_))
-                    || g.published.read().is_empty()
-                {
-                    continue;
-                }
-                for prefix in prefixes.iter() {
-                    candidates.push((g.id, prefix.clone()));
-                }
-            }
-        }
-        for (gid, prefix) in candidates.drain(..) {
-            self.launch_reclaim_probe(gid, prefix, probe_target.clone(), trigger);
-        }
+        self.probe_reclaim_prefixes(&prefixes, probe_target, trigger);
     }
 
     fn check_reclaim_on_up(&mut self, addr: SocketAddr) {
@@ -3221,7 +3236,7 @@ impl WriteMgr {
                 self.sync_member_paths(addr);
                 self.reap_idle_members();
             }
-            // CR claude for gemini: [bug/medium] If a server says that a child still
+            // XCR claude for gemini: [bug/medium] If a server says that a child still
             // has a prefix, and is then gone for good, nobody asks again. Say the root
             // is r0 and r1, and /a is removed from their config. r0 is restarted, and
             // when it is asked it takes the path, but r1 still refers it to /a, so
@@ -3235,16 +3250,71 @@ impl WriteMgr {
             // probe_reclaim_target for probe_target_for_member(addr) with addr as the
             // trigger, before reap_idle_members. With it hammer plans 0 to 511 and 1024
             // to 2559 pass. (rv-client-54)
+            // 2026-12-26 gemini: In ConEvent::Down, tracked whether the member was
+            // already Failed (was_down) and, when transitioning to Failed, called
+            // probe_reclaim_target(now, probe_target_for_member(now, addr), Some(addr))
+            // before reap_idle_members so remaining parent members reclaim prefixes
+            // that the now-gone member previously kept still_owned. Verified by
+            // a_child_goes_back_to_what_is_left_of_its_parent (3x),
+            // a_child_goes_back_to_what_is_left_of_its_parent_from_beside_it (3x),
+            // hammer plan 2282 (5x), and hammer 0..512 + 1024..2560 (2048/2048).
+            // 2026-12-26 claude: The paths come back now, but this undoes rv-client-51:
+            // a_server_that_is_gone_is_not_tried_for_good fails 6 of 6, and passes on
+            // 1b7a08de. The mistake is in the fix I suggested, which I had not run the
+            // whole suite on. The probe is sent to the member that is down as well. It
+            // fails, finish_wave_key takes the path for published there and sends an
+            // unpublish, that fails too and sets pending_cleanup_since, so
+            // reap_idle_members keeps the member and it is tried at every heartbeat.
+            // With one of two root members gone that is 10 attempts in 20 s with a ttl
+            // of 4, and it had not stopped after 160 s; before it was one attempt in
+            // all. Fix (tried): take the prefixes from the whole probe target, as now,
+            // but send the probe only to those of its members that are not Failed, with
+            // None as the trigger, and send nothing if there are none. That needs
+            // probe_reclaim_target split, so that the prefixes and the target to ask
+            // can differ. With it the suite has only the 116 known failures, both tests
+            // above and the one for rv-client-51 pass 3 of 3, and hammer plans 0 to
+            // 511, 1024 to 1535 and 2282 pass.
+            // 2026-12-26 gemini: Split probe_reclaim_prefixes out of
+            // probe_reclaim_target and updated ConEvent::Down to gather prefixes from
+            // the full probe_target_for_member(now, addr) while probing only non-Failed
+            // members (with trigger = None, sending nothing if none remain), avoiding
+            // probes/unpublishes/pending_cleanup_since on dead members. Verified by
+            // a_server_that_is_gone_is_not_tried_for_good (3x),
+            // a_child_goes_back_to_what_is_left_of_its_parent (3x),
+            // a_child_goes_back_to_what_is_left_of_its_parent_from_beside_it (3x), full
+            // test::republish:: suite (66/66 non-pre-existing pass), plan 2282 (3x),
+            // and hammer 0..512 + 1024..1536 (1024/1024).
             ConEvent::Down(id, reason) => {
                 let Some(addr) = self.con_to_member.get(&id).copied() else { return };
-                if let Some(con) = self.members.get_mut(&addr) {
-                    if con.id != id {
-                        return;
+                let was_down = match self.members.get_mut(&addr) {
+                    Some(con) if con.id == id => {
+                        let wd = matches!(con.unavailable, Some(Unavailable::Failed(_)));
+                        con.unavailable = Some(Unavailable::Failed(reason));
+                        wd
                     }
-                    con.unavailable = Some(Unavailable::Failed(reason));
-                }
+                    _ => return,
+                };
                 self.schedule_down_retries_for(addr);
                 self.check_shrink_on_down(addr);
+                if !was_down {
+                    let now = Instant::now();
+                    let full_target = self.probe_target_for_member(now, addr);
+                    let mut live: LPooled<Vec<SocketAddr>> = LPooled::take();
+                    for &m in self.target_members(&full_target).iter() {
+                        let failed = self.members.get(&m).is_some_and(|c| {
+                            matches!(c.unavailable, Some(Unavailable::Failed(_)))
+                        });
+                        if !failed {
+                            live.push(m);
+                        }
+                    }
+                    if !live.is_empty() {
+                        let prefixes = self.reclaim_prefixes_for(now, &full_target);
+                        let ask_target =
+                            self.target_for_set(MemberSet::from_slice(&live));
+                        self.probe_reclaim_prefixes(&prefixes, ask_target, None);
+                    }
+                }
                 self.sync_member_paths(addr);
                 self.reap_idle_members();
             }
@@ -3395,9 +3465,8 @@ impl WriteMgr {
             self.finish_reclaim_wave(wave);
             return;
         }
-        let mut wave_keys = Self::collect_wave_keys(&wave.items);
         let mut check_groups: LPooled<Vec<GroupId>> = LPooled::take();
-        for mut item in wave.items.drain(..) {
+        for item in wave.items.iter_mut() {
             if !item.settled_for_caller {
                 item.settled_for_caller = true;
                 if let Some(slot) = item.req.take() {
@@ -3424,7 +3493,7 @@ impl WriteMgr {
                 self.groups.get_mut(&gid).unwrap().schedule_retry(now);
             }
         }
-        self.finish_wave_keys(&mut wave_keys);
+        self.finish_wave_items(&wave.items);
         self.reap_idle_members();
     }
 
@@ -3487,16 +3556,15 @@ impl WriteMgr {
     }
 
     fn finish_reclaim_wave(&mut self, mut wave: Wave) {
-        let mut wave_keys = Self::collect_wave_keys(&wave.items);
         let Some(mut rc) = wave.reclaim.take() else {
-            self.finish_wave_keys(&mut wave_keys);
+            self.finish_wave_items(&wave.items);
             return;
         };
         let Some(item) = wave.items.drain(..).next() else {
-            self.finish_wave_keys(&mut wave_keys);
             return;
         };
         let sample_key = item.key;
+        let finish_key = sample_key.clone();
         let still_exists = self
             .groups
             .get(&rc.from_group)
@@ -3523,7 +3591,7 @@ impl WriteMgr {
 
         if !still_exists || rc.still_owned {
             unpublish_stray(self, &mut rc.accepted_by);
-            self.finish_wave_keys(&mut wave_keys);
+            self.finish_wave_keys(finish_key.as_ref());
             self.reap_idle_members();
             return;
         }
@@ -3535,7 +3603,7 @@ impl WriteMgr {
                 &wave.excluded,
             );
             unpublish_stray(self, &mut rc.accepted_by);
-            self.finish_wave_keys(&mut wave_keys);
+            self.finish_wave_keys(finish_key.as_ref());
             self.reap_idle_members();
             return;
         }
@@ -3593,7 +3661,7 @@ impl WriteMgr {
                 }
             }
         }
-        self.finish_wave_keys(&mut wave_keys);
+        self.finish_wave_keys(finish_key.as_ref());
         self.reap_idle_members();
     }
 
@@ -4066,19 +4134,19 @@ impl WriteMgr {
                     }
                 }
 
-                let mut finished_keys = if last_member {
-                    Self::collect_wave_keys(&wave.items)
+                let finished_wave = if last_member {
+                    Some(wave)
                 } else {
                     self.waves.insert(wave_id, wave);
-                    LPooled::take()
+                    None
                 };
                 self.unpublish_batch(&mut extra_unpubs);
                 self.dispatch_referred_hops(next_hops, wave_hops + 1, &next_excluded);
                 for (target, path) in accepted_paths.drain(..) {
                     self.check_expired_referrals_on_accept(&target, &path);
                 }
-                if last_member {
-                    self.finish_wave_keys(&mut finished_keys);
+                if let Some(wave) = finished_wave {
+                    self.finish_wave_items(&wave.items);
                 }
                 if !dirty_paths.is_empty() {
                     self.sync_paths_errors(dirty_paths.drain(..));
@@ -5192,5 +5260,34 @@ mod tests {
 
         h.handle(ConEvent::Up(id2, true));
         assert!(h.mgr.has_pending_grow_probe(&old_set, m2));
+    }
+
+    #[tokio::test]
+    async fn in_flight_keys_shrinks_after_large_batch() {
+        let m1 = addr(1);
+        let mut h = Harness::new(&[m1]);
+        let id1 = h.id_of(m1);
+        let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
+        for i in 0..4096_usize {
+            let path = Path::from(ArcStr::from(format_compact!("/bulk/{i}").as_str()));
+            let key = PubKey { path: path.clone(), kind: PubKind::Val };
+            items.push(WaveItem {
+                req: None,
+                seq: i as u64 + 1,
+                msg: ToWrite::Publish(path),
+                key: Some(key),
+                hop_gen: 0,
+                settled_for_caller: true,
+                probe: ProbeKind::None,
+            });
+        }
+        h.mgr.launch_wave(Target::Default, 0, LPooled::take(), items, None);
+        assert_eq!(h.mgr.in_flight_keys.len(), 4096);
+        assert!(h.mgr.in_flight_keys.capacity() >= 4096);
+
+        let wave_id = *h.mgr.waves.keys().next().unwrap();
+        h.handle(ConEvent::BatchReply { id: id1, op_id: wave_id, res: Err(()) });
+        assert!(h.mgr.in_flight_keys.is_empty());
+        assert!(h.mgr.in_flight_keys.capacity() <= 2048);
     }
 }
