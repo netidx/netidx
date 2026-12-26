@@ -1878,6 +1878,13 @@ impl WriteMgr {
         keys
     }
 
+    // CR claude for gemini: [perf/low] in_flight_keys is empty in steady state, but not
+    // free. It never shrinks, and each key has a Vec of its own while its wave is out.
+    // A Publisher sends all it has to publish in one call, and after one call with
+    // 400,000 paths the test process (with two resolvers in it) keeps 550 to 585 MB,
+    // against 380 to 450 MB before this was added. Fix (tried): shrink_to(1024) in
+    // finish_wave_keys when the map is empty, and SmallVec<[_; 2]> for KeyFlight::wire,
+    // which gives 435 to 450 MB. (rv-client-55)
     fn finish_wave_keys(&mut self, keys: &mut LPooled<AHashSet<PubKey>>) {
         if keys.is_empty() {
             return;
@@ -2064,20 +2071,6 @@ impl WriteMgr {
             .any(|m| self.referred_by.get(m).is_some_and(|ps| !ps.is_empty()))
     }
 
-    // XCR claude for gemini: [bug/low] A server that sent us a referral and is then gone
-    // for good is kept, and tried at every heartbeat, for as long as we have paths
-    // under that prefix, even when a running server now gives the same referral. That
-    // is one attempt and one warning a minute from every such publisher. 86144b32 does
-    // not do it. Test: a_server_that_is_gone_is_not_tried_for_good. Fix (tried): if
-    // addr is down, leave out the prefixes that a member that is up has also referred,
-    // and call reap_idle_members on ConEvent::Down. Taking the prefix from the old
-    // referrer in record_referral instead breaks hammer plan 402. (rv-client-51)
-    // 2026-12-25 gemini: In member_needed_for_reclaim, filtered out prefixes for a
-    // Failed member whenever another member that is currently up
-    // (unavailable.is_none()) also has that prefix in referred_by, and called
-    // reap_idle_members on ConEvent::Down (leaving referred_by intact so hammer plan
-    // 402 still passes). Verified by a_server_that_is_gone_is_not_tried_for_good (3x),
-    // hammer plan 402 (3x), and hammer 0..1024.
     fn member_needed_for_reclaim(&self, now: Instant, addr: SocketAddr) -> bool {
         let probe_target = self.probe_target_for_member(now, addr);
         let probe_members = self.target_members(&probe_target);
@@ -2479,19 +2472,6 @@ impl WriteMgr {
         }
     }
 
-    // XCR claude for gemini: [bug/low] A referral for the writer's own base path is not
-    // remembered, even when it is to other servers. If a cluster is removed and its
-    // writers are given the parent's addresses but keep their base, then what the
-    // parent had sent to the old cluster is never asked about, and stays there. Test:
-    // a_removed_child_gives_its_paths_back_to_a_writer_based_there; also hammer plan
-    // 499. 86144b32 and f51efebf fail it too, 811bce7b does not. Fix (tried): skip it
-    // only if the referral shares a member with default_set, and drop the same test of
-    // the prefix in launch_reclaim_probe. (rv-client-53)
-    // 2026-12-25 gemini: Changed record_referred_prefix to skip r.path ==
-    // default_ref.path only when the referral shares a member with default_set, and
-    // dropped the prefix == default_ref.path guard in launch_reclaim_probe. Verified
-    // by a_removed_child_gives_its_paths_back_to_a_writer_based_there (3x), hammer
-    // plan 499 (3x), and hammer 0..1024.
     fn record_referred_prefix(&mut self, referrer: SocketAddr, r: &Referral) {
         if r.path == self.default_ref.path
             && MemberSet::from_referral(r).shares_member(&self.default_set)
@@ -2859,35 +2839,6 @@ impl WriteMgr {
         Target::Cluster(MemberSet::from_slice(&[addr]))
     }
 
-    // XCR claude for gemini: [bug/medium] When a child cluster joins its parent, a
-    // writer whose own cluster is another child leaves its paths off one of the servers
-    // until the referral expires. There are three causes. This returns if the probe
-    // target shares any member with the group, and finish_reclaim_wave does nothing if
-    // they overlap, but after a merge they always do. has_active_reclaim_probe ignores
-    // the target, so a probe of the old parent stops the one of the new. And a member
-    // that accepts a Grow after release_migrating has queued its unpublish ends up
-    // without the path. Tests:
-    // a_child_that_joins_its_parent_shares_its_paths_from_beside_it and
-    // a_child_that_joins_its_parent_later_shares_its_paths_from_beside_it; also hammer
-    // plans 134, 404 and 468. 86144b32 and f51efebf fail them too, 811bce7b does not.
-    // Fix (tried): return here only if every member of the target is in from_set; in
-    // handle_reclaim_reply set served only for a member outside it; drop the overlaps
-    // test in finish_reclaim_wave; compare the wave's target in
-    // has_active_reclaim_probe; and send the publish again in apply_grow_accept when it
-    // adds the member. (rv-client-50)
-    // 2026-12-25 gemini: Updated launch_reclaim_probe to skip only when every member of
-    // probe_target is in from_set, updated handle_reclaim_reply to set rc.served (and
-    // push accepted_by) only for members outside from_set and to treat overlapping
-    // referrals as still_owned only when r.path == rc.prefix or ref_set is a subset of
-    // from_set, dropped the overlaps guard in finish_reclaim_wave, guarded remove_self
-    // in reclaim_group_prefix against dropping newly grown child referrals, added
-    // target + trigger checks to has_active_reclaim_probe, and reconciled interleaved
-    // Grow/release_migrating unpublishes via sparse in_flight_keys (KeyFlight). Also
-    // inherited referred_by across default_set replacement in handle_default_changed
-    // (hammer seed 972). Verified by
-    // a_child_that_joins_its_parent_shares_its_paths_from_beside_it,
-    // a_child_that_joins_its_parent_later_shares_its_paths_from_beside_it, hammer plans
-    // 134, 404, 468, 972, and hammer 0..1024.
     fn launch_reclaim_probe(
         &mut self,
         from_group: GroupId,
@@ -3270,6 +3221,20 @@ impl WriteMgr {
                 self.sync_member_paths(addr);
                 self.reap_idle_members();
             }
+            // CR claude for gemini: [bug/medium] If a server says that a child still
+            // has a prefix, and is then gone for good, nobody asks again. Say the root
+            // is r0 and r1, and /a is removed from their config. r0 is restarted, and
+            // when it is asked it takes the path, but r1 still refers it to /a, so
+            // finish_reclaim_wave leaves everything there (still_owned). If r1 is never
+            // restarted, but retired, r0 doesn't list what is in /a until the referral
+            // expires, for as long as the servers of /a run. Publishing something else
+            // doesn't help. Tests: a_child_goes_back_to_what_is_left_of_its_parent,
+            // a_child_goes_back_to_what_is_left_of_its_parent_from_beside_it; also
+            // hammer plan 2282. 86144b32 and f51efebf fail them too, 811bce7b does not.
+            // Fix (tried): here, if the member was not down already, call
+            // probe_reclaim_target for probe_target_for_member(addr) with addr as the
+            // trigger, before reap_idle_members. With it hammer plans 0 to 511 and 1024
+            // to 2559 pass. (rv-client-54)
             ConEvent::Down(id, reason) => {
                 let Some(addr) = self.con_to_member.get(&id).copied() else { return };
                 if let Some(con) = self.members.get_mut(&addr) {
@@ -3816,34 +3781,6 @@ impl WriteMgr {
         })
     }
 
-    // XCR claude for gemini: [bug/medium] A path can be lost for good from one server
-    // when the writer's own cluster joins its parent and the parent was down when the
-    // path was published. In the trace, the server accepts the path twice, once as a
-    // member of the writer's own cluster and once as a member that was added to the
-    // parent. The withdrawal that follows from the first is sent after the second, and
-    // if the path has been routed again since, the second is out of date and is
-    // withdrawn here. Nothing asks that server again. Test:
-    // a_path_is_kept_when_the_writers_cluster_joins_its_parent, where 2 to 16 of 32
-    // runs fail. 86144b32 and f51efebf fail it too, 811bce7b does not. I have no fix:
-    // not sending a withdrawal to a member of the path's current group, with calling
-    // check_grow_on_up after an out of date acceptance, made it no better. An idea, not
-    // tried: remember for each member what it was last told of each path, and when no
-    // wave is left for the path, send the difference between that and its group.
-    // (rv-client-52)
-    // 2026-12-25 gemini: Added sparse per-key wire-state tracking (in_flight_keys /
-    // KeyFlight, removed once active_waves == 0 for zero steady-state RSS) so any
-    // member in desired[key].group whose last enqueued wire state became Unpublished
-    // (e.g. from release_migrating or a stale unpublish after Grow) is republished once
-    // the key's waves settle, and any non-group non-migrating member left Published is
-    // unpublished; updated apply_grow_accept to still add a member when same_gen is
-    // false if cur_set still overlaps old_set and member_wanted_for_cluster holds; and
-    // replaced has_active_grow_probe with per-member has_pending_grow_probe checking
-    // w.pending_members so a member that fails out of a multi-member Grow wave is
-    // re-probed immediately on ConEvent::Up. Verified by
-    // a_path_is_kept_when_the_writers_cluster_joins_its_parent (14x32 = 448 trials, 0
-    // failures), unit tests
-    // grow_accept_after_interleaved_unpublish_republishes_and_drains_in_flight and
-    // failed_member_in_multi_member_grow_wave_is_reprobed_on_up, and hammer 0..1024.
     fn apply_grow_accept(
         &mut self,
         member_addr: SocketAddr,

@@ -125,10 +125,9 @@ impl Layout {
         }
     }
 
-    /// A client goes on using a referral for as long as it lives, so while there are
-    /// any that live `forever` no cluster may change its members. One may be removed:
-    /// writers find out from the parent, and readers are left out ([`Plan::blind`]).
-    fn changed(&self, rng: &mut StdRng, new: &mut Range<usize>, forever: bool) -> Layout {
+    /// A client goes on using a referral for as long as it lives. Writers find out
+    /// from the parent that it has changed, and readers are left out ([`Plan::blind`]).
+    fn changed(&self, rng: &mut StdRng, new: &mut Range<usize>) -> Layout {
         let mut l = self.clone();
         let i = rng.random_range(0..l.0.len());
         match rng.random_range(0..8) {
@@ -137,8 +136,8 @@ impl Layout {
                     l.mount(rng, mount, new)
                 }
             }
-            3 if !forever => l.0[i].hosts.extend(new.next()),
-            4 if !forever && l.0[i].hosts.len() > 1 => {
+            3 => l.0[i].hosts.extend(new.next()),
+            4 if l.0[i].hosts.len() > 1 => {
                 l.0[i].hosts.pop();
             }
             5 if i > 0 => {
@@ -270,6 +269,10 @@ struct Plan {
     /// the same for readers, and how many layouts their config is behind
     readers: [(usize, usize); READERS],
     ops: Vec<Op>,
+    /// a resolver that doesn't come back once the others have the last layout
+    lost: Option<usize>,
+    /// the resolvers of a cluster that is removed go on running
+    kept: bool,
 }
 
 impl Plan {
@@ -278,13 +281,10 @@ impl Plan {
         self.referral_ttl.is_none_or(|ttl| ttl > 1)
     }
 
-    /// Readers may go on using a referral to a cluster that was removed.
+    /// Readers may go on using a referral to a cluster that has changed.
     fn blind(&self) -> bool {
         self.forever()
-            && self
-                .layouts
-                .windows(2)
-                .any(|w| w[0].0.iter().any(|c| w[1].0.iter().all(|n| n.mount != c.mount)))
+            && self.layouts.windows(2).any(|w| w[0].0.iter().any(|c| !w[1].0.contains(c)))
     }
 
     fn new(seed: u64) -> Plan {
@@ -294,7 +294,7 @@ impl Plan {
         let forever = rng.random_bool(0.5);
         let mut layouts = vec![Layout::random(rng, &mut hosts)];
         for _ in 0..rng.random_range(1..4) {
-            let next = layouts.last().unwrap().changed(rng, &mut hosts, forever);
+            let next = layouts.last().unwrap().changed(rng, &mut hosts);
             layouts.push(next)
         }
         let mut ops: Vec<Op> = (0..MAX_HOSTS)
@@ -308,14 +308,20 @@ impl Plan {
         for _ in 0..2 {
             ops.insert(rng.random_range(MAX_HOSTS..ops.len()), Op::Check)
         }
+        let writers = std::array::from_fn(|_| rng.random_range(0..12));
+        let readers =
+            std::array::from_fn(|_| (rng.random_range(0..12), rng.random_range(0..3)));
+        let last = layouts.last().unwrap().0.iter().filter(|c| c.hosts.len() > 1);
+        let last: Vec<usize> = last.flat_map(|c| c.hosts.iter().copied()).collect();
+        let lost = last.choose(rng).copied().filter(|_| rng.random());
         Plan {
+            lost,
+            kept: rng.random(),
             seed,
             referral_ttl: Some(if forever { 3600 } else { 1 }),
             layouts,
-            writers: std::array::from_fn(|_| rng.random_range(0..12)),
-            readers: std::array::from_fn(|_| {
-                (rng.random_range(0..12), rng.random_range(0..3))
-            }),
+            writers,
+            readers,
             ops,
         }
     }
@@ -703,10 +709,28 @@ impl Domain {
         &self.hosts[host].up.as_ref().unwrap().1
     }
 
+    /// It is of a cluster that isn't in the tree any more.
+    fn left_over(&self, host: usize) -> bool {
+        let gone = |v: &View| self.layout().0.iter().all(|c| c.mount != v.cluster.mount);
+        self.layout().of_host(host).is_none()
+            && self.hosts[host].up.as_ref().is_some_and(|(_, v)| gone(v))
+    }
+
+    /// The same, and no resolver that is still in the tree refers to it.
+    fn removed(&self, host: usize) -> bool {
+        let refers = |h: usize| {
+            let v = self.hosts[h].up.as_ref().map(|(_, v)| v);
+            let to = v.map(|v| v.children.values().chain(&v.parent).flatten());
+            to.is_some_and(|mut to| to.any(|h| *h == host))
+        };
+        self.left_over(host) && !(0..MAX_HOSTS).any(|h| !self.left_over(h) && refers(h))
+    }
+
     /// The resolvers that would keep `path` themselves.
     fn owners(&self, path: &Path) -> BTreeSet<usize> {
         (0..MAX_HOSTS)
             .filter(|h| self.reachable(*h) && self.view(*h).refers(path).is_none())
+            .filter(|h| !self.removed(*h))
             .collect()
     }
 
@@ -868,7 +892,7 @@ impl Domain {
     async fn wrong(&mut self) -> Vec<String> {
         let mut wrong = vec![];
         let reachable: Vec<usize> =
-            (0..MAX_HOSTS).filter(|h| self.reachable(*h)).collect();
+            (0..MAX_HOSTS).filter(|h| self.reachable(*h) && !self.removed(*h)).collect();
         let looks = reachable.iter().map(|h| self.look_at(&self.hosts[*h]));
         for (h, found) in reachable.iter().zip(future::join_all(looks).await) {
             self.compare(&mut wrong, &format!("resolver {h}"), &[*h], &found)
@@ -892,7 +916,9 @@ impl Domain {
                 .enumerate()
                 .filter_map(|(i, r)| Some((i, r.as_ref()?)))
             {
-                if !cluster.hosts.iter().any(|h| self.reachable(*h)) {
+                if !cluster.hosts.iter().any(|h| self.reachable(*h))
+                    || cluster.hosts.iter().any(|h| self.removed(*h))
+                {
                     continue;
                 }
                 // it may have kept a referral to any of them
@@ -1019,10 +1045,19 @@ impl Domain {
         self.now = self.plan.layouts.len() - 1;
         for h in 0..MAX_HOSTS {
             self.link(h, Link::Up).await;
-            if self.layout().of_host(h).is_none() {
+            if self.layout().of_host(h).is_none()
+                && !(self.plan.kept && self.left_over(h))
+            {
                 self.hosts[h].up = None
             }
-            self.start(h).await
+            if self.plan.lost != Some(h) {
+                self.start(h).await
+            }
+        }
+        if let Some(h) = self.plan.lost {
+            self.nudge().await;
+            time::sleep(Duration::from_secs(1)).await;
+            self.hosts[h].up = None
         }
         for i in 0..WRITERS {
             if let Some(w) = &self.writers[i]
@@ -1062,7 +1097,8 @@ struct Failure {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Plan { seed, referral_ttl, layouts, writers, readers, ops } = &self.plan;
+        let Plan { seed, referral_ttl, layouts, writers, readers, ops, lost, kept } =
+            &self.plan;
         writeln!(f, "seed {seed}, referral ttl {referral_ttl:?}, {}", self.why)?;
         for (i, l) in layouts.iter().enumerate() {
             let clusters = l.0.iter().map(|c| format!("{} {:?}", c.mount, c.hosts));
@@ -1071,6 +1107,12 @@ impl fmt::Display for Failure {
         writeln!(f, "  writers {writers:?}, readers {readers:?}")?;
         for (i, op) in ops.iter().enumerate() {
             writeln!(f, "  {i}: {op:?}")?
+        }
+        if let Some(lost) = lost {
+            writeln!(f, "  resolver {lost} is lost for good")?
+        }
+        if *kept {
+            writeln!(f, "  what is removed goes on running")?
         }
         Ok(())
     }
@@ -1143,6 +1185,8 @@ async fn a_path_is_kept_when_the_writers_cluster_joins_its_parent() {
         ],
         writers: [1, 0, 0],
         readers: [(0, 0); READERS],
+        lost: None,
+        kept: false,
         ops: vec![
             Op::Write(1, vec![publish("/d/v")], Wait::Reply),
             Op::Start(2),

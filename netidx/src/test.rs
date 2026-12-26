@@ -2113,6 +2113,46 @@ mod republish {
         converges_to("root", &reader(addr(root)), &path, &path).await;
     }
 
+    /// The root has two members and stops having /a. One is restarted without it, and
+    /// then the other is gone for good. The servers of /a go on running.
+    async fn half_of_the_parent_is_lost(beside: bool) {
+        let _ = env_logger::try_init();
+        let (r0, r1, d, a) = (free_port(), free_port(), free_port(), free_port());
+        let root = |children| cfg_with(&[r0, r1], 4, None, children);
+        let below = |port, mount| {
+            let addrs = [r0, r1].map(|p| (addr(p), sfile::RefAuth::Anonymous)).to_vec();
+            let parent = sfile::Referral { addrs, ..child(mount, r0) };
+            cfg_with(&[port], 4, Some(parent), vec![])
+        };
+        let before = root(vec![child("/d", d), child("/a", a)]);
+        let first = start(before.clone(), 0).await;
+        let second = start(before, 1).await;
+        let _d = start(below(d, "/d"), 0).await;
+        let _a = start(below(a, "/a"), 0).await;
+        let w = match beside {
+            true => writer_at("/d", &[addr(d)], "127.0.0.1:1"),
+            false => writer(&[addr(r0), addr(r1)]),
+        };
+        let paths = [p("/a/0"), p("/a/1")];
+        w.publish(paths.clone()).await.unwrap();
+        time::sleep(Duration::from_secs(3)).await;
+        drop(first);
+        let _r0 = start(root(vec![child("/d", d)]), 0).await;
+        time::sleep(Duration::from_secs(5)).await;
+        drop(second);
+        converges_to("root", &reader(addr(r0)), &paths, &paths).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_goes_back_to_what_is_left_of_its_parent() {
+        half_of_the_parent_is_lost(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_goes_back_to_what_is_left_of_its_parent_from_beside_it() {
+        half_of_the_parent_is_lost(true).await
+    }
+
     fn writer_at(base: &str, addrs: &[SocketAddr], us: &str) -> ResolverWrite {
         let mut cfg = client_cfg(addrs);
         cfg.base = p(base);
