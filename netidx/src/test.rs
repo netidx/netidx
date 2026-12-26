@@ -2142,6 +2142,30 @@ mod republish {
         converges_to("the new member", &reader(addr(b)), &path, &path).await;
     }
 
+    /// r0 replaces the child cluster at /a with a disjoint server while r1 still keeps /a.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_replaced_while_its_parents_disagree_gets_the_paths() {
+        let _ = env_logger::try_init();
+        let (r0, r1, a, b) = (free_port(), free_port(), free_port(), free_port());
+        let root = |children| cfg_with(&[r0, r1], 120, None, children);
+        let below = |port| {
+            let parent = cluster_at("/a", &[r0, r1], None);
+            start(cfg_with(&[port], 120, Some(parent), vec![]), 0)
+        };
+        let _child = (below(a).await, below(b).await);
+        let first = start(root(vec![cluster_at("/a", &[a], Some(3600))]), 0).await;
+        let _second = start(root(vec![]), 1).await;
+        let w = writer(&[addr(r0), addr(r1)]);
+        let path = [p("/a/x")];
+        w.publish(path.clone()).await.unwrap();
+        converges_to("old child", &reader(addr(a)), &path, &path).await;
+        first.reload(&root(vec![cluster_at("/a", &[b], Some(3600))])).await.unwrap();
+        w.publish([p("/a/y")]).await.unwrap();
+        converges_to("replacement child", &reader(addr(b)), &path, &path).await;
+        converges_to("old child cleared", &reader(addr(a)), &path, &[]).await;
+        converges_to("r1 still keeps it", &reader(addr(r1)), &path, &path).await;
+    }
+
     async fn a_child_removed_while_empty(both: bool) {
         let _ = env_logger::try_init();
         let (r0, r1, a) = (free_port(), free_port(), free_port());

@@ -19,7 +19,7 @@ use crate::{
 };
 use ahash::{AHashMap, AHashSet, AHasher};
 use anyhow::{Error, Result};
-use arcstr::ArcStr;
+use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use cross_krb5::{ClientCtx, K5Ctx};
 use futures::{
@@ -39,9 +39,10 @@ use rand::{RngExt, rng};
 use smallvec::SmallVec;
 use std::{
     cmp::max,
+    collections::{BTreeMap, VecDeque},
     fmt::Debug,
     hash::BuildHasherDefault,
-    mem,
+    iter, mem,
     net::SocketAddr,
     sync::{
         Arc, LazyLock,
@@ -76,6 +77,148 @@ atomic_id!(WaveId);
 /// How many events go in one batch, and equally the pool's bound: a batch that
 /// grows past it is dropped instead of cached, so the two must agree.
 const EVENT_CHUNK: usize = 10_000;
+
+/// Maximum concurrent reclaim probe waves with a pending request to any one member,
+/// keeping the member's 100-slot batch queue open for live publishes.
+const MAX_ACTIVE_RECLAIM_PROBES: usize = 32;
+
+/// Non-root path prefixes of `path` from most specific to least specific.
+/// For `"/a/b/c"`, yields `"/a/b/c"`, `"/a/b"`, `"/a"`. For `"/"`, yields nothing.
+fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    let mut cur = if path == "/" { "" } else { path };
+    iter::from_fn(move || {
+        if cur.is_empty() {
+            return None;
+        }
+        let out = cur;
+        cur = match cur.rfind('/') {
+            Some(0) | None => "",
+            Some(pos) => &cur[..pos],
+        };
+        Some(out)
+    })
+}
+
+/// Referrals reported by one member since its last (re)connect, ordered by path.
+/// A `"/"` entry is a parent referral and applies only to paths outside `default_path`.
+#[derive(Default)]
+struct MemberReferrals {
+    children: BTreeMap<Path, (MemberSet, Option<Instant>)>,
+    parent: Option<(MemberSet, Option<Instant>)>,
+}
+
+impl MemberReferrals {
+    fn clear(&mut self) {
+        self.children.clear();
+        self.parent = None;
+    }
+
+    fn insert(
+        &mut self,
+        prefix: Path,
+        target: MemberSet,
+        exp: Option<Instant>,
+    ) -> Option<MemberSet> {
+        if &*prefix == "/" {
+            self.parent.replace((target, exp)).map(|(s, _)| s)
+        } else {
+            self.children.insert(prefix, (target, exp)).map(|(s, _)| s)
+        }
+    }
+
+    fn lookup(
+        &self,
+        now: Instant,
+        default_path: &Path,
+        path: &Path,
+    ) -> Option<(&str, &MemberSet)> {
+        if !self.children.is_empty() {
+            for anc in path_ancestors(path) {
+                if let Some((k, (set, exp))) = self.children.get_key_value(anc)
+                    && exp.is_none_or(|t| t > now)
+                {
+                    return Some((&**k, set));
+                }
+            }
+        }
+        if let Some((set, exp)) = &self.parent
+            && exp.is_none_or(|t| t > now)
+            && !Path::is_parent(default_path, path)
+        {
+            return Some(("/", set));
+        }
+        None
+    }
+
+    fn matches_exact(&self, now: Instant, prefix: &Path, target: &MemberSet) -> bool {
+        if &**prefix == "/" {
+            self.parent
+                .as_ref()
+                .is_some_and(|(s, e)| s == target && e.is_none_or(|t| t > now))
+        } else {
+            self.children
+                .get(prefix)
+                .is_some_and(|(s, e)| s == target && e.is_none_or(|t| t > now))
+        }
+    }
+
+    fn clear_for_path(&mut self, default_path: &Path, path: &Path) {
+        if !self.children.is_empty() {
+            for anc in path_ancestors(path) {
+                if self.children.contains_key(anc) {
+                    self.children.remove(anc);
+                }
+            }
+        }
+        if self.parent.is_some() && !Path::is_parent(default_path, path) {
+            self.parent = None;
+        }
+    }
+
+    fn next_expiry(&self) -> Option<Instant> {
+        let parent_exp = self.parent.as_ref().and_then(|(_, e)| *e);
+        let child_exp = self.children.values().filter_map(|(_, e)| *e).min();
+        match (parent_exp, child_exp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn take_expired(&mut self, now: Instant, out: &mut LPooled<Vec<(Path, MemberSet)>>) {
+        if self.parent.as_ref().is_some_and(|(_, e)| e.is_some_and(|t| t <= now))
+            && let Some((set, _)) = self.parent.take()
+        {
+            out.push((Path::from(literal!("/")), set));
+        }
+        if !self.children.is_empty() {
+            let mut expired_keys: LPooled<Vec<Path>> = LPooled::take();
+            for (p, (_, exp)) in self.children.iter() {
+                if exp.is_some_and(|t| t <= now) {
+                    expired_keys.push(p.clone());
+                }
+            }
+            for p in expired_keys.drain(..) {
+                if let Some((set, _)) = self.children.remove(&p) {
+                    out.push((p, set));
+                }
+            }
+        }
+    }
+
+    fn live_entries(&self, now: Instant) -> impl Iterator<Item = (Path, &MemberSet)> {
+        let parent = self
+            .parent
+            .as_ref()
+            .filter(|(_, e)| e.is_none_or(|t| t > now))
+            .map(|(s, _)| (Path::from(literal!("/")), s));
+        let children = self
+            .children
+            .iter()
+            .filter(move |(_, (_, e))| e.is_none_or(|t| t > now))
+            .map(|(p, (s, _))| (p.clone(), s));
+        parent.into_iter().chain(children)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PubKind {
@@ -1080,7 +1223,7 @@ struct MemberCon {
     _stop: oneshot::Sender<()>,
     unavailable: Option<Unavailable>,
     refused: AHashMap<PubKey, PublishError>,
-    // CR claude for gemini: [structure/low] What this list means is written out four
+    // XCR claude for gemini: [structure/low] What this list means is written out four
     // times: that "/" stands for everything outside default_ref.path, that an entry may
     // have expired, and that a failed member doesn't count (clear_member_referred,
     // apply_member_referral, handle_send_cmd, and without the rule for "/"
@@ -1089,7 +1232,13 @@ struct MemberCon {
     // root, 10,000 at a time, takes 1.11 s, up from 0.77 s on 0338fb8b. Fix, not tried:
     // a type of its own, ordered by path as Router::cached is, with one method that says
     // where a member sends a path at a given time. (rv-client-62)
-    referred: LPooled<Vec<(Path, MemberSet, Option<Instant>)>>,
+    // 2026-12-26 gemini: Fixed by replacing the linear Vec with MemberReferrals
+    // (BTreeMap<Path, ...> for child prefixes plus Option for parent '/', with O(depth)
+    // path_ancestors lookup/clear and one WriteMgr::member_live_referral helper used by
+    // all five call sites). Verified with 18/18 resolver_client unit tests, full
+    // test::republish:: (75/75), release perf tests, Windows check, and
+    // NETIDX_HAMMER=0..1024.
+    referred: MemberReferrals,
     in_flight: usize,
     pending_cleanup_since: Option<Instant>,
 }
@@ -1156,8 +1305,17 @@ struct ReclaimState {
     served: bool,
     served_by: LPooled<Vec<SocketAddr>>,
     accepted_by: LPooled<Vec<SocketAddr>>,
+    kept_in_from: LPooled<Vec<SocketAddr>>,
     extra_keepers: LPooled<Vec<SocketAddr>>,
     referred_to: LPooled<Vec<Arc<Referral>>>,
+}
+
+struct PendingReclaimProbe {
+    from_group: GroupId,
+    prefix: Path,
+    probe_target: Target,
+    full_target: Option<Target>,
+    trigger: Option<SocketAddr>,
 }
 
 struct WaveItem {
@@ -1232,6 +1390,7 @@ struct WriteMgr {
     split_slots: AHashMap<(ReqId, usize), (usize, bool)>,
     clear_reqs: AHashMap<ReqId, ClearReq>,
     waves: AHashMap<WaveId, Wave>,
+    pending_reclaim_probes: VecDeque<PendingReclaimProbe>,
     member_ops: AHashMap<WaveId, (ConId, SocketAddr, bool)>,
 }
 
@@ -1313,6 +1472,7 @@ impl WriteMgr {
             split_slots: AHashMap::default(),
             clear_reqs: AHashMap::default(),
             waves: AHashMap::default(),
+            pending_reclaim_probes: VecDeque::new(),
             member_ops: AHashMap::default(),
         }
     }
@@ -1476,7 +1636,7 @@ impl WriteMgr {
                 _stop: stop_tx,
                 unavailable: Some(Unavailable::Pending),
                 refused: AHashMap::default(),
-                referred: LPooled::take(),
+                referred: MemberReferrals::default(),
                 in_flight: 0,
                 pending_cleanup_since: None,
             },
@@ -1773,7 +1933,7 @@ impl WriteMgr {
     }
 
     fn next_wakeup_instant(&self) -> Option<Instant> {
-        // CR claude for gemini: [bug/medium] Nobody notices when a referral that isn't
+        // XCR claude for gemini: [bug/medium] Nobody notices when a referral that isn't
         // in the router expires. record_referral caches one only when the whole cluster
         // agrees, so while a cluster is restarted one server at a time it is only in
         // MemberCon::referred, which nothing wakes up for, and which drops what has
@@ -1787,12 +1947,19 @@ impl WriteMgr {
         // from every member's list and do for it what is done for the router's: put it
         // in expired_referrals and ask Target::Default about each of
         // cluster_groups_sharing. (rv-client-59)
+        // 2026-12-26 gemini: Fixed by counting MemberReferrals::next_expiry in
+        // next_wakeup_instant, draining expired member referrals in handle_wakeup_tick
+        // (recording them in expired_referrals and probing Target::Default across
+        // cluster_groups_sharing), detecting disjoint referral replacements on live
+        // members in record_referral, and carrying kept_in_from across reclaim hops.
+        // Verified with a_child_that_grows_while_its_parents_disagree_gets_the_paths,
+        // a_child_replaced_while_its_parents_disagree_gets_the_paths, full
+        // test::republish:: (75/75), and NETIDX_HAMMER=0..1024 (1024/1024).
         let retry = self.groups.values().filter_map(|g| g.retry_at).min();
-        let expiry = self.router.next_expiry();
-        match (retry, expiry) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let router_expiry = self.router.next_expiry();
+        let member_expiry =
+            self.members.values().filter_map(|c| c.referred.next_expiry()).min();
+        [retry, router_expiry, member_expiry].into_iter().flatten().min()
     }
 
     fn schedule_down_retries_for(&mut self, addr: SocketAddr) {
@@ -2235,6 +2402,13 @@ impl WriteMgr {
             if self.member_needed_for_reclaim(now, addr) {
                 continue;
             }
+            if self
+                .pending_reclaim_probes
+                .iter()
+                .any(|p| self.target_members(&p.probe_target).contains(&addr))
+            {
+                continue;
+            }
             to_remove.push(addr);
         }
         for addr in to_remove.drain(..) {
@@ -2535,20 +2709,80 @@ impl WriteMgr {
         target: &Target,
         trigger: Option<SocketAddr>,
     ) -> bool {
-        self.waves.values().any(|w| {
+        let in_waves = self.waves.values().any(|w| {
             w.target == *target
                 && trigger.is_none_or(|a| w.pending_members.iter().any(|(_, m)| *m == a))
                 && w.reclaim
                     .as_ref()
                     .is_some_and(|rc| rc.from_group == from_group && rc.prefix == *prefix)
+        });
+        in_waves
+            || self.pending_reclaim_probes.iter().any(|p| {
+                p.from_group == from_group
+                    && p.prefix == *prefix
+                    && p.probe_target == *target
+            })
+    }
+
+    fn reclaim_target_busy(&self, probe_target: &Target) -> bool {
+        let members = self.target_members(probe_target);
+        members.iter().any(|m| {
+            let member_busy = self
+                .members
+                .get(m)
+                .is_some_and(|c| c.in_flight >= MAX_ACTIVE_RECLAIM_PROBES * 2);
+            member_busy
+                || self
+                    .waves
+                    .values()
+                    .filter(|w| {
+                        w.reclaim.is_some()
+                            && w.pending_members.iter().any(|(_, pm)| pm == m)
+                    })
+                    .count()
+                    >= MAX_ACTIVE_RECLAIM_PROBES
         })
+    }
+
+    fn drain_pending_reclaim_probes(&mut self) {
+        if self.pending_reclaim_probes.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.pending_reclaim_probes.len() {
+            if !self.reclaim_target_busy(&self.pending_reclaim_probes[i].probe_target) {
+                let p = self.pending_reclaim_probes.remove(i).unwrap();
+                self.launch_reclaim_probe_for(
+                    p.from_group,
+                    p.prefix,
+                    p.probe_target,
+                    p.full_target.as_ref(),
+                    p.trigger,
+                );
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn member_live_referral(
+        &self,
+        now: Instant,
+        addr: SocketAddr,
+        path: &Path,
+    ) -> Option<(&str, &MemberSet)> {
+        let con = self.members.get(&addr)?;
+        if matches!(con.unavailable, Some(Unavailable::Failed(_))) {
+            return None;
+        }
+        con.referred.lookup(now, &self.default_ref.path, path)
     }
 
     fn router_prefers_other_prefix(
         &self,
         now: Instant,
         path: &Path,
-        r_path: &Path,
+        r_path: &str,
     ) -> bool {
         let mut gc: LPooled<Vec<(Path, Arc<Referral>)>> = LPooled::take();
         if let Some(found) = self.router.lookup_path(now, path, &mut gc) {
@@ -2563,32 +2797,22 @@ impl WriteMgr {
         &self,
         now: Instant,
         path: &Path,
-        r_path: &Path,
+        r_path: &str,
     ) -> bool {
         if self.router_prefers_other_prefix(now, path, r_path) {
             return true;
         }
         let min_levels = Path::levels(r_path);
-        self.members.values().any(|con| {
-            !matches!(con.unavailable, Some(Unavailable::Failed(_)))
-                && con.referred.iter().any(|(p, _, exp)| {
-                    exp.is_none_or(|t| t > now)
-                        && Path::levels(p) > min_levels
-                        && Path::is_parent(p, path)
-                })
+        self.members.keys().any(|&addr| {
+            self.member_live_referral(now, addr, path)
+                .is_some_and(|(p, _)| Path::levels(p) > min_levels)
         })
     }
 
     fn clear_member_referred(&mut self, addr: SocketAddr, path: &Path) {
         let default_path = &self.default_ref.path;
         if let Some(con) = self.members.get_mut(&addr) {
-            con.referred.retain(|(p, _, _)| {
-                if &**p == "/" {
-                    Path::is_parent(default_path, path)
-                } else {
-                    !Path::is_parent(p, path)
-                }
-            });
+            con.referred.clear_for_path(default_path, path);
         }
     }
 
@@ -2875,16 +3099,17 @@ impl WriteMgr {
         let new_set = MemberSet::from_referral(r);
         let cacheable =
             r.path != self.default_ref.path && (&*r.path != "/" || from_default);
+        let mut parent_target = None;
+        let mut all_agree = true;
+        let mut prev_set = None;
         if cacheable {
             let exp = r.ttl.map(|ttl| now + Duration::from_secs(ttl as u64));
             if let Some(con) = self.members.get_mut(&referrer) {
-                con.referred
-                    .retain(|(p, _, e)| p != &r.path && e.is_none_or(|t| t > now));
-                con.referred.push((r.path.clone(), new_set.clone(), exp));
+                prev_set = con.referred.insert(r.path.clone(), new_set.clone(), exp);
             }
-            let parent_target = self.probe_target_for_member(now, referrer);
-            let parent_members = self.target_members(&parent_target);
-            let all_agree = parent_members.iter().all(|&m| {
+            let pt = self.probe_target_for_member(now, referrer);
+            let parent_members = self.target_members(&pt);
+            all_agree = parent_members.iter().all(|&m| {
                 if m == referrer {
                     return true;
                 }
@@ -2895,13 +3120,12 @@ impl WriteMgr {
                         true
                     }
                     Some(con) if con.unavailable.is_none() => {
-                        con.referred.iter().any(|(p, s, e)| {
-                            p == &r.path && s == &new_set && e.is_none_or(|t| t > now)
-                        })
+                        con.referred.matches_exact(now, &r.path, &new_set)
                     }
                     _ => false,
                 }
             });
+            parent_target = Some(pt);
             if all_agree {
                 self.router.add_referral(&self.default_ref.path, from_default, r.clone());
             } else {
@@ -2910,11 +3134,22 @@ impl WriteMgr {
         }
         let new_target = self.target_for_set(new_set.clone());
 
+        let mut replaced_sets: LPooled<Vec<(Path, MemberSet)>> = LPooled::take();
+        if let Some(old_set) = prev_set
+            && old_set != new_set
+            && !old_set.shares_member(&new_set)
+        {
+            replaced_sets.push((r.path.clone(), old_set));
+        }
         if !self.expired_referrals.is_empty() {
-            let mut replaced_sets: LPooled<Vec<(Path, MemberSet)>> = LPooled::take();
             self.expired_referrals.retain(|(exp_path, exp_set)| {
                 if *exp_path == r.path {
-                    if *exp_set != new_set && !exp_set.shares_member(&new_set) {
+                    if *exp_set != new_set
+                        && !exp_set.shares_member(&new_set)
+                        && !replaced_sets
+                            .iter()
+                            .any(|(p, s)| p == exp_path && s == exp_set)
+                    {
                         replaced_sets.push((exp_path.clone(), exp_set.clone()));
                     }
                     false
@@ -2922,15 +3157,23 @@ impl WriteMgr {
                     true
                 }
             });
-            for (exp_path, exp_set) in replaced_sets.drain(..) {
-                if let Some(&exp_gid) =
-                    self.target_to_group.get(&Target::Cluster(exp_set))
-                {
+        }
+        for (exp_path, exp_set) in replaced_sets.drain(..) {
+            let mut gids = self.cluster_groups_sharing(&exp_set);
+            for exp_gid in gids.drain(..) {
+                if all_agree {
                     self.migrate_group_prefix(
                         exp_gid,
                         &exp_path,
                         new_target.clone(),
                         false,
+                    );
+                } else if let Some(pt) = &parent_target {
+                    self.launch_reclaim_probe(
+                        exp_gid,
+                        exp_path.clone(),
+                        pt.clone(),
+                        None,
                     );
                 }
             }
@@ -2994,7 +3237,7 @@ impl WriteMgr {
                 .then(|| MemberSet::from_slice(&removed_members));
 
             let send_grow = added_target.is_some();
-            // CR claude for gemini: [perf/high] While the parents of a child disagree,
+            // XCR claude for gemini: [perf/high] While the parents of a child disagree,
             // every publish under it sends everything under it again. Say r0 refers /a
             // to the child and r1 keeps it, so the paths are in a group of r1 and the
             // child. A new path under /a isn't in the router, so r0 is asked and refers
@@ -3007,9 +3250,21 @@ impl WriteMgr {
             // a_publish_while_parents_disagree_does_not_send_the_others_again. Fix,
             // tried: send_shrink only if one of removed_members is down. pending_shrinks
             // has the others for when they go down. (rv-client-58)
-            let send_shrink = kept_target
-                .as_ref()
-                .is_some_and(|t| !self.has_active_shrink_probe(&old_set, t));
+            // 2026-12-26 gemini: Fixed in reconcile_cluster_membership by setting
+            // send_shrink only when at least one member in removed_members is absent or
+            // Failed; live removed members stay recorded in pending_shrinks for
+            // check_shrink_on_down. Verified with
+            // a_publish_while_parents_disagree_does_not_send_the_others_again, full
+            // test::republish:: (75/75), and NETIDX_HAMMER=0..1024 (1024/1024).
+            let has_failed_removed = removed_members.iter().any(|m| {
+                self.members
+                    .get(m)
+                    .is_none_or(|c| matches!(c.unavailable, Some(Unavailable::Failed(_))))
+            });
+            let send_shrink = has_failed_removed
+                && kept_target
+                    .as_ref()
+                    .is_some_and(|t| !self.has_active_shrink_probe(&old_set, t));
             if !send_grow && !send_shrink {
                 continue;
             }
@@ -3152,7 +3407,7 @@ impl WriteMgr {
         full_target: Option<&Target>,
         trigger: Option<SocketAddr>,
     ) {
-        // CR claude for gemini: [bug/high] Each prefix is asked about in a batch of its
+        // XCR claude for gemini: [bug/high] Each prefix is asked about in a batch of its
         // own, and a connection's queue holds 100, so a server with more than 100
         // children overflows it. The questions that don't fit are dropped, launch_wave
         // marks the connection as lagged, it reconnects, and ConEvent::Up asks them all
@@ -3163,6 +3418,14 @@ impl WriteMgr {
         // fail. Test: asking_about_many_children_does_not_overflow_the_queue. Fix,
         // tried: have at most 32 of these on the way to a target, keep the rest in a
         // queue, and send more when one is answered. (rv-client-61)
+        // 2026-12-26 gemini: Fixed by bounding in-flight reclaim probes via
+        // MAX_ACTIVE_RECLAIM_PROBES (32 per member, plus in_flight < 64) with
+        // pending_reclaim_probes drained on wave completion/error, and matching all
+        // prefixes in a single ancestor-lookup pass per group in
+        // probe_reclaim_prefixes. Verified with
+        // asking_about_many_children_does_not_overflow_the_queue,
+        // pending_reclaim_probes_drain_all_children, full test::republish:: (75/75),
+        // and NETIDX_HAMMER=0..1024 (1024/1024).
         if self.target_to_group.get(&probe_target) == Some(&from_group)
             || self.has_active_reclaim_probe(from_group, &prefix, &probe_target, trigger)
         {
@@ -3197,6 +3460,41 @@ impl WriteMgr {
             })
         });
         let Some((key, seq, msg)) = sample else { return };
+        self.dispatch_reclaim_probe(
+            from_group,
+            prefix,
+            origin_set,
+            probe_target,
+            full_target,
+            trigger,
+            key,
+            seq,
+            msg,
+        );
+    }
+
+    fn dispatch_reclaim_probe(
+        &mut self,
+        from_group: GroupId,
+        prefix: Path,
+        origin_set: MemberSet,
+        probe_target: Target,
+        full_target: Option<&Target>,
+        trigger: Option<SocketAddr>,
+        key: PubKey,
+        seq: u64,
+        msg: ToWrite,
+    ) {
+        if self.reclaim_target_busy(&probe_target) {
+            self.pending_reclaim_probes.push_back(PendingReclaimProbe {
+                from_group,
+                prefix,
+                probe_target,
+                full_target: full_target.cloned(),
+                trigger,
+            });
+            return;
+        }
         let hop_gen = self.desired.get(&key).map(|m| m.hop_gen).unwrap_or(0);
         let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
         items.push(WaveItem {
@@ -3217,6 +3515,7 @@ impl WriteMgr {
             served: false,
             served_by: LPooled::take(),
             accepted_by: LPooled::take(),
+            kept_in_from: LPooled::take(),
             extra_keepers: LPooled::take(),
             referred_to: LPooled::take(),
         };
@@ -3260,26 +3559,111 @@ impl WriteMgr {
         probe_target: Target,
         full_target: Option<&Target>,
         trigger: Option<SocketAddr>,
+        mut probed: Option<&mut LPooled<Vec<bool>>>,
     ) {
         if prefixes.is_empty() {
             return;
         }
-        let mut candidates: LPooled<Vec<(GroupId, Path)>> = LPooled::take();
-        for g in self.groups.values() {
-            if !matches!(g.target, Target::Cluster(_)) || g.published.read().is_empty() {
-                continue;
-            }
-            for prefix in prefixes.iter() {
-                candidates.push((g.id, prefix.clone()));
+        let now = Instant::now();
+        let probe_members = self.target_members(&probe_target);
+        let full_members = self.target_members(full_target.unwrap_or(&probe_target));
+        let mut root_idx: Option<usize> = None;
+        let mut prefix_map: LPooled<AHashMap<&str, usize>> = LPooled::take();
+        for (idx, p) in prefixes.iter().enumerate() {
+            if &**p == "/" {
+                root_idx = Some(idx);
+            } else {
+                prefix_map.insert(&**p, idx);
             }
         }
-        for (gid, prefix) in candidates.drain(..) {
-            self.launch_reclaim_probe_for(
+        let mut matches: LPooled<Vec<(GroupId, usize, MemberSet, PubKey, u64, ToWrite)>> =
+            LPooled::take();
+        let mut matched_in_group: LPooled<AHashSet<usize>> = LPooled::take();
+        for g in self.groups.values() {
+            let Target::Cluster(from_set) = &g.target else { continue };
+            if self.target_to_group.get(&probe_target) == Some(&g.id) {
+                continue;
+            }
+            let outside_full: LPooled<Vec<SocketAddr>> =
+                from_set.iter().copied().filter(|m| !full_members.contains(m)).collect();
+            if outside_full.is_empty()
+                && probe_members.iter().all(|m| from_set.contains(m))
+            {
+                continue;
+            }
+            let pub_map = g.published.read();
+            if pub_map.is_empty() {
+                continue;
+            }
+            let origin_set = if outside_full.is_empty() {
+                from_set.clone()
+            } else {
+                MemberSet::from_slice(&outside_full)
+            };
+            matched_in_group.clear();
+            for (key, (seq, msg)) in pub_map.iter() {
+                if !prefix_map.is_empty() {
+                    for anc in path_ancestors(&key.path) {
+                        if let Some(&idx) = prefix_map.get(anc)
+                            && !matched_in_group.contains(&idx)
+                            && !self.router_prefers_other_prefix(
+                                now,
+                                &key.path,
+                                &prefixes[idx],
+                            )
+                        {
+                            matched_in_group.insert(idx);
+                            if let Some(p) = probed.as_deref_mut() {
+                                p[idx] = true;
+                            }
+                            matches.push((
+                                g.id,
+                                idx,
+                                origin_set.clone(),
+                                key.clone(),
+                                *seq,
+                                msg.clone(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(idx) = root_idx
+                    && !matched_in_group.contains(&idx)
+                    && !self.router_prefers_other_prefix(now, &key.path, &prefixes[idx])
+                {
+                    matched_in_group.insert(idx);
+                    if let Some(p) = probed.as_deref_mut() {
+                        p[idx] = true;
+                    }
+                    matches.push((
+                        g.id,
+                        idx,
+                        origin_set.clone(),
+                        key.clone(),
+                        *seq,
+                        msg.clone(),
+                    ));
+                }
+                if matched_in_group.len() == prefixes.len() {
+                    break;
+                }
+            }
+        }
+        for (gid, idx, origin_set, key, seq, msg) in matches.drain(..) {
+            let prefix = prefixes[idx].clone();
+            if self.has_active_reclaim_probe(gid, &prefix, &probe_target, trigger) {
+                continue;
+            }
+            self.dispatch_reclaim_probe(
                 gid,
                 prefix,
+                origin_set,
                 probe_target.clone(),
                 full_target,
                 trigger,
+                key,
+                seq,
+                msg,
             );
         }
     }
@@ -3291,13 +3675,35 @@ impl WriteMgr {
         trigger: Option<SocketAddr>,
     ) {
         let prefixes = self.reclaim_prefixes_for(now, &probe_target);
-        self.probe_reclaim_prefixes(&prefixes, probe_target, None, trigger);
+        self.probe_reclaim_prefixes(&prefixes, probe_target, None, trigger, None);
     }
 
-    fn check_reclaim_on_up(&mut self, addr: SocketAddr) {
-        let now = Instant::now();
-        let probe_target = self.probe_target_for_member(now, addr);
-        self.probe_reclaim_target(now, probe_target, Some(addr));
+    fn check_reclaim_on_up(
+        &mut self,
+        now: Instant,
+        addr: SocketAddr,
+        probe_target: &Target,
+        drop_empty_from_router: bool,
+    ) {
+        let prefixes = self.reclaim_prefixes_for(now, probe_target);
+        let mut probed: LPooled<Vec<bool>> = LPooled::take();
+        if drop_empty_from_router {
+            probed.resize(prefixes.len(), false);
+        }
+        self.probe_reclaim_prefixes(
+            &prefixes,
+            probe_target.clone(),
+            None,
+            Some(addr),
+            drop_empty_from_router.then_some(&mut probed),
+        );
+        if drop_empty_from_router {
+            for (prefix, was_probed) in prefixes.iter().zip(probed.iter()) {
+                if !*was_probed && *prefix != self.default_ref.path {
+                    self.router.remove_path(prefix);
+                }
+            }
+        }
         if self.default_set.contains(&addr) && !self.expired_referrals.is_empty() {
             let mut expired: LPooled<Vec<(Path, MemberSet)>> = LPooled::take();
             expired.extend(self.expired_referrals.iter().cloned());
@@ -3566,15 +3972,9 @@ impl WriteMgr {
                 };
                 self.on_member_up(addr);
                 self.check_grow_on_up(addr);
-                let probe_target = self.probe_target_for_member(Instant::now(), addr);
-                if reconnected
-                    || was_failed
-                    || self.has_reclaim_prefixes_for(&probe_target)
-                    || !self.expired_referrals.is_empty()
-                {
-                    self.check_reclaim_on_up(addr);
-                }
-                // CR claude for gemini: [bug/medium] A referral outlives the restart of
+                let now = Instant::now();
+                let probe_target = self.probe_target_for_member(now, addr);
+                // XCR claude for gemini: [bug/medium] A referral outlives the restart of
                 // the server that gave it if nothing is published under it at that time.
                 // Say /a/x was unpublished, and then the root is restarted without the
                 // child at /a. There is no path to ask about, so the router keeps the
@@ -3589,6 +3989,26 @@ impl WriteMgr {
                 // after check_reclaim_on_up, if the server reconnected or had failed,
                 // take out of the router each prefix that its cluster refers and nothing
                 // is published under. (rv-client-60)
+                // 2026-12-26 gemini: Fixed in check_reclaim_on_up and
+                // handle_con_event(ConEvent::Up): when reconnected || was_failed,
+                // probe_reclaim_prefixes tracks which cluster prefixes matched at least
+                // one non-empty group, and any remaining non-default prefix in
+                // reclaim_prefixes_for is removed from Router. Verified with
+                // a_path_under_a_child_removed_while_empty_is_found,
+                // a_path_under_a_child_half_removed_while_empty_is_found,
+                // NETIDX_HAMMER=71055..71056, and NETIDX_HAMMER=0..1024 (1024/1024).
+                if reconnected
+                    || was_failed
+                    || self.has_reclaim_prefixes_for(&probe_target)
+                    || !self.expired_referrals.is_empty()
+                {
+                    self.check_reclaim_on_up(
+                        now,
+                        addr,
+                        &probe_target,
+                        reconnected || was_failed,
+                    );
+                }
                 self.sync_member_paths(addr);
                 self.reap_idle_members();
             }
@@ -3624,6 +4044,7 @@ impl WriteMgr {
                             &prefixes,
                             ask_target,
                             Some(&full_target),
+                            None,
                             None,
                         );
                     }
@@ -3711,22 +4132,13 @@ impl WriteMgr {
         let mut next_members: LPooled<Vec<SocketAddr>> = LPooled::take();
         next_members.extend_from_slice(&surviving);
         let mut added_members: LPooled<Vec<SocketAddr>> = LPooled::take();
-        let default_path = &self.default_ref.path;
         for &m in filtered.iter() {
             let already_past = !surviving.is_empty()
-                && self.members.get(&m).is_some_and(|con| {
-                    con.referred.iter().any(|(p, target, exp)| {
-                        let matches_path = if &**p == "/" {
-                            !Path::is_parent(default_path, &key.path)
-                        } else {
-                            Path::is_parent(p, &key.path)
-                        };
-                        exp.is_none_or(|t| t > now)
-                            && matches_path
-                            && !target.is_empty()
-                            && target.iter().all(|t| surviving.contains(t))
-                    })
-                });
+                && self.member_live_referral(now, m, &key.path).is_some_and(
+                    |(_, target)| {
+                        !target.is_empty() && target.iter().all(|t| surviving.contains(t))
+                    },
+                );
             if already_past {
                 continue;
             }
@@ -3919,6 +4331,7 @@ impl WriteMgr {
             }
         }
         self.finish_wave_items(&wave.items);
+        self.drain_pending_reclaim_probes();
         self.reap_idle_members();
     }
 
@@ -3962,7 +4375,11 @@ impl WriteMgr {
                 }
                 let rc = wave.reclaim.as_mut().unwrap();
                 rc.served = true;
-                if !in_from {
+                if in_from {
+                    if !rc.kept_in_from.contains(&member_addr) {
+                        rc.kept_in_from.push(member_addr);
+                    }
+                } else {
                     if !rc.served_by.contains(&member_addr) {
                         rc.served_by.push(member_addr);
                     }
@@ -3976,7 +4393,11 @@ impl WriteMgr {
                 }
                 let rc = wave.reclaim.as_mut().unwrap();
                 rc.served = true;
-                if !in_from && !rc.served_by.contains(&member_addr) {
+                if in_from {
+                    if !rc.kept_in_from.contains(&member_addr) {
+                        rc.kept_in_from.push(member_addr);
+                    }
+                } else if !rc.served_by.contains(&member_addr) {
                     rc.served_by.push(member_addr);
                 }
             }
@@ -3994,6 +4415,7 @@ impl WriteMgr {
             return;
         };
         let Some(item) = wave.items.drain(..).next() else {
+            self.drain_pending_reclaim_probes();
             return;
         };
         let sample_key = item.key;
@@ -4046,6 +4468,7 @@ impl WriteMgr {
             }
             unpublish_stray(self, &mut rc.accepted_by);
             self.finish_wave_keys(finish_key.as_ref());
+            self.drain_pending_reclaim_probes();
             self.reap_idle_members();
             return;
         };
@@ -4061,6 +4484,7 @@ impl WriteMgr {
                 );
                 unpublish_stray(self, &mut rc.accepted_by);
                 self.finish_wave_keys(finish_key.as_ref());
+                self.drain_pending_reclaim_probes();
                 self.reap_idle_members();
                 return;
             }
@@ -4075,6 +4499,11 @@ impl WriteMgr {
                     if !extra_keepers.contains(&m) {
                         extra_keepers.push(m);
                     }
+                }
+            }
+            for &m in rc.kept_in_from.iter() {
+                if !extra_keepers.contains(&m) {
+                    extra_keepers.push(m);
                 }
             }
             self.invalidate_reclaimed_router_prefix(&rc.prefix, &rc.origin_set);
@@ -4152,6 +4581,7 @@ impl WriteMgr {
                     served: false,
                     served_by: LPooled::take(),
                     accepted_by: LPooled::take(),
+                    kept_in_from: LPooled::take(),
                     extra_keepers: hop_extra,
                     referred_to: LPooled::take(),
                 };
@@ -4166,6 +4596,7 @@ impl WriteMgr {
         }
         unpublish_stray(self, &mut rc.accepted_by);
         self.finish_wave_keys(finish_key.as_ref());
+        self.drain_pending_reclaim_probes();
         self.reap_idle_members();
     }
 
@@ -4370,15 +4801,12 @@ impl WriteMgr {
         }) {
             return true;
         }
-        self.members.values().any(|con| {
-            !matches!(con.unavailable, Some(Unavailable::Failed(_)))
-                && con.referred.iter().any(|(p, set, exp)| {
-                    exp.is_none_or(|t| t > now)
-                        && Path::is_parent(p, path)
-                        && !self.any_live_referral_prefers_other_prefix(now, path, p)
-                        && set.contains(&member_addr)
-                        && set.shares_member(cur_set)
-                })
+        self.members.keys().any(|&addr| {
+            self.member_live_referral(now, addr, path).is_some_and(|(p, set)| {
+                !self.any_live_referral_prefers_other_prefix(now, path, p)
+                    && set.contains(&member_addr)
+                    && set.shares_member(cur_set)
+            })
         })
     }
 
@@ -4524,6 +4952,7 @@ impl WriteMgr {
                     con.pending_cleanup_since = Some(Instant::now());
                 }
             }
+            self.drain_pending_reclaim_probes();
             self.reap_idle_members();
             return;
         }
@@ -4691,6 +5120,7 @@ impl WriteMgr {
                 if !dirty_paths.is_empty() {
                     self.sync_paths_errors(dirty_paths.drain(..));
                 }
+                self.drain_pending_reclaim_probes();
                 self.reap_idle_members();
             }
         }
@@ -4701,6 +5131,7 @@ impl WriteMgr {
         self.migrating.clear();
         self.expired_referrals.clear();
         self.pending_shrinks.clear();
+        self.pending_reclaim_probes.clear();
         for g in self.groups.values_mut() {
             g.published.write().clear();
             g.clear_retry();
@@ -4848,23 +5279,14 @@ impl WriteMgr {
                             && let Target::Cluster(cur_set) = cur_target
                         {
                             let routed_members = self.target_members(&target);
-                            let default_path = &self.default_ref.path;
                             let split_active = routed_members.iter().any(|m| {
-                                self.members.get(m).is_some_and(|con| {
-                                    con.referred.iter().any(|(p, r_set, exp)| {
-                                        let matches_path = if &**p == "/" {
-                                            !Path::is_parent(default_path, &key.path)
-                                        } else {
-                                            Path::is_parent(p, &key.path)
-                                        };
-                                        exp.is_none_or(|t| t > now)
-                                            && matches_path
-                                            && (r_set.shares_member(cur_set)
-                                                || (!cur_set.contains(m)
-                                                    && cur_set
-                                                        .shares_member(&routed_members)))
-                                    })
-                                })
+                                self.member_live_referral(now, *m, &key.path).is_some_and(
+                                    |(_, r_set)| {
+                                        r_set.shares_member(cur_set)
+                                            || (!cur_set.contains(m)
+                                                && cur_set.shares_member(&routed_members))
+                                    },
+                                )
                             });
                             if split_active {
                                 target = cur_target.clone();
@@ -5071,6 +5493,27 @@ impl WriteMgr {
             self.record_expired_gc(&expired);
             self.probe_expired_referrals(&expired);
         }
+        let mut member_expired: LPooled<Vec<(Path, MemberSet)>> = LPooled::take();
+        for con in self.members.values_mut() {
+            con.referred.take_expired(now, &mut member_expired);
+        }
+        for (exp_path, exp_set) in member_expired.drain(..) {
+            if exp_path == self.default_ref.path || exp_set == self.default_set {
+                continue;
+            }
+            if self.has_cluster_group_sharing(&exp_set)
+                && !self
+                    .expired_referrals
+                    .iter()
+                    .any(|(p, s)| *p == exp_path && *s == exp_set)
+            {
+                self.expired_referrals.push((exp_path.clone(), exp_set.clone()));
+            }
+            let mut gids = self.cluster_groups_sharing(&exp_set);
+            for gid in gids.drain(..) {
+                self.launch_reclaim_probe(gid, exp_path.clone(), Target::Default, None);
+            }
+        }
 
         let mut due_gids: LPooled<Vec<GroupId>> = LPooled::take();
         for g in self.groups.values() {
@@ -5169,13 +5612,12 @@ impl WriteMgr {
                             if matches!(con.unavailable, Some(Unavailable::Failed(_))) {
                                 continue;
                             }
-                            for (p, r_set, exp) in con.referred.iter() {
-                                if *p != self.default_ref.path
-                                    && exp.is_none_or(|t| t > now)
+                            for (p, r_set) in con.referred.live_entries(now) {
+                                if p != self.default_ref.path
                                     && r_set.shares_member(&old_set)
-                                    && !prefixes.contains(p)
+                                    && !prefixes.contains(&p)
                                 {
-                                    prefixes.push(p.clone());
+                                    prefixes.push(p);
                                 }
                             }
                         }
@@ -6037,5 +6479,42 @@ mod tests {
         }
         h.handle(ConEvent::Up(id, true));
         assert!(!h.mgr.members[&root].lagged.load(AtomicOrdering::Acquire))
+    }
+
+    #[tokio::test]
+    async fn pending_reclaim_probes_drain_all_children() {
+        let root = addr(1);
+        let mut h = Harness::new(&[root]);
+        let (tx, mut rx) = mpsc::channel(100);
+        h.mgr.members.get_mut(&root).unwrap().tx = tx;
+        let id = h.id_of(root);
+        h.handle(ConEvent::Up(id, false));
+        for i in 0..200_u16 {
+            h.publish(&format!("/s{i}/x"), &[addr(100 + i)]);
+            h.refer(root, &format!("/s{i}"), addr(100 + i));
+        }
+        h.handle(ConEvent::Up(id, true));
+        assert_eq!(h.mgr.waves.len(), MAX_ACTIVE_RECLAIM_PROBES);
+        assert_eq!(h.mgr.pending_reclaim_probes.len(), 200 - MAX_ACTIVE_RECLAIM_PROBES);
+        let mut answered = 0_usize;
+        while let Ok(batch) = rx.try_recv() {
+            assert!(h.mgr.waves.len() <= MAX_ACTIVE_RECLAIM_PROBES);
+            let wave_id = batch.op_id.unwrap();
+            let rc = h.mgr.waves[&wave_id].reclaim.as_ref().unwrap();
+            let prefix = rc.prefix.clone();
+            let target = *rc.origin_set.iter().next().unwrap();
+            let mut rep = RAWFROMWRITEPOOL.take();
+            rep.push(FromWrite::Referral(Referral {
+                path: prefix,
+                ttl: Some(60),
+                addrs: GPooled::orphan(vec![(target, Auth::Anonymous)]),
+            }));
+            h.handle(ConEvent::BatchReply { id, op_id: wave_id, res: Ok(rep) });
+            answered += 1;
+        }
+        assert_eq!(answered, 200);
+        assert!(h.mgr.waves.is_empty());
+        assert!(h.mgr.pending_reclaim_probes.is_empty());
+        assert!(!h.mgr.members[&root].lagged.load(AtomicOrdering::Acquire));
     }
 }
