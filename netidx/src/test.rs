@@ -1478,25 +1478,22 @@ mod republish {
         }
     }
 
-    /// More paths than a connection's queue has room for go to a new child.
+    /// More paths than a connection's queue has room for leave a removed child.
     #[tokio::test(flavor = "multi_thread")]
     async fn many_paths_that_move_at_once_all_leave_the_old_member() {
         let _ = env_logger::try_init();
-        let (moving, staying, sub) = (free_port(), free_port(), free_port());
-        let both = [moving, staying];
-        let old = start_member(&both, 120, 0).await;
-        let _staying = start_member(&both, 120, 1).await;
-        let w = writer(&[addr(moving), addr(staying)]);
+        let (root, sub) = (free_port(), free_port());
+        let old = start(cfg_with(&[root], 120, None, vec![child("/s", sub)]), 0).await;
+        let _sub = start(cfg_with(&[sub], 120, Some(child("/s", root)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
         let paths = (0..300).map(|i| p(&format!("/s/{i}"))).collect::<Vec<_>>();
         w.publish(paths.iter().cloned().chain([p("/keep")])).await.unwrap();
-        converges_to("before", &reader(addr(staying)), &paths, &paths).await;
+        converges_to("before", &reader(addr(sub)), &paths, &paths).await;
         drop(old);
-        let _sub =
-            start(cfg_with(&[sub], 120, Some(child("/s", moving)), vec![]), 0).await;
-        let _moving = start(cfg_with(&both, 120, None, vec![child("/s", sub)]), 0).await;
+        let _root = start(cfg_with(&[root], 120, None, vec![]), 0).await;
         poke(&w).await;
-        converges_to("the child", &reader(addr(sub)), &paths, &paths).await;
-        converges_to("the old member", &reader(addr(staying)), &paths, &[]).await;
+        converges_to("root", &reader(addr(root)), &paths, &paths).await;
+        converges_to("the old child", &reader(addr(sub)), &paths, &[]).await;
     }
 
     fn child_for_a_second(path: &str, port: u16) -> sfile::Referral {

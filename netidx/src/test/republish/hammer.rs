@@ -273,6 +273,8 @@ struct Plan {
     lost: Option<usize>,
     /// the resolvers of a cluster that is removed go on running
     kept: bool,
+    /// newly started resolvers refuse reads for one writer ttl
+    delay_reads: bool,
 }
 
 impl Plan {
@@ -317,6 +319,7 @@ impl Plan {
         Plan {
             lost,
             kept: rng.random(),
+            delay_reads: rng.random(),
             seed,
             referral_ttl: Some(if forever { 3600 } else { 1 }),
             layouts,
@@ -511,7 +514,8 @@ impl Domain {
         };
         let parent = view.parent.as_ref().map(|hosts| refer(view.cluster.mount, hosts));
         let children = view.children.iter().map(|(m, hosts)| refer(m, hosts)).collect();
-        cfg_with(&ports, 120, parent, children)
+        let ttl = if self.plan.delay_reads { 4 } else { 120 };
+        cfg_with(&ports, ttl, parent, children)
     }
 
     fn client_cfg(&self, cluster: &Cluster) -> cfile::Config {
@@ -527,7 +531,7 @@ impl Domain {
         }
         self.hosts[host].up = None;
         let id = view.cluster.hosts.iter().position(|h| *h == host).unwrap();
-        let server = start(self.server_cfg(&view), id).await;
+        let server = start_with(self.server_cfg(&view), self.plan.delay_reads, id).await;
         self.views.push(view.clone());
         self.hosts[host].up = Some((server, view))
     }
@@ -677,7 +681,8 @@ impl Domain {
         if accepted.is_empty() {
             return Ok(());
         }
-        let deadline = time::Instant::now() + Duration::from_secs(2);
+        let deadline = time::Instant::now()
+            + Duration::from_secs(if self.plan.delay_reads { 8 } else { 2 });
         loop {
             let up = self.hosts.iter().filter(|h| h.up.is_some());
             let all = future::join_all(up.map(|h| self.look_at(h))).await;
@@ -735,8 +740,7 @@ impl Domain {
     }
 
     /// The resolvers that keep `path`, following referrals from all of `from`,
-    /// or `None` if some way leads nowhere, or if it depends on who answers:
-    /// members that serve the same mount don't agree, or one has moved to another
+    /// or `None` if some way leads nowhere, or if one has moved to another
     /// cluster and not all are there to ask.
     fn reached(
         &self,
@@ -751,12 +755,6 @@ impl Domain {
             return None;
         }
         let up = || from.iter().copied().filter(|h| self.reachable(*h));
-        let mut says = BTreeMap::new();
-        for v in up().map(|h| self.view(h)) {
-            if *says.entry(v.cluster.mount).or_insert(v.refers(path)) != v.refers(path) {
-                return None;
-            }
-        }
         let gone = |h: &usize| !self.reachable(*h);
         let moved = |h: &usize| up().any(|u| !self.view(u).cluster.hosts.contains(h));
         if from.iter().any(|h| gone(h) && moved(h)) {
@@ -789,11 +787,9 @@ impl Domain {
     /// tree is being changed it may not be, and then what is there is unknown. So
     /// it is while a cluster that `path` may have been handed to is down: it stays
     /// there until that cluster says otherwise. A member that has joined the
-    /// writer's own cluster is one it hears of only from its config. And where two
-    /// clusters both claim `path`, it is in one of them. One that has been told of a
-    /// member that is to leave doesn't lead to it, though it has yet to leave. Nor is
-    /// anything certain while some of the writer's own cluster keep `path` and others
-    /// send it away, as when half of them have joined their parent.
+    /// writer's own cluster is one it hears of only from its config. One that has
+    /// been told of a member that is to leave doesn't lead to it, though it has yet
+    /// to leave.
     fn certain(&self, writer: &Writer, path: &Path) -> bool {
         let asked = |c: &&Cluster| {
             Path::is_parent(c.mount, path)
@@ -801,24 +797,18 @@ impl Domain {
         };
         let up = |c: &Cluster| c.hosts.iter().any(|h| self.reachable(*h));
         let known = &writer.cluster.hosts;
-        let running = || known.iter().filter(|h| self.hosts[**h].up.is_some());
-        let keeps = |h: &&usize| self.view(**h).refers(path).is_none();
-        let divided = running().any(|h| keeps(&h)) && !running().all(|h| keeps(&h));
         let joined = |h: &usize| {
             let hosts = &self.view(*h).cluster.hosts;
             !known.contains(h) && hosts.iter().any(|h| known.contains(h))
         };
         let owners = self.owners(path);
-        let mounts: BTreeSet<_> =
-            owners.iter().map(|h| self.view(*h).cluster.mount).collect();
         let leaving = |h: &usize| {
+            let mount = self.view(*h).cluster.mount;
             let told = self.hosts.iter().filter_map(|h| h.up.as_ref());
-            let mut told = told.filter_map(|(_, v)| v.children.get(mounts.first()?));
+            let mut told = told.filter_map(|(_, v)| v.children.get(mount));
             told.any(|members| !members.contains(h))
         };
-        mounts.len() == 1
-            && !divided
-            && !owners.iter().any(leaving)
+        !owners.iter().any(leaving)
             && !self.outdated(&owners, |set| {
                 !set.is_superset(&owners) && !set.is_subset(&owners)
             })
@@ -1097,9 +1087,22 @@ struct Failure {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Plan { seed, referral_ttl, layouts, writers, readers, ops, lost, kept } =
-            &self.plan;
-        writeln!(f, "seed {seed}, referral ttl {referral_ttl:?}, {}", self.why)?;
+        let Plan {
+            seed,
+            referral_ttl,
+            layouts,
+            writers,
+            readers,
+            ops,
+            lost,
+            kept,
+            delay_reads,
+        } = &self.plan;
+        writeln!(
+            f,
+            "seed {seed}, referral ttl {referral_ttl:?}, delay_reads {delay_reads}, {}",
+            self.why
+        )?;
         for (i, l) in layouts.iter().enumerate() {
             let clusters = l.0.iter().map(|c| format!("{} {:?}", c.mount, c.hosts));
             writeln!(f, "  layout {i}: {}", clusters.collect::<Vec<_>>().join(", "))?
@@ -1187,6 +1190,7 @@ async fn a_path_is_kept_when_the_writers_cluster_joins_its_parent() {
         readers: [(0, 0); READERS],
         lost: None,
         kept: false,
+        delay_reads: false,
         ops: vec![
             Op::Write(1, vec![publish("/d/v")], Wait::Reply),
             Op::Start(2),
