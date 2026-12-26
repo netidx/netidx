@@ -1,7 +1,8 @@
 # Checking the resolver write client
 
 **Status:** proposed 2026-12-26, nothing built. Function names refer to 1b7a08de.
-Start only when rv-client-54 is closed, since every phase edits `write_client.rs`.
+Start only when rv-client-56 and rv-client-57 are closed, since every phase edits
+`write_client.rs`.
 
 ## Why
 
@@ -72,7 +73,7 @@ up as a settled state where **Found** is false.
 
 | Property | Bugs it describes |
 |---|---|
-| Found | rv-client-15 to 17, 27 to 30, 36, 38 to 40, 42, 44 to 50, 52 to 54, rv-server-06 |
+| Found | rv-client-15 to 17, 27 to 30, 36, 38 to 40, 42, 44 to 50, 52 to 54, 56, 57, rv-server-06 |
 | Gone | rv-client-07, 08, 14, 32, 33, 41 |
 | Told | rv-client-24, 43 |
 | Quiet | rv-client-51, and the first fix for 54, which undid it |
@@ -82,34 +83,37 @@ up as a settled state where **Found** is false.
 This is a judgment from the CRs, not a test. Phase 3 tests it: put a sample of
 these bugs back one at a time and see whether the property fails.
 
-### Decision needed: a cluster whose members disagree
+### A cluster whose members disagree
 
-**Found** as written says every keeper. The client doesn't do that today.
+**Found** says every keeper, and the client doesn't do that today. It shows when a
+cluster is restarted one server at a time to add or remove a child.
 
-Say the root is r0 and r1, and `/a` is being given to a new cluster. r0 has been
-restarted with the new config and r1 hasn't. r0 refers `/a/x` to the child, and r1
-still keeps it. When the child accepts the path, `handle_published_reply` calls
-`release_migrating`, which unpublishes it from r1. Until r1 is restarted, a
-subscriber that asks r1 is told the path doesn't exist. Taking a child away has the
-mirror image: r0 keeps the path again but isn't given it while r1 still refers it
-(`still_owned` in `finish_reclaim_wave`).
+`--delay-reads` is meant to cover restarts: a server refuses reads for one writer ttl
+after it starts, so that publishers have republished before anyone asks. That holds
+when the whole cluster restarts together. Measured with a root of r0 and r1, a ttl of
+4 s and `--delay-reads`:
 
-This is from reading the code. I haven't run it. The hammer can't see it, because
-`reached` gives up when members of one cluster disagree.
+| | child added | child removed |
+|---|---|---|
+| both restarted together | nothing hidden | nothing hidden |
+| r0, then r1 | r1 hides the paths until it restarts (rv-client-56) | r0 hides them from the end of its delay until after r1 restarts (rv-client-57) |
+| r0, then r1, on 811bce7b | paths lost when r1 restarts | nothing hidden |
 
-- **A. Every keeper lists the path (recommended).** Subscribers find it throughout
-  a rolling restart. `still_owned` goes away, and with it the cause of
-  rv-client-54: r0 would already have the path when r1 is retired. The property has
-  no exceptions. The cost is that a path's target becomes "the servers that keep
-  it", which can span two clusters for as long as the restart takes, and more
-  requests while it does.
-- **B. Allow the gap.** Nothing changes in the client. **Found** then applies only
-  where all the members of each cluster on the way agree, and that exception is the
-  sort that bugs hid behind.
+- **Adding.** r0 refers `/a/x` to the child. When the child accepts it,
+  `handle_published_reply` calls `release_migrating`, which unpublishes it from r1.
+  r1 still keeps it, and isn't delaying reads because it didn't start. While r0
+  refuses reads, every lookup goes to r1 and fails.
+- **Removing.** r0 keeps the path again, but isn't given it while r1 still refers it
+  (`still_owned` in `finish_reclaim_wave`), so r0's delay ends with nothing there.
+  When r1 restarts and refuses reads, every lookup goes to r0 and fails until the
+  client has asked again.
 
-A is a change in behaviour, so it isn't part of the split. First write the test
-that shows the gap. Then use B's exception until phase 4 is running, and drop it
-when A is built, so that the checker tests A.
+So the client should do what **Found** says, and give a path to every server that
+keeps it. Then one delay is enough for each restart, and `still_owned` goes away, and
+with it the cause of rv-client-54. A path's servers can then span two clusters while
+the restart lasts, which takes more requests. The property needs no exceptions, and
+the hammer's `reached` no longer has to give up when members disagree, which is why it
+missed this.
 
 ## Making the client a state machine
 
@@ -233,7 +237,6 @@ the speed and memory check below.
 4. **Every order.** Stateright over the same world. Start with one writer, one
    path, a root of two and a child of one, one config change and one fault, and
    grow it until it no longer finishes.
-5. **Decision A**, if you agree, developed against phase 4.
 
 The hammer on real sockets stays, because nothing else here covers the driver and
 the real server. The long run before a release is that hammer, with hung servers

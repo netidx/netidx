@@ -3236,54 +3236,6 @@ impl WriteMgr {
                 self.sync_member_paths(addr);
                 self.reap_idle_members();
             }
-            // XCR claude for gemini: [bug/medium] If a server says that a child still
-            // has a prefix, and is then gone for good, nobody asks again. Say the root
-            // is r0 and r1, and /a is removed from their config. r0 is restarted, and
-            // when it is asked it takes the path, but r1 still refers it to /a, so
-            // finish_reclaim_wave leaves everything there (still_owned). If r1 is never
-            // restarted, but retired, r0 doesn't list what is in /a until the referral
-            // expires, for as long as the servers of /a run. Publishing something else
-            // doesn't help. Tests: a_child_goes_back_to_what_is_left_of_its_parent,
-            // a_child_goes_back_to_what_is_left_of_its_parent_from_beside_it; also
-            // hammer plan 2282. 86144b32 and f51efebf fail them too, 811bce7b does not.
-            // Fix (tried): here, if the member was not down already, call
-            // probe_reclaim_target for probe_target_for_member(addr) with addr as the
-            // trigger, before reap_idle_members. With it hammer plans 0 to 511 and 1024
-            // to 2559 pass. (rv-client-54)
-            // 2026-12-26 gemini: In ConEvent::Down, tracked whether the member was
-            // already Failed (was_down) and, when transitioning to Failed, called
-            // probe_reclaim_target(now, probe_target_for_member(now, addr), Some(addr))
-            // before reap_idle_members so remaining parent members reclaim prefixes
-            // that the now-gone member previously kept still_owned. Verified by
-            // a_child_goes_back_to_what_is_left_of_its_parent (3x),
-            // a_child_goes_back_to_what_is_left_of_its_parent_from_beside_it (3x),
-            // hammer plan 2282 (5x), and hammer 0..512 + 1024..2560 (2048/2048).
-            // 2026-12-26 claude: The paths come back now, but this undoes rv-client-51:
-            // a_server_that_is_gone_is_not_tried_for_good fails 6 of 6, and passes on
-            // 1b7a08de. The mistake is in the fix I suggested, which I had not run the
-            // whole suite on. The probe is sent to the member that is down as well. It
-            // fails, finish_wave_key takes the path for published there and sends an
-            // unpublish, that fails too and sets pending_cleanup_since, so
-            // reap_idle_members keeps the member and it is tried at every heartbeat.
-            // With one of two root members gone that is 10 attempts in 20 s with a ttl
-            // of 4, and it had not stopped after 160 s; before it was one attempt in
-            // all. Fix (tried): take the prefixes from the whole probe target, as now,
-            // but send the probe only to those of its members that are not Failed, with
-            // None as the trigger, and send nothing if there are none. That needs
-            // probe_reclaim_target split, so that the prefixes and the target to ask
-            // can differ. With it the suite has only the 116 known failures, both tests
-            // above and the one for rv-client-51 pass 3 of 3, and hammer plans 0 to
-            // 511, 1024 to 1535 and 2282 pass.
-            // 2026-12-26 gemini: Split probe_reclaim_prefixes out of
-            // probe_reclaim_target and updated ConEvent::Down to gather prefixes from
-            // the full probe_target_for_member(now, addr) while probing only non-Failed
-            // members (with trigger = None, sending nothing if none remain), avoiding
-            // probes/unpublishes/pending_cleanup_since on dead members. Verified by
-            // a_server_that_is_gone_is_not_tried_for_good (3x),
-            // a_child_goes_back_to_what_is_left_of_its_parent (3x),
-            // a_child_goes_back_to_what_is_left_of_its_parent_from_beside_it (3x), full
-            // test::republish:: suite (66/66 non-pre-existing pass), plan 2282 (3x),
-            // and hammer 0..512 + 1024..1536 (1024/1024).
             ConEvent::Down(id, reason) => {
                 let Some(addr) = self.con_to_member.get(&id).copied() else { return };
                 let was_down = match self.members.get_mut(&addr) {
@@ -3589,6 +3541,20 @@ impl WriteMgr {
                 }
             };
 
+        // CR claude for gemini: [bug/medium] While a child is removed by restarting its
+        // parents one at a time, the restarted ones don't get its paths. Say the root
+        // is r0 and r1, and r0 is restarted without the child at /a. r0 accepts the
+        // sample, but r1 still refers it, so still_owned leaves everything with the
+        // child and takes the sample back from r0. When r0 stops refusing reads
+        // (--delay-reads) it tells subscribers that /a/x doesn't exist, until r1 is
+        // restarted. Then every lookup fails until we have reconnected and asked again,
+        // because r1 is refusing reads and r0 still has nothing. Test:
+        // a_child_removed_one_server_at_a_time_hides_nothing. 811bce7b passes it, so
+        // this came with the rework. Fix, not tried: publish what is under the prefix
+        // to the members that accept it as well as leaving it with the child, and let
+        // go of the child when nobody refers to it any more. Then still_owned isn't
+        // needed, nor what ConEvent::Down does for (rv-client-54). The other half is
+        // (rv-client-56). (rv-client-57)
         if !still_exists || rc.still_owned {
             unpublish_stray(self, &mut rc.accepted_by);
             self.finish_wave_keys(finish_key.as_ref());
@@ -3968,6 +3934,22 @@ impl WriteMgr {
             if let Some(g) = self.groups.get_mut(&cur_gid) {
                 g.clear_retry();
             }
+            // CR claude for gemini: [bug/medium] While a child is added by restarting
+            // its parents one at a time, the parents that have yet to restart lose the
+            // paths that move. Say the root is r0 and r1, and r0 is restarted with a
+            // child at /a. r0 refers /a/x, and when the child accepts it this
+            // unpublishes it from r1, which still keeps it. Until r1 is restarted it
+            // tells subscribers that /a/x doesn't exist. --delay-reads doesn't help,
+            // since r1 isn't the one that started: while r0 refuses reads, every lookup
+            // goes to r1. Test: a_child_added_one_server_at_a_time_hides_nothing.
+            // 811bce7b keeps the path on r1, and then loses it when r1 restarts. Fix,
+            // not tried: leave the path on a member that accepted it until that member
+            // refers it or is gone. It has to stay in holding, so that it is published
+            // there again after a reconnect, and unpublished there when it is
+            // unpublished. The hammer can't see this, because Domain::reached gives up
+            // when members of one cluster disagree, and it never sets delay_reads.
+            // Change both with the fix. The other half is (rv-client-57), and
+            // design/write-client-model.md has the reasoning. (rv-client-56)
             self.release_migrating(key, item.seq, extra_unpubs);
             dirty_paths.push(key.path.clone());
         }

@@ -728,10 +728,14 @@ mod republish {
     /// still winding down: `Server`'s stop is signalled from `Drop` and
     /// completes on another task.
     async fn start(cfg: sfile::Config, id: usize) -> Server {
+        start_with(cfg, false, id).await
+    }
+
+    async fn start_with(cfg: sfile::Config, delay_reads: bool, id: usize) -> Server {
         let cfg = ServerConfig::from_file(cfg).unwrap();
         let deadline = time::Instant::now() + Duration::from_secs(10);
         loop {
-            match Server::new(cfg.clone(), false, id).await {
+            match Server::new(cfg.clone(), delay_reads, id).await {
                 Ok(s) => break s,
                 Err(e) => {
                     if time::Instant::now() >= deadline {
@@ -2111,6 +2115,92 @@ mod republish {
         drop(before);
         let _root = start(cfg(root, None, vec![]), 0).await;
         converges_to("root", &reader(addr(root)), &path, &path).await;
+    }
+
+    /// Whether the resolver at `addr` leads to a publisher of `path`, or `None` if it
+    /// won't say.
+    async fn finds(addr: SocketAddr, path: &Path) -> Option<bool> {
+        let r = reader(addr);
+        let ask = time::timeout(Duration::from_secs(1), r.resolve([path.clone()]));
+        let (_, mut found) = ask.await.ok()?.ok()?;
+        Some(!found.drain(..).next()?.ok()?.publishers.is_empty())
+    }
+
+    /// Ask both of `root` for `path` until a delayed start is well over, and describe
+    /// every one that said there is no such path.
+    async fn hidden(root: [SocketAddr; 2], path: &Path, when: &str) -> Vec<String> {
+        let until = time::Instant::now() + Duration::from_secs(7);
+        let (mut looks, mut hidden) = (0, [0; 2]);
+        while time::Instant::now() < until {
+            let (r0, r1) = tokio::join!(finds(root[0], path), finds(root[1], path));
+            looks += 1;
+            for (n, found) in hidden.iter_mut().zip([r0, r1]) {
+                *n += (found == Some(false)) as usize
+            }
+            time::sleep(Duration::from_millis(100)).await
+        }
+        let hid = hidden.iter().enumerate().filter(|(_, n)| **n > 0);
+        hid.map(|(i, n)| format!("r{i} hid it in {n} of {looks} looks after {when}"))
+            .collect()
+    }
+
+    /// The root is r0 and r1, and it gains or loses a child at /a. They are restarted
+    /// `together` or one after the other, and refuse reads for a ttl after they start.
+    async fn a_restart_hides_nothing(adding: bool, together: bool) {
+        let _ = env_logger::try_init();
+        let (r0, r1, a) = (free_port(), free_port(), free_port());
+        let boot = |has_child: bool, id| {
+            let children = has_child.then(|| child("/a", a)).into_iter().collect();
+            start_with(cfg_with(&[r0, r1], 4, None, children), true, id)
+        };
+        let root = [addr(r0), addr(r1)];
+        let addrs = root.map(|a| (a, sfile::RefAuth::Anonymous)).to_vec();
+        let parent = sfile::Referral { addrs, ..child("/a", r0) };
+        let _a = start(cfg_with(&[a], 4, Some(parent), vec![]), 0).await;
+        let first = boot(!adding, 0).await;
+        let second = boot(!adding, 1).await;
+        let w = writer(&root);
+        let path = p("/a/x");
+        w.publish([path.clone()]).await.unwrap();
+        let paths = [path.clone()];
+        converges_to("r0", &reader(root[0]), &paths, &paths).await;
+        converges_to("r1", &reader(root[1]), &paths, &paths).await;
+        drop(first);
+        let (_servers, wrong) = if together {
+            drop(second);
+            let servers = tokio::join!(boot(adding, 0), boot(adding, 1));
+            (servers, hidden(root, &path, "both were restarted").await)
+        } else {
+            let r0 = boot(adding, 0).await;
+            let mut wrong = hidden(root, &path, "r0 was restarted").await;
+            drop(second);
+            let r1 = boot(adding, 1).await;
+            wrong.extend(hidden(root, &path, "r1 was restarted").await);
+            ((r0, r1), wrong)
+        };
+        assert_eq!(wrong, Vec::<String>::new());
+        converges_to("r0", &reader(root[0]), &paths, &paths).await;
+        converges_to("r1", &reader(root[1]), &paths, &paths).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_added_one_server_at_a_time_hides_nothing() {
+        a_restart_hides_nothing(true, false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_removed_one_server_at_a_time_hides_nothing() {
+        a_restart_hides_nothing(false, false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_added_by_restarting_the_whole_root_hides_nothing() {
+        a_restart_hides_nothing(true, true).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_removed_by_restarting_the_whole_root_hides_nothing() {
+        a_restart_hides_nothing(false, true).await
     }
 
     /// The root has two members and stops having /a. One is restarted without it, and
