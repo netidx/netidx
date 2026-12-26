@@ -965,14 +965,17 @@ impl Domain {
         }
     }
 
-    /// Give every writer a reason to talk to every cluster.
+    /// Give every writer a reason to talk to every cluster. Nothing is left behind, so
+    /// that there can be clusters where a writer publishes nothing.
     async fn nudge(&self) {
         let nudge = |w: &Writer, dir: &str| {
             let (path, w) = (p(&format!("{dir}/nudge")), w.w.clone());
             async move {
-                let _ =
-                    time::timeout(Duration::from_secs(1), w.publish(iter::once(path)))
-                        .await;
+                let nudge = async {
+                    let _ = w.publish([path.clone()]).await;
+                    let _ = w.unpublish([path]).await;
+                };
+                let _ = time::timeout(Duration::from_secs(1), nudge).await;
             }
         };
         let writers = self.writers.iter().flatten();

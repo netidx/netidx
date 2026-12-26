@@ -2114,6 +2114,75 @@ mod republish {
         converges_to("root", &reader(addr(root)), &path, &path).await;
     }
 
+    fn cluster_at(path: &str, ports: &[u16], ttl: Option<u16>) -> sfile::Referral {
+        let addrs = ports.iter().map(|p| (addr(*p), sfile::RefAuth::Anonymous)).collect();
+        sfile::Referral { addrs, ttl, ..child(path, ports[0]) }
+    }
+
+    /// r0 has the child and r1 has yet to restart. Nothing is published after the
+    /// child grows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_grows_while_its_parents_disagree_gets_the_paths() {
+        let _ = env_logger::try_init();
+        let (r0, r1, a, b) = (free_port(), free_port(), free_port(), free_port());
+        let root = |children| cfg_with(&[r0, r1], 120, None, children);
+        let below = |port| {
+            let parent = cluster_at("/a", &[r0, r1], None);
+            start(cfg_with(&[port], 120, Some(parent), vec![]), 0)
+        };
+        let _child = (below(a).await, below(b).await);
+        let first = start(root(vec![cluster_at("/a", &[a], Some(1))]), 0).await;
+        let _second = start(root(vec![]), 1).await;
+        let w = writer(&[addr(r0), addr(r1)]);
+        let path = [p("/a/x")];
+        w.publish(path.clone()).await.unwrap();
+        converges_to("the child", &reader(addr(a)), &path, &path).await;
+        let grown = root(vec![cluster_at("/a", &[a, b], Some(1))]);
+        first.reload(&grown).await.unwrap();
+        converges_to("the new member", &reader(addr(b)), &path, &path).await;
+    }
+
+    async fn a_child_removed_while_empty(both: bool) {
+        let _ = env_logger::try_init();
+        let (r0, r1, a) = (free_port(), free_port(), free_port());
+        let root = |children| cfg_with(&[r0, r1], 120, None, children);
+        let with_child = || root(vec![cluster_at("/a", &[a], Some(3600))]);
+        let parent = cluster_at("/a", &[r0, r1], None);
+        let _a = start(cfg_with(&[a], 120, Some(parent), vec![]), 0).await;
+        let first = start(with_child(), 0).await;
+        let mut second = start(with_child(), 1).await;
+        let w = writer(&[addr(r0), addr(r1)]);
+        let old = [p("/a/x")];
+        w.publish(old.clone()).await.unwrap();
+        converges_to("the child", &reader(addr(a)), &old, &old).await;
+        w.unpublish(old.clone()).await.unwrap();
+        drop(first);
+        let _first = start(root(vec![]), 0).await;
+        if both {
+            drop(second);
+            second = start(root(vec![]), 1).await;
+        }
+        poke(&w).await;
+        let back = [p("/t/x")];
+        converges_to("r0, restarted", &reader(addr(r0)), &back, &back).await;
+        converges_to("r1, restarted", &reader(addr(r1)), &back, &back).await;
+        let new = [p("/a/y")];
+        w.publish(new.clone()).await.unwrap();
+        converges_to("r0", &reader(addr(r0)), &new, &new).await;
+        converges_to("r1", &reader(addr(r1)), &new, &new).await;
+        drop(second)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_under_a_child_removed_while_empty_is_found() {
+        a_child_removed_while_empty(true).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_under_a_child_half_removed_while_empty_is_found() {
+        a_child_removed_while_empty(false).await
+    }
+
     /// Whether the resolver at `addr` leads to a publisher of `path`, or `None` if it
     /// won't say.
     async fn finds(addr: SocketAddr, path: &Path) -> Option<bool> {

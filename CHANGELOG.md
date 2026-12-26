@@ -24,6 +24,11 @@
   or unpublishes overtaken by `clear()` or a newer write no longer follow
   referrals to another cluster.
 
+- Fixed: while a resolver cluster was restarted one server at a time to add or
+  remove a child cluster, some of its servers said that the child's paths did
+  not exist. `ResolverWrite` now publishes a path to every server that would
+  accept it until all of them agree.
+
 - Fixed: after a resolver returns a referral, the client now sends each
   referred request directly to the cluster the referral names instead of
   re-routing through the prefix cache, where a longer cached prefix (such as

@@ -1,7 +1,7 @@
 # Checking the resolver write client
 
-**Status:** proposed 2026-12-26, nothing built. Function names refer to 0338fb8b.
-Start only when rv-client-56 and rv-client-57 are closed, since every phase edits
+**Status:** proposed 2026-12-26, nothing built. Function names refer to 59dd8792.
+Start only when rv-client-58 to rv-client-62 are closed, since every phase edits
 `write_client.rs`.
 
 ## Why
@@ -9,7 +9,7 @@ Start only when rv-client-56 and rv-client-57 are closed, since every phase edit
 The write client decides which resolvers a publisher's paths are sent to while
 clusters are split, merged, grown, shrunk and restarted. When it is wrong, paths
 disappear and nobody is told. Since 23 December, reviewing one set of fixes after
-another has found over forty problems (rv-client-14 to rv-client-57), and about half
+another has found over forty problems (rv-client-14 to rv-client-62), and about half
 of them lose paths.
 
 The hammer (`test/republish/hammer.rs`) found many of those, and has three limits:
@@ -97,56 +97,49 @@ run on 0338fb8b:
 
 | Property | Bugs it describes |
 |---|---|
-| Found | rv-client-15 to 17, 27 to 30, 36, 38 to 40, 42, 44 to 50, 52 to 54, 56, 57, rv-server-06 |
+| Found | rv-client-15 to 17, 27 to 30, 36, 38 to 40, 42, 44 to 50, 52 to 54, 56, 57, 59, 60, rv-server-06 |
 | Gone | rv-client-07, 08, 14, 32, 33, 41 |
 | Told | rv-client-24, 43 |
 | Quiet | rv-client-51, and the first fix for 54, which undid it |
 | Answered | rv-client-23 |
-| none | a missing timeout on a socket (09), a delay that ends by itself (31), speed and memory (25, 34, 35, 55), code and test structure (18 to 21, 37), readers (10, 22, 26) |
+| Settles | rv-client-61 |
+| none | a missing timeout on a socket (09), a delay that ends by itself (31), speed and memory (25, 34, 35, 55, 58), code and test structure (18 to 21, 37, 62), readers (10, 22, 26) |
 
 This is a judgment from the CRs, not a test. Phase 3 tests it: put a sample of
 these bugs back one at a time and see whether the property fails.
 
 ### A cluster whose members disagree
 
-**Found** says every keeper, and the client doesn't do that today. It shows when a
-cluster is restarted one server at a time to add or remove a child.
+**Found** says every keeper. That matters when a cluster is restarted one server at a
+time to add or remove a child, because until the last one has restarted, some of its
+servers keep the child's paths and others refer them.
 
 `--delay-reads` is meant to cover restarts: a server refuses reads for one writer ttl
-after it starts, so that publishers have republished before anyone asks. That holds
-when the whole cluster restarts together. Measured with a root of r0 and r1, a ttl of
-4 s and `--delay-reads`:
+after it starts, so that publishers have republished before anyone asks. That is
+enough only if the client gives a path to every server that keeps it. Measured with a
+root of r0 and r1, a ttl of 4 s and `--delay-reads`:
 
 | | child added | child removed |
 |---|---|---|
 | both restarted together | nothing hidden | nothing hidden |
-| r0, then r1 | r1 hides the paths until it restarts (rv-client-56) | r0 hides them from the end of its delay until after r1 restarts (rv-client-57) |
+| r0, then r1 | nothing hidden | nothing hidden |
+| r0, then r1, on 0338fb8b | r1 hides the paths until it restarts (rv-client-56) | r0 hides them from the end of its delay until after r1 restarts (rv-client-57) |
 | r0, then r1, on 811bce7b | paths lost when r1 restarts | nothing hidden |
 
-- **Adding.** r0 refers `/a/x` to the child. When the child accepts it,
-  `handle_published_reply` calls `release_migrating`, which unpublishes it from r1.
-  r1 still keeps it, and isn't delaying reads because it didn't start. While r0
-  refuses reads, every lookup goes to r1 and fails.
-- **Removing.** r0 keeps the path again, but isn't given it while r1 still refers it
-  (`still_owned` in `finish_reclaim_wave`), so r0's delay ends with nothing there.
-  When r1 restarts and refuses reads, every lookup goes to r0 and fails until the
-  client has asked again.
-
-So the client should do what **Found** says, and give a path to every server that
-keeps it. Then one delay is enough for each restart, and `still_owned` goes away, and
-with it the cause of rv-client-54. A path's servers can then span two clusters while
-the restart lasts, which takes more requests. The property needs no exceptions, and
-the hammer's `reached` no longer has to give up when members disagree, which is why it
-missed this.
+Nothing is hidden with a root of three either. While the servers disagree, a path's
+group holds servers of both clusters, and the referral isn't in the router, only in
+`MemberCon::referred`. That is a state the client didn't have before, and three of the
+five problems found in it since (rv-client-58, 59 and 62) are about it. The simulator
+should start plans in it, and not only pass through it.
 
 ## Making the client a state machine
 
 ### Where it stands
 
 `WriteMgr` is one task that handles one event at a time, which is most of the way.
-In its 3,418 lines:
+In its 4,003 lines:
 
-- 23 places read the clock
+- 25 places read the clock
 - 2 send to a connection (`launch_wave` and `send_fire_and_forget`)
 - 1 starts a connection task (`spawn_member_con`)
 - hash maps are iterated in about 50 places, and in some the order reaches the
