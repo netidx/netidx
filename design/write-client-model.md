@@ -1,6 +1,6 @@
 # Checking the resolver write client
 
-**Status:** proposed 2026-12-26, nothing built. Function names refer to 1b7a08de.
+**Status:** proposed 2026-12-26, nothing built. Function names refer to 0338fb8b.
 Start only when rv-client-56 and rv-client-57 are closed, since every phase edits
 `write_client.rs`.
 
@@ -9,7 +9,7 @@ Start only when rv-client-56 and rv-client-57 are closed, since every phase edit
 The write client decides which resolvers a publisher's paths are sent to while
 clusters are split, merged, grown, shrunk and restarted. When it is wrong, paths
 disappear and nobody is told. Since 23 December, reviewing one set of fixes after
-another has found over forty problems (rv-client-14 to rv-client-55), and about half
+another has found over forty problems (rv-client-14 to rv-client-57), and about half
 of them lose paths.
 
 The hammer (`test/republish/hammer.rs`) found many of those, and has three limits:
@@ -33,27 +33,35 @@ events for small trees. Lean comes last, if at all.
   answer with a referral. `Store::check_referral` decides, from the server's
   config alone.
 - The **keepers** of a path, for one client: start at the servers in the client's
-  config, ask each one that is up, follow every referral, and collect the servers
-  that keep the path. This uses what the servers say now, not what the client
-  remembers.
+  config, ask each one that is up, follow every referral (visiting each server at
+  most once so rolling-restart cycles terminate), and collect the servers that keep
+  the path. This uses what the servers say now, not what the client remembers.
 - A state is **settled** when nothing is left to happen but time passing:
   - no request, reply or event is on its way, and no connection is being made
   - every retry that is scheduled is for servers that are down
   - no server has changed its config by `Server::reload` since it last answered
     this client, unless the referrals it gave have expired since
+- A path is **cut off** while every server of some cluster on the way to it is down.
+  Then nobody can say where it belongs, and the client leaves it where it was.
 
-The last condition is there because a reload can change a server's parent, or the
-members of a child, without dropping a connection. The client can't know until it
-asks again. Adding or removing a child takes a restart, which the client does see.
+The last condition for settled is there because a reload can change a server's
+parent, or the members of a child, without dropping a connection. The client can't
+know until it asks again: when the referral expires, or when all of the cluster it
+was sent to is down (rv-client-48). A referral with no ttl never expires, so while
+that cluster is up the client is never told. Measured: 15 s after the root was
+reloaded to name another cluster for `/a`, the path was still only on the old one,
+and the root led to nothing. That is how such a config behaves and not something to
+check, so the simulator gives every referral a ttl. Adding or removing a child takes
+a restart, which the client does see.
 
 ### The properties
 
 | Name | In every settled state |
 |---|---|
-| **Found** | Every keeper of a path the client publishes lists it, with the right flags, unless it refused it. |
+| **Found** | Every keeper of a path the client publishes lists it, with the right kind (value or default) and flags, unless it refused it. |
 | **Gone** | No server lists a path the client doesn't publish, unless the client has stopped sending that server heartbeats, so that it expires. |
-| **Told** | `NotPublished` was the last thing reported for a path exactly when no keeper lists it. |
-| **Quiet** | The client only holds on to servers in its config, servers that list or should list one of its paths, servers it needs to ask whether a prefix has come back, and, for at most one ttl, servers it could not unpublish from. |
+| **Told** | For a published path, `NotPublished` was in the last report exactly when no server the client can reach lists it. If both a value and a default are published there, it is in the report when either is missing. Any other error in it is about a server the referrals lead to, up or down, unless the path is cut off. For a path no longer published, no error remains reported. |
+| **Quiet** | The client only holds on to servers in its config, servers that list or should list one of its paths, servers that referred a prefix under which it still publishes in another cluster (a down one only if no up server referred the same prefix), and, for at most one ttl, servers that a publish may have reached and that haven't confirmed the unpublish. |
 | **Clean** | `waves`, `member_ops`, `in_flight_keys`, `send_reqs` and `clear_reqs` are empty. |
 
 Two more hold in every state, settled or not:
@@ -61,13 +69,29 @@ Two more hold in every state, settled or not:
 - **Answered:** each `send` and `clear` is answered exactly once, and a publish isn't
   answered with an error if every keeper has accepted its paths.
 - **Settles:** if nothing else fails, the client reaches a settled state within a
-  fixed number of steps.
+  fixed number of steps, some of which move time to the next timer.
 
 **Settles** is the only one about the future. It can still be checked in one state
 at a time: from there, stop all faults, run a fixed fair order of steps, and
 require a settled state within the limit. That matters because model checkers are
 weakest on "eventually", and because "nobody asks again" (rv-client-54) then shows
-up as a settled state where **Found** is false.
+up as a settled state where **Found** is false. The run has to stop at the first
+settled state. If it went on until the referrals expired, the paths would come back
+and rv-client-54 would pass.
+
+Three things that are right, and that a stricter wording would call wrong. Each was
+run on 0338fb8b:
+
+- **The root goes down and the child stays up.** The child still lists the path, and
+  the publisher is told nothing. There are no keepers then, so neither **Gone** nor
+  **Told** can be about keepers.
+- **A member is taken out of a referral and goes on running.** It keeps the paths it
+  had until it goes down (`apply_shrink_accept`), for subscribers that still ask it.
+  An extra copy is harmless as long as the client remembers it, and **Gone** checks
+  that when the path is unpublished.
+- **A path is unpublished while its server is down.** The client goes on trying that
+  server, though it lists nothing if it crashed, because it can't tell a crash from a
+  lost connection.
 
 ### What each would have caught
 
@@ -120,9 +144,9 @@ missed this.
 ### Where it stands
 
 `WriteMgr` is one task that handles one event at a time, which is most of the way.
-In its 3,370 lines:
+In its 3,418 lines:
 
-- 22 places read the clock
+- 23 places read the clock
 - 2 send to a connection (`launch_wave` and `send_fire_and_forget`)
 - 1 starts a connection task (`spawn_member_con`)
 - hash maps are iterated in about 50 places, and in some the order reaches the
@@ -147,9 +171,17 @@ rv-server-06), so a split that leaves them in the task would miss them.
 ```rust
 enum Input {
     Default(Arc<Referral>),
-    Command(Command),
+    Send { req: ReqId, batch: GPooled<Vec<ToWrite>> },
+    Clear { req: ReqId },
     Connected { con: ConId, ttl: u64, ttl_expired: bool },
     Replies { con: ConId, op: WaveId, replies: GPooled<Vec<FromWrite>> },
+    RepublishReplies {
+        con: ConId,
+        op: WaveId,
+        prefix_replies: GPooled<Vec<FromWrite>>,
+        replies: GPooled<Vec<(PubKey, u64, FromWrite)>>,
+        complete: bool,
+    },
     Lost { con: ConId, reason: PublishError },
     Tick,
 }
@@ -158,8 +190,14 @@ enum Output {
     Open { con: ConId, addr: SocketAddr, auth: Auth },
     Close { con: ConId },
     Send { con: ConId, op: WaveId, batch: Arc<GPooled<Vec<(u64, ToWrite)>>> },
-    Republish { con: ConId, op: WaveId, published: MemberPublishedHandle },
-    Finish { req: ReqId, result: Result<GPooled<Vec<FromWrite>>> },
+    Republish {
+        con: ConId,
+        op: WaveId,
+        prefix: GPooled<Vec<ToWrite>>,
+        published: MemberPublishedHandle,
+    },
+    FinishSend { req: ReqId, result: Result<GPooled<Vec<FromWrite>>> },
+    FinishClear { req: ReqId, result: Result<()> },
     Report(GPooled<Vec<WriteEvent>>),
 }
 
@@ -170,29 +208,61 @@ impl Core {
 ```
 
 The driver owns everything else: sockets, the hello, auth and secrets, timeouts,
-the timer grid, and the callers' reply channels. It makes no decisions. If it can't
-do something it says `Lost`.
+the timer grid, and the callers' `oneshot::Sender` reply channels (keyed by `ReqId`,
+so `Core` holds no channels and can `fork`). It makes no decisions: even for
+republish retries, it returns the raw `prefix_replies` and lets `Core` decide what
+settled. If it can't do something it says `Lost`, which fails everything outstanding
+on that connection. Each `Output::Open` mints a fresh `ConId` (including reconnects
+after an idle `LINGER` `Output::Close`), so stale events from a closed socket are
+discarded by `ConId`, and the driver's connection task needs no timers but its
+timeouts, and no retry state.
+
+The core sends only after `Connected`. Today a batch waits in the connection's queue
+while it connects, so the core has to hold what callers are waiting for until then.
+
+`replies` in `RepublishReplies` has only the answers that aren't `Published`. When
+`complete` is set, the rest were accepted. `Connection` passes on only what changed
+today, and handing over every answer would copy 400,000 keys for each server that
+republishes, for one task to go through.
 
 ### Details that decide whether this works
 
 - **Order.** `AHashMap` seeds itself at random, so the same inputs give a different
   order of sends in each run. Wherever the order reaches an `Output`, iterate
   something ordered. Then a seed replays exactly, and the real program can only do
-  what was checked.
+  what was checked. The large maps can stay as they are, but it isn't only the
+  scratch maps (`by_target`, `by_member`, `resend_pubs`) that matter:
+  - `on_member_up` walks `desired`, and that is the order of the unpublishes it
+    sends. It should walk `migrating`, which is small, and sort.
+  - `ensure_member` walks `groups`, and that is the order a republish goes in.
+  - `probe_reclaim_prefixes` walks `groups`, and `handle_clear_cmd` walks `groups`,
+    `members` and `last_reported`.
 - **Randomness.** The 1 to 12 s retry delay comes from a generator that the core
-  owns and the driver seeds.
+  owns and the driver seeds. For the exhaustive check, pin it so that delays don't
+  multiply states, and run it twice, with the shortest and the longest. Its order
+  against the 2 to 60 s group retries depends on it, so one value would leave out
+  orders that happen. What lies between the two is left to the seeded runs.
 - **The shared maps.** Connections read `Published` directly when they republish,
-  so that 400,000 paths aren't copied. Keep that. `Republish` hands over the same
-  handle, and in memory the moment it is read is a step of its own, because the
-  manager can change the map before then.
+  so that 400,000 paths aren't copied. Keep that. `Republish` carries any pending
+  `Clear` / `Unpublish` retries in `prefix` alongside the same handle, flushed
+  together; in memory the moment the handle is read is a step of its own, because
+  the manager can change the map before then. If the socket drops mid-republish, the
+  driver sends `RepublishReplies { complete: false, .. }` with whatever replies
+  arrived before `Lost`, as `republish` reports them today.
 - **Full queues.** The core counts what each connection has outstanding and decides
   when one has fallen behind, so that `Send` can't fail and `lagged` goes away. The
   limit is a parameter: rv-client-33 took more than 100 paths to show, and a small
   tree has to be able to reach it.
 - **Comparing states.** The checker has to see that two states are the same. The
-  `atomic_id!` ids, `next_seq`, `next_hop_gen` and `next_wire_op` only grow, and
-  times are absolute, so no two would ever be equal. For the checker, hash ids and
-  sequence numbers by rank, and times relative to now.
+  `atomic_id!` ids, `next_seq`, `next_hop_gen` and `next_wire_op` only grow, and times
+  are absolute, so no two would ever be equal. For the checker, normalize ids and
+  sequence numbers by rank and times relative to now in both `PartialEq` and `Hash` (and
+  test that equal states always hash equal). Compare `published` as a sequence: `==` on
+  an `IndexMap` ignores order, but a republish goes in that order, so two states that
+  act differently would be taken for one. For the same reason nothing may be sent in an
+  order that comes from hashing an id. In BFS mode, keep `dt = 0` on message, fault and
+  command steps, advancing `now` only on an explicit timer step to the earliest wakeup
+  (`core.next_wakeup()` or server expiry) so timestamps don't blow up the state space.
 - **Copying states.** The checker clones them, and a clone must not share a
   `Published` map with the original. That takes a `fork` for tests, not `Clone`.
 
@@ -209,15 +279,18 @@ has a list of steps that are possible now:
 - the caller publishes, unpublishes or clears
 - time moves to the next timer
 
-**A server** is its config, its publishers with their deadlines, and what each has
-published. The rule in `check_referral` moves to a function of the parent, the
-children and the path that the real `Store` and the simulated server both call, so
-there is one copy. The simulated server then also has rv-server-05 until that is
-fixed.
+**A server** is its config (including an optional set of denied paths, checked after
+`check_referral` as in `shard_store.rs`, so that rv-client-49 is covered), its
+publishers with their deadlines, and what each has published. The rule in
+`check_referral` moves to a function of the parent, the children and the path that
+the real `Store` and the simulated server both call, so there is one copy. The
+simulated server then also has rv-server-05 until that is fixed.
 
-The rest is a model and could be wrong: when a publisher expires, what
-`ttl_expired` says, and what a new hello clears. A `proptest` test runs the same
-random requests against it and a real `Server`, and requires the same replies.
+The rest is a model and could be wrong: when a publisher expires, what `ttl_expired`
+says, what a new hello clears, and how permissions interact with referrals. A
+`proptest` test makes the same random requests (every kind of `ToWrite`) of it and of
+a real `Server`, with some paths denied and some referred, and with reconnects and
+`Server::reload` in between, and requires the same replies.
 
 ## Phases
 
@@ -227,7 +300,8 @@ the speed and memory check below.
 
 1. **Time and outputs.** `now` comes in, `Output`s come out, and iteration that
    reaches them is ordered. `Connection` stays as it is. No change in behaviour.
-2. **Connection decisions.** Move the table above into the core. Keep the three
+2. **Connection decisions.** Move the table above into the core, which gives the
+   interface above. Keep the three
    bugs, so that this too changes nothing, then fix them one commit each with the
    tests they already have.
 3. **The simulator.** The simulated servers, the test against a real one, and the
