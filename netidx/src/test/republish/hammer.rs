@@ -125,8 +125,9 @@ impl Layout {
         }
     }
 
-    /// A client goes on using a referral for as long as it lives, so nothing may
-    /// be taken away while there are any that live `forever`.
+    /// A client goes on using a referral for as long as it lives, so while there are
+    /// any that live `forever` no cluster may change its members. One may be removed:
+    /// writers find out from the parent, and readers are left out ([`Plan::blind`]).
     fn changed(&self, rng: &mut StdRng, new: &mut Range<usize>, forever: bool) -> Layout {
         let mut l = self.clone();
         let i = rng.random_range(0..l.0.len());
@@ -140,8 +141,14 @@ impl Layout {
             4 if !forever && l.0[i].hosts.len() > 1 => {
                 l.0[i].hosts.pop();
             }
-            5 if !forever && i > 0 => {
-                l.0.remove(i);
+            5 if i > 0 => {
+                let gone = l.0.remove(i);
+                let above = l.above(gone.mount).map(|c| c.mount);
+                if rng.random()
+                    && let Some(c) = l.0.iter_mut().find(|c| Some(c.mount) == above)
+                {
+                    c.hosts.extend(gone.hosts)
+                }
             }
             _ => {
                 let mount = l.free_mount(rng);
@@ -266,6 +273,20 @@ struct Plan {
 }
 
 impl Plan {
+    /// Referrals outlive the plan.
+    fn forever(&self) -> bool {
+        self.referral_ttl.is_none_or(|ttl| ttl > 1)
+    }
+
+    /// Readers may go on using a referral to a cluster that was removed.
+    fn blind(&self) -> bool {
+        self.forever()
+            && self
+                .layouts
+                .windows(2)
+                .any(|w| w[0].0.iter().any(|c| w[1].0.iter().all(|n| n.mount != c.mount)))
+    }
+
     fn new(seed: u64) -> Plan {
         let mut rng = StdRng::seed_from_u64(seed);
         let rng = &mut rng;
@@ -386,6 +407,8 @@ struct Domain {
     plan: Plan,
     now: usize,
     hosts: Vec<Host>,
+    /// every view that any resolver has had
+    views: Vec<View>,
     writers: [Option<Writer>; WRITERS],
     readers: [Option<(ResolverRead, Cluster)>; READERS],
     running: JoinSet<()>,
@@ -452,6 +475,7 @@ impl Domain {
             plan,
             now: 0,
             hosts,
+            views: vec![],
             writers: std::array::from_fn(|_| None),
             readers: std::array::from_fn(|_| None),
             running: JoinSet::new(),
@@ -498,6 +522,7 @@ impl Domain {
         self.hosts[host].up = None;
         let id = view.cluster.hosts.iter().position(|h| *h == host).unwrap();
         let server = start(self.server_cfg(&view), id).await;
+        self.views.push(view.clone());
         self.hosts[host].up = Some((server, view))
     }
 
@@ -508,7 +533,8 @@ impl Domain {
             && view.cluster == new.cluster
         {
             server.reload(&cfg).await.unwrap();
-            view.reload(new)
+            view.reload(new);
+            self.views.push(view.clone())
         }
     }
 
@@ -722,13 +748,28 @@ impl Domain {
         (!reached.is_empty()).then_some(reached)
     }
 
+    /// A client may still have a referral to some of `owners` for which `differs`.
+    fn outdated(
+        &self,
+        owners: &BTreeSet<usize>,
+        differs: impl Fn(&BTreeSet<usize>) -> bool,
+    ) -> bool {
+        let sets = self.views.iter().flat_map(|v| v.children.values().chain(&v.parent));
+        self.plan.forever()
+            && sets
+                .map(|hosts| hosts.iter().copied().collect())
+                .any(|set: BTreeSet<usize>| !set.is_disjoint(owners) && differs(&set))
+    }
+
     /// Every resolver that keeps `path` is one the writer is led to. While the
     /// tree is being changed it may not be, and then what is there is unknown. So
     /// it is while a cluster that `path` may have been handed to is down: it stays
     /// there until that cluster says otherwise. A member that has joined the
     /// writer's own cluster is one it hears of only from its config. And where two
     /// clusters both claim `path`, it is in one of them. One that has been told of a
-    /// member that is to leave doesn't lead to it, though it has yet to leave.
+    /// member that is to leave doesn't lead to it, though it has yet to leave. Nor is
+    /// anything certain while some of the writer's own cluster keep `path` and others
+    /// send it away, as when half of them have joined their parent.
     fn certain(&self, writer: &Writer, path: &Path) -> bool {
         let asked = |c: &&Cluster| {
             Path::is_parent(c.mount, path)
@@ -736,6 +777,9 @@ impl Domain {
         };
         let up = |c: &Cluster| c.hosts.iter().any(|h| self.reachable(*h));
         let known = &writer.cluster.hosts;
+        let running = || known.iter().filter(|h| self.hosts[**h].up.is_some());
+        let keeps = |h: &&usize| self.view(**h).refers(path).is_none();
+        let divided = running().any(|h| keeps(&h)) && !running().all(|h| keeps(&h));
         let joined = |h: &usize| {
             let hosts = &self.view(*h).cluster.hosts;
             !known.contains(h) && hosts.iter().any(|h| known.contains(h))
@@ -749,7 +793,11 @@ impl Domain {
             told.any(|members| !members.contains(h))
         };
         mounts.len() == 1
+            && !divided
             && !owners.iter().any(leaving)
+            && !self.outdated(&owners, |set| {
+                !set.is_superset(&owners) && !set.is_subset(&owners)
+            })
             && self.layout().0.iter().filter(asked).all(up)
             && !owners.iter().any(joined)
             && self.reached(known, path, 0) == Some(owners)
@@ -837,7 +885,7 @@ impl Domain {
                 listed.insert(name.path.clone());
             }
         }
-        if self.whole() {
+        if self.whole() && !self.plan.blind() {
             for (i, (r, cluster)) in self
                 .readers
                 .iter()
@@ -888,6 +936,9 @@ impl Domain {
             for n in w.values.keys().chain(&w.defaults) {
                 let path = &NAMES[*n].path;
                 let told = w.told.get(path).copied().unwrap_or_default();
+                let owners = self.owners(path);
+                let settled =
+                    settled && !self.outdated(&owners, |set| !set.is_subset(&owners));
                 if self.certain(w, path)
                     && (settled && !told.is_empty()
                         || told.0.contains(PublishError::NotPublished))
@@ -1068,6 +1119,44 @@ fn seeds() -> Range<u64> {
     let Ok(s) = env::var("NETIDX_HAMMER") else { return 0..16 };
     let (from, to) = s.split_once("..").expect("NETIDX_HAMMER is FROM..TO");
     from.parse().unwrap()..to.parse().unwrap()
+}
+
+/// The writer's own cluster joins its parent, which was down when the path was
+/// published. One of the servers that joined may accept the path and then lose it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_is_kept_when_the_writers_cluster_joins_its_parent() {
+    let _ = env_logger::try_init();
+    let cluster = |mount, hosts: &[usize]| Cluster { mount, hosts: hosts.to_vec() };
+    let below = [cluster("/a/b/c", &[4, 5]), cluster("/a/b", &[6]), cluster("/a", &[7])];
+    let layout = |top: &[Cluster]| Layout([top, &below[..]].concat());
+    let item = |what, path: &str| {
+        Item(what, NAMES.iter().position(|n| &*n.path == path).unwrap())
+    };
+    let publish = |path| item(What::Publish(Some(1)), path);
+    let unpublish = |path| item(What::Unpublish, path);
+    let plan = Plan {
+        seed: 0,
+        referral_ttl: Some(1),
+        layouts: vec![
+            layout(&[cluster("/", &[0, 1]), cluster("/d", &[2, 3])]),
+            layout(&[cluster("/", &[0, 1, 2, 3])]),
+        ],
+        writers: [1, 0, 0],
+        readers: [(0, 0); READERS],
+        ops: vec![
+            Op::Write(1, vec![publish("/d/v")], Wait::Reply),
+            Op::Start(2),
+            Op::Clear(0),
+            Op::Write(0, vec![publish("/a/b/c/0"), unpublish("/a/b/1")], Wait::No),
+            Op::Write(1, vec![publish("/t/1"), publish("/a/b/c/0")], Wait::No),
+            Op::Write(0, vec![publish("/t/0"), unpublish("/a/b/c/v/0")], Wait::Reply),
+        ],
+    };
+    let runs = stream::iter(iter::repeat_n(plan, 32)).map(run).buffer_unordered(16);
+    let failed: Vec<Failure> = runs.filter_map(future::ready).collect().await;
+    if let Some(first) = failed.first() {
+        panic!("{} of 32 runs failed\n{first}", failed.len())
+    }
 }
 
 /// However resolvers are stopped, cut off and rearranged, every path that is

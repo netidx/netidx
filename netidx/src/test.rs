@@ -613,17 +613,18 @@ mod republish {
             Config as ClientConfig, DefaultAuthMech, file as cfile, watch::POLL_INTERVAL,
         },
         path::Path,
+        publisher::{BindCfg, Publisher, PublisherBuilder},
         resolver_client::{DesiredAuth, ResolverRead, ResolverWrite},
         resolver_server::{
             Server,
-            config::{Config as ServerConfig, ReadGate, file as sfile},
+            config::{Config as ServerConfig, PMap, ReadGate, file as sfile},
         },
         testing::free_port,
     };
-    use arcstr::literal;
+    use arcstr::{ArcStr, literal};
     use netidx_netproto::resolver::PublisherPriority;
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeSet, HashMap},
         iter,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         sync::{
@@ -1276,7 +1277,7 @@ mod republish {
 
     fn child(path: &str, port: u16) -> sfile::Referral {
         sfile::Referral {
-            path: arcstr::ArcStr::from(path),
+            path: ArcStr::from(path),
             ttl: Some(3600),
             addrs: vec![(addr(port), sfile::RefAuth::Anonymous)],
         }
@@ -1757,73 +1758,224 @@ mod republish {
         converges_to("root", &r, &paths, &want).await;
     }
 
-    /// The parent's config had the wrong tls name for the child, and is corrected.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_child_whose_tls_name_is_corrected_is_published_to() {
-        use crate::{
-            publisher::{BindCfg, PublisherBuilder},
-            resolver_server::config::PMap,
-        };
-        use arcstr::{ArcStr, literal};
-        use std::collections::HashMap;
-        let _ = env_logger::try_init();
-        let (root, sub) = (free_port(), free_port());
-        let cfg = |port, parent: Option<sfile::Referral>, children| {
-            let m = sfile::MemberServerBuilder::default()
-                .auth(sfile::Auth::Tls {
-                    name: literal!("resolver.example.com"),
-                    trusted: literal!("../cfg/tls/ca/certificate"),
-                    certificate: literal!("../cfg/tls/resolver/certificate"),
-                    private_key: literal!("../cfg/tls/resolver/private.key"),
-                })
-                .addr(addr(port))
-                .bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-                .id_map_command(literal!("../cfg/tls/id"))
-                .build()
-                .unwrap();
-            let perms =
-                HashMap::from_iter([(ArcStr::from("user"), ArcStr::from("swlpd"))]);
-            let mut b = sfile::ConfigBuilder::default();
-            let at = parent.as_ref().map(|p| p.path.clone()).unwrap_or(literal!("/"));
-            b.member_servers(vec![m])
-                .children(children)
-                .perms(PMap(HashMap::from_iter([(at, perms)])));
-            if let Some(parent) = parent {
-                b.parent(parent);
-            }
-            b.build().unwrap()
-        };
-        let at = |port, name: &str| sfile::Referral {
-            path: literal!("/a"),
+    fn tls_child(path: &str, port: u16, name: &str) -> sfile::Referral {
+        sfile::Referral {
+            path: ArcStr::from(path),
             ttl: Some(1),
             addrs: vec![(addr(port), sfile::RefAuth::Tls(ArcStr::from(name)))],
-        };
-        let good = "resolver.example.com";
-        let wrong = "wrong.example.com";
-        let before = start(cfg(root, None, vec![at(sub, wrong)]), 0).await;
-        let _sub = start(cfg(sub, Some(at(root, good)), vec![]), 0).await;
-        let client = |port| {
-            let mut c = ClientConfig::load("../cfg/tls/publisher/client.json").unwrap();
-            c.addrs[0].0 = addr(port);
-            c.detach();
-            c
-        };
-        let auth = DesiredAuth::Tls { identity: None };
-        let publisher = PublisherBuilder::new(client(root))
-            .desired_auth(auth.clone())
+        }
+    }
+
+    /// A resolver that lets the test publisher do anything below `allow`.
+    fn tls_cfg(
+        port: u16,
+        parent: Option<sfile::Referral>,
+        children: Vec<sfile::Referral>,
+        allow: &[&str],
+    ) -> sfile::Config {
+        let m = sfile::MemberServerBuilder::default()
+            .auth(sfile::Auth::Tls {
+                name: literal!("resolver.example.com"),
+                trusted: literal!("../cfg/tls/ca/certificate"),
+                certificate: literal!("../cfg/tls/resolver/certificate"),
+                private_key: literal!("../cfg/tls/resolver/private.key"),
+            })
+            .addr(addr(port))
+            .bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .id_map_command(literal!("../cfg/tls/id"))
+            .build()
+            .unwrap();
+        let perms = allow.iter().map(|at| {
+            let all = [(literal!("user"), literal!("swlpd"))];
+            (ArcStr::from(*at), HashMap::from_iter(all))
+        });
+        let mut b = sfile::ConfigBuilder::default();
+        b.member_servers(vec![m]).children(children).perms(PMap(perms.collect()));
+        if let Some(parent) = parent {
+            b.parent(parent);
+        }
+        b.build().unwrap()
+    }
+
+    const TLS: DesiredAuth = DesiredAuth::Tls { identity: None };
+
+    fn tls_client(port: u16) -> ClientConfig {
+        let mut c = ClientConfig::load("../cfg/tls/publisher/client.json").unwrap();
+        c.addrs[0].0 = addr(port);
+        c.detach();
+        c
+    }
+
+    async fn tls_publisher(port: u16) -> Publisher {
+        PublisherBuilder::new(tls_client(port))
+            .desired_auth(TLS)
             .bind_cfg(Some(BindCfg::Local))
             .build()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The parent's config had the wrong tls name for the child, and is corrected.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_whose_tls_name_is_corrected_is_published_to() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let good = "resolver.example.com";
+        let root_cfg =
+            |name| tls_cfg(root, None, vec![tls_child("/a", sub, name)], &["/"]);
+        let before = start(root_cfg("wrong.example.com"), 0).await;
+        let parent = Some(tls_child("/a", root, good));
+        let _sub = start(tls_cfg(sub, parent, vec![], &["/a"]), 0).await;
+        let publisher = tls_publisher(root).await;
         let path = [p("/a/x")];
         let _val = publisher.publish(path[0].clone(), 0).unwrap();
         time::sleep(Duration::from_secs(2)).await;
         drop(before);
-        let _root = start(cfg(root, None, vec![at(sub, good)]), 0).await;
+        let _root = start(root_cfg(good), 0).await;
         time::sleep(Duration::from_secs(2)).await;
         let _other = publisher.publish(p("/t/x"), 0).unwrap();
-        let r = ResolverRead::new(client(sub), auth);
+        let r = ResolverRead::new(tls_client(sub), TLS);
         converges_to("the child", &r, &path, &path).await;
+    }
+
+    /// The root doesn't let the publisher have the path it is asked about.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_path_does_not_keep_the_others_from_the_parent() {
+        let _ = env_logger::try_init();
+        let (root, sub) = (free_port(), free_port());
+        let at = |port| tls_child("/a", port, "resolver.example.com");
+        let before = start(tls_cfg(root, None, vec![at(sub)], &["/"]), 0).await;
+        let _sub = start(tls_cfg(sub, Some(at(root)), vec![], &["/a"]), 0).await;
+        let publisher = tls_publisher(root).await;
+        let paths = [p("/a/0"), p("/a/1"), p("/a/2")];
+        let mut vals = vec![];
+        for path in &paths {
+            vals.push(publisher.publish(path.clone(), 0).unwrap());
+            publisher.flushed().await;
+        }
+        drop(before);
+        let allow = ["/a/1", "/a/2", "/t"];
+        let _root = start(tls_cfg(root, None, vec![], &allow), 0).await;
+        time::sleep(Duration::from_secs(2)).await;
+        let _other = publisher.publish(p("/t/x"), 0).unwrap();
+        let r = ResolverRead::new(tls_client(root), TLS);
+        converges_to("the root", &r, &paths[1..], &paths[1..]).await;
+    }
+
+    /// Both /a and /a/b are removed, and their servers still run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_removed_with_the_one_below_it_gives_its_paths_back() {
+        let paths = [p("/a/x"), p("/a/b/0"), p("/a/b/1")];
+        removed_with_the_one_below(&paths).await
+    }
+
+    /// The same, with nothing in /a itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_below_a_removed_one_gives_its_paths_back() {
+        removed_with_the_one_below(&[p("/a/b/0"), p("/a/b/1")]).await
+    }
+
+    async fn removed_with_the_one_below(paths: &[Path]) {
+        let _ = env_logger::try_init();
+        let (root, a, b) = (free_port(), free_port(), free_port());
+        let children = vec![child("/a", a)];
+        let before = start(cfg_with(&[root], 120, None, children), 0).await;
+        let children = vec![child("/a/b", b)];
+        let _a = start(cfg_with(&[a], 120, Some(child("/a", root)), children), 0).await;
+        let _b = start(cfg_with(&[b], 120, Some(child("/a/b", a)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        w.publish(paths.to_vec()).await.unwrap();
+        drop(before);
+        let _root = start(cfg_with(&[root], 120, None, vec![]), 0).await;
+        poke(&w).await;
+        converges_to("root", &reader(addr(root)), paths, paths).await;
+    }
+
+    /// The writer's own cluster is /d, so it has nothing in the root until later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_child_gives_its_paths_back_to_a_writer_beside_it() {
+        removed_beside(true).await
+    }
+
+    /// The same, but it never does anything else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_child_gives_its_paths_back_to_a_quiet_writer() {
+        removed_beside(false).await
+    }
+
+    async fn removed_beside(then_publishes: bool) {
+        let _ = env_logger::try_init();
+        let (root, d, a) = (free_port(), free_port(), free_port());
+        let cfg = |port, parent, children| cfg_with(&[port], 4, parent, children);
+        let children = vec![child("/d", d), child("/a", a)];
+        let before = start(cfg(root, None, children), 0).await;
+        let _d = start(cfg(d, Some(child("/d", root)), vec![]), 0).await;
+        let _a = start(cfg(a, Some(child("/a", root)), vec![]), 0).await;
+        let w = writer_at("/d", &[addr(d)], "127.0.0.1:1");
+        let paths = [p("/a/0"), p("/a/1")];
+        w.publish(paths.clone()).await.unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        drop(before);
+        let _root = start(cfg(root, None, vec![child("/d", d)]), 0).await;
+        if then_publishes {
+            poke(&w).await
+        }
+        converges_to("root", &reader(addr(root)), &paths, &paths).await;
+    }
+
+    /// The writer's config has a member of the root that is now a cluster of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_child_gives_its_paths_back_to_a_writer_from_before_a_split() {
+        let _ = env_logger::try_init();
+        let (r0, r1, a) = (free_port(), free_port(), free_port());
+        let root = cfg_with(&[r0, r1], 120, None, vec![child("/a", a)]);
+        let before = (start(root.clone(), 0).await, start(root, 1).await);
+        let _a = start(cfg_with(&[a], 120, Some(child("/a", r0)), vec![]), 0).await;
+        let w = writer(&[addr(r0), addr(r1)]);
+        let paths = [p("/a/0"), p("/a/1")];
+        w.publish(paths.clone()).await.unwrap();
+        drop(before);
+        let _r1 = start(cfg_with(&[r1], 120, Some(child("/b", r0)), vec![]), 0).await;
+        let _r0 = start(cfg_with(&[r0], 120, None, vec![child("/b", r1)]), 0).await;
+        poke(&w).await;
+        converges_to("root", &reader(addr(r0)), &paths, &paths).await;
+    }
+
+    /// The member that referred the writer to /a doesn't come back, but another does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_child_gives_its_paths_back_through_another_member() {
+        let _ = env_logger::try_init();
+        let (r0, r1, a) = (free_port(), free_port(), free_port());
+        let root = cfg_with(&[r0, r1], 120, None, vec![child("/a", a)]);
+        let before = start(root, 1).await;
+        let _a = start(cfg_with(&[a], 120, Some(child("/a", r1)), vec![]), 0).await;
+        let w = writer(&[addr(r0), addr(r1)]);
+        let paths = [p("/a/0"), p("/a/1")];
+        w.publish(paths.clone()).await.unwrap();
+        drop(before);
+        let _r0 = start(cfg_with(&[r0], 120, None, vec![]), 0).await;
+        poke(&w).await;
+        converges_to("root", &reader(addr(r0)), &paths, &paths).await;
+    }
+
+    /// The writer's own resolver is given another parent by a reload.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cluster_that_is_gone_is_asked_about_again() {
+        let _ = env_logger::try_init();
+        let (root, a, b) = (free_port(), free_port(), free_port());
+        let old_root = start(cfg_with(&[root], 4, None, vec![child("/a", a)]), 0).await;
+        let mid = cfg_with(&[a], 4, Some(child("/a", root)), vec![child("/a/b", b)]);
+        let old_a = start(mid, 0).await;
+        let below = |up| cfg_with(&[b], 4, Some(child("/a/b", up)), vec![]);
+        let own = start(below(a), 0).await;
+        let w = writer_at("/a/b", &[addr(b)], "127.0.0.1:1");
+        let paths = [p("/a/0"), p("/a/1")];
+        w.publish(paths.clone()).await.unwrap();
+        drop((old_root, old_a));
+        let _root = start(cfg_with(&[root], 4, None, vec![child("/a/b", b)]), 0).await;
+        own.reload(&below(root)).await.unwrap();
+        poke(&w).await;
+        converges_to("root", &reader(addr(root)), &paths, &paths).await;
     }
 
     /// The writer's own cluster is /a/b/c, and it publishes in the root by way of /a.
@@ -1867,6 +2019,98 @@ mod republish {
             }
         }
         assert!(told.is_empty(), "the last we were told of {} is {told}", paths[1]);
+    }
+
+    /// The child joins the root, for a writer whose own cluster is another child.
+    /// `own_first` is whether the writer's own resolver is the first to hear of it.
+    async fn joined_beside(own_first: bool) {
+        let _ = env_logger::try_init();
+        let (root, d, a) = (free_port(), free_port(), free_port());
+        let children = vec![child("/d", d), child("/a", a)];
+        let before = [
+            start(cfg_with(&[root], 4, None, children), 0).await,
+            start(cfg_with(&[d], 4, Some(child("/d", root)), vec![]), 0).await,
+            start(cfg_with(&[a], 4, Some(child("/a", root)), vec![]), 0).await,
+        ];
+        let w = writer_at("/d", &[addr(d)], "127.0.0.1:1");
+        let paths = [p("/a/0"), p("/a/1")];
+        w.publish(paths.clone()).await.unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        drop(before);
+        let addrs = [root, a].map(|p| (addr(p), sfile::RefAuth::Anonymous)).to_vec();
+        let own =
+            cfg_with(&[d], 4, Some(sfile::Referral { addrs, ..child("/d", d) }), vec![]);
+        let both = cfg_with(&[root, a], 4, None, vec![child("/d", d)]);
+        let mut after = vec![];
+        if own_first {
+            after.push(start(own.clone(), 0).await);
+            time::sleep(Duration::from_secs(8)).await
+        }
+        after.push(start(both.clone(), 1).await);
+        after.push(start(both, 0).await);
+        if !own_first {
+            after.push(start(own, 0).await)
+        }
+        for (who, port) in [("root", root), ("a", a)] {
+            converges_to(who, &reader(addr(port)), &paths, &paths).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_joins_its_parent_shares_its_paths_from_beside_it() {
+        joined_beside(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_joins_its_parent_later_shares_its_paths_from_beside_it() {
+        joined_beside(true).await
+    }
+
+    /// /a sent the writer to /a/b, is gone, and the root now does so itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_is_gone_is_not_tried_for_good() {
+        let _ = env_logger::try_init();
+        let (root, a, b) = (free_port(), free_port(), free_port());
+        let cfg = |port, parent, children| cfg_with(&[port], 4, parent, children);
+        let before = [
+            start(cfg(root, None, vec![child("/a", a)]), 0).await,
+            start(cfg(a, Some(child("/a", root)), vec![child("/a/b", b)]), 0).await,
+        ];
+        let _b = start(cfg(b, Some(child("/a/b", a)), vec![]), 0).await;
+        let w = writer(&[addr(root)]);
+        let path = [p("/a/b/0")];
+        w.publish(path.clone()).await.unwrap();
+        drop(before);
+        let _root = start(cfg(root, None, vec![child("/a/b", b)]), 0).await;
+        poke(&w).await;
+        converges_to("b", &reader(addr(b)), &path, &path).await;
+        let gone = loop {
+            match TcpListener::bind(addr(a)).await {
+                Ok(l) => break l,
+                Err(_) => time::sleep(Duration::from_millis(100)).await,
+            }
+        };
+        let deadline = time::Instant::now() + Duration::from_secs(40);
+        while time::timeout(Duration::from_secs(10), gone.accept()).await.is_ok() {
+            assert!(time::Instant::now() < deadline, "it is still being tried")
+        }
+    }
+
+    /// The writer was moved to the root's servers, but its base is still /a.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_child_gives_its_paths_back_to_a_writer_based_there() {
+        let _ = env_logger::try_init();
+        let (root, a) = (free_port(), free_port());
+        let cfg = |port, parent, children| cfg_with(&[port], 4, parent, children);
+        let before = start(cfg(root, None, vec![child("/a", a)]), 0).await;
+        let _a = start(cfg(a, Some(child("/a", root)), vec![]), 0).await;
+        let w = writer_at("/a", &[addr(root)], "127.0.0.1:1");
+        let path = [p("/a/0")];
+        w.publish(path.clone()).await.unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        drop(before);
+        let _root = start(cfg(root, None, vec![]), 0).await;
+        converges_to("root", &reader(addr(root)), &path, &path).await;
     }
 
     fn writer_at(base: &str, addrs: &[SocketAddr], us: &str) -> ResolverWrite {

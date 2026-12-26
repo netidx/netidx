@@ -7,13 +7,18 @@
 - Fixed: `ResolverWrite` now manages all desired publishes and per-member
   resolver connections from a single `WriteMgr` (sharing one publish map per
   target cluster and keying member connections by `SocketAddr` alone while
-  still replacing a connection on config auth changes) instead of splitting
-  state across per-cluster clients keyed by address overlap. Publishes that
-  hit a referral cycle or hop limit during a rolling restart now retry until
-  accepted; members that move down the tree or split out of a cluster no
-  longer collide with or disconnect sibling halves; paths under a child cluster
-  that is removed or merged into its parent migrate back when the referring
-  parent reconnects or the referral expires (even if the old child stays up);
+  replacing a connection on config auth changes or when a failed non-default
+  member receives corrected referral auth) instead of splitting state across
+  per-cluster clients keyed by address overlap. Publishes that hit a referral
+  cycle or hop limit during a rolling restart now retry until accepted;
+  members that move down the tree or split out of a cluster no longer collide
+  with or disconnect sibling halves; paths under a child cluster that is
+  removed (including nested removed children, split parents, retired referring
+  members, denied probe paths, publishers beside or based at the removed child,
+  or down clusters whose parent reloaded), replaced by a deeper child, or merged
+  into its parent (including from beside it or when the writer's own cluster
+  joins its parent during interleaved waves) migrate cleanly with exponential
+  backoff on down clusters and idle reaping of replaced dead referrers;
   cross-cluster unpublishes are batched per member; a down member's connect
   retry backoff no longer stalls its queue or healthy siblings; and publishes
   or unpublishes overtaken by `clear()` or a newer write no longer follow
