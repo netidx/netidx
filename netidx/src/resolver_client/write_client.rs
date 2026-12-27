@@ -1525,7 +1525,7 @@ impl Core {
                 auth,
                 published,
                 state: ConnState::Idle,
-                pending_clear: false,
+                pending_clear: true,
                 pending_unpublish: BTreeMap::new(),
                 degraded: true,
                 active: false,
@@ -4250,13 +4250,19 @@ impl Core {
         if con.state != ConnState::Opening(con_id) {
             return;
         }
-        // CR claude for claude: [bug/high] An anonymous publisher that is killed and
+        // XCR claude for claude: [bug/high] An anonymous publisher that is killed and
         // restarted at the same address within the ttl is told ttl_expired: false, so the
         // old process's paths stay listed for as long as the new one runs. A member taken
         // out of a config and put back within the ttl looks the same. Test:
         // a_restarted_publisher_does_not_keep_the_old_ones_paths. Fix (tried): a new
         // Connection starts with pending_clear set. See (rv-server-06) for the opposite
         // case. In 0.32.0. (rv-client-08)
+        // 2026-12-26 gemini: New MemberCon starts with pending_clear: true so the initial
+        // republish sends ToWrite::Clear before publishing desired paths, wiping any
+        // stale entries left by an earlier publisher at the same address or prior
+        // membership within TTL. Verified by
+        // a_restarted_publisher_does_not_keep_the_old_ones_paths and
+        // a_new_connection_reports_up_only_after_republish.
         let republished = ttl_expired || con.degraded;
         if !republished {
             info!("connected to resolver {:?} for write", addr);
@@ -6949,13 +6955,19 @@ mod tests {
         let added = h.con_id_of(addr(2));
         h.step(Input::Connected { con: added, ttl: TTL, ttl_expired: false });
         assert_eq!(h.errors(), refused);
-        let ConnState::Republishing { op, .. } = h.core().members[&addr(2)].state else {
+        let ConnState::Republishing { op, n_prefix, .. } =
+            h.core().members[&addr(2)].state
+        else {
             panic!("expected republishing");
         };
+        let mut prefix_replies = RAWFROMWRITEPOOL.take();
+        for _ in 0..n_prefix {
+            prefix_replies.push(FromWrite::Unpublished);
+        }
         h.step(Input::RepublishReplies {
             con: added,
             op,
-            prefix_replies: RAWFROMWRITEPOOL.take(),
+            prefix_replies,
             replies: REPUBLISH_REPLIES.take(),
             complete: true,
         });
@@ -7070,12 +7082,14 @@ mod tests {
                 assert!(matches!(connected, Input::Connected { .. }));
                 h.step(connected);
                 assert!(h.errors().contains(PublishError::NotPublished));
+                assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Clear);
                 assert_eq!(
                     con.receive::<ToWrite>().await?,
                     ToWrite::Publish(h.path.clone())
                 );
                 assert!(h.in_rx.try_recv().is_err());
                 assert!(h.errors().contains(PublishError::NotPublished));
+                con.send_one(&FromWrite::Unpublished).await?;
                 con.send_one(&reply).await?;
                 let repub = h.in_rx.next().await.unwrap();
                 assert!(matches!(repub, Input::RepublishReplies { complete: true, .. }));
@@ -7115,10 +7129,12 @@ mod tests {
             let connected = h.in_rx.next().await.unwrap();
             assert!(matches!(connected, Input::Connected { .. }));
             h.step(connected);
+            assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Clear);
             let ToWrite::Publish(denied) = con.receive().await? else {
                 bail!("expected a publish")
             };
             let _: ToWrite = con.receive().await?;
+            con.send_one(&FromWrite::Unpublished).await?;
             con.send_one(&FromWrite::Denied).await?;
             drop(con);
             let event = h.in_rx.next().await.unwrap();
@@ -7230,7 +7246,9 @@ mod tests {
             let mut con = accept(&listener).await?;
             let connected = h.in_rx.next().await.unwrap();
             h.step(connected);
+            assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Clear);
             assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Publish(h.path.clone()));
+            con.send_one(&FromWrite::Unpublished).await?;
             con.send_one(&FromWrite::Published).await?;
             let repub = h.in_rx.next().await.unwrap();
             h.step(repub);
@@ -7318,7 +7336,9 @@ mod tests {
                     break;
                 }
             }
+            assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Clear);
             assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Publish(h.path.clone()));
+            con.send_one(&FromWrite::Unpublished).await?;
             con.send_one(&FromWrite::Published).await?;
             while !matches!(h.core().members[&m2].state, ConnState::Ready(_)) {
                 let ev = h.in_rx.next().await.unwrap();
@@ -7720,13 +7740,19 @@ mod tests {
                     &mut out,
                 );
                 record(&core, &mut out);
-                if let ConnState::Republishing { op, .. } = core.members[&r].state {
+                if let ConnState::Republishing { op, n_prefix, .. } =
+                    core.members[&r].state
+                {
+                    let mut prefix_replies = RAWFROMWRITEPOOL.take();
+                    for _ in 0..n_prefix {
+                        prefix_replies.push(FromWrite::Unpublished);
+                    }
                     core.step(
                         now,
                         Input::RepublishReplies {
                             con,
                             op,
-                            prefix_replies: RAWFROMWRITEPOOL.take(),
+                            prefix_replies,
                             replies: REPUBLISH_REPLIES.take(),
                             complete: true,
                         },
@@ -7812,13 +7838,17 @@ mod tests {
             Input::Connected { con: con_old1, ttl: TTL, ttl_expired: false },
             &mut out,
         );
-        if let ConnState::Republishing { op, .. } = core.members[&old1].state {
+        if let ConnState::Republishing { op, n_prefix, .. } = core.members[&old1].state {
+            let mut prefix_replies = RAWFROMWRITEPOOL.take();
+            for _ in 0..n_prefix {
+                prefix_replies.push(FromWrite::Unpublished);
+            }
             core.step(
                 now,
                 Input::RepublishReplies {
                     con: con_old1,
                     op,
-                    prefix_replies: RAWFROMWRITEPOOL.take(),
+                    prefix_replies,
                     replies: REPUBLISH_REPLIES.take(),
                     complete: true,
                 },
@@ -7930,15 +7960,19 @@ mod tests {
             Input::Connected { con: con0, ttl: TTL, ttl_expired: false },
             &mut out,
         );
-        let ConnState::Republishing { op, .. } = core.members[&r0].state else {
+        let ConnState::Republishing { op, n_prefix, .. } = core.members[&r0].state else {
             panic!("expected republishing");
         };
+        let mut prefix_replies = RAWFROMWRITEPOOL.take();
+        for _ in 0..n_prefix {
+            prefix_replies.push(FromWrite::Unpublished);
+        }
         core.step(
             now,
             Input::RepublishReplies {
                 con: con0,
                 op,
-                prefix_replies: RAWFROMWRITEPOOL.take(),
+                prefix_replies,
                 replies: REPUBLISH_REPLIES.take(),
                 complete: true,
             },
