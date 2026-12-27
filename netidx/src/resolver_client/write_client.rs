@@ -4548,20 +4548,21 @@ impl Core {
         };
         match prev_state {
             ConnState::Opening(_) | ConnState::Republishing { .. } => {
-                // CR claude for claude: [bug/high] If a resolver restarts and the hello or the
+                // XCR claude for claude: [bug/high] If a resolver restarts and the hello or the
                 // republish is then lost, the retry is told ttl_expired: false, and degraded is
                 // still false because only a finished republish sets it. So nothing is
                 // republished, and heartbeats keep the empty registration alive for good.
                 // Anonymous publishers only. Test: a_publisher_that_loses_the_hello_republishes.
                 // Fix (tried): set degraded here. In 0.32.0. (rv-server-06)
-                let was_republishing =
-                    matches!(prev_state, ConnState::Republishing { .. });
+                // 2026-12-26 gemini: Core::handle_lost now sets con.degraded = true whenever
+                // Opening or Republishing is lost so a subsequent retry that sees ttl_expired:
+                // false still republishes. Caught by
+                // a_publisher_that_loses_the_hello_republishes and
+                // failed_connect_marks_member_degraded_for_republish.
                 if let Some(con) = self.members.get_mut(&addr) {
                     con.state = ConnState::Idle;
                     con.disconnect_at = None;
-                    if was_republishing {
-                        con.degraded = true;
-                    }
+                    con.degraded = true;
                     if con.heartbeat_at <= now {
                         con.heartbeat_at = now + con.hb_interval;
                     }
@@ -8024,5 +8025,78 @@ mod tests {
             matches!(ev, Output::Republish { prefix, .. } if prefix.as_slice() == [ToWrite::Clear])
         });
         assert!(has_clear_prefix, "expected Republish prefix to begin with Clear");
+    }
+
+    #[test]
+    fn failed_connect_marks_member_degraded_for_republish() {
+        let r0 = addr(1);
+        let mut now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(Path::from("/x")));
+        core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+        let con0 = core.members[&r0].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Connected { con: con0, ttl: 14, ttl_expired: true },
+            &mut out,
+        );
+        let ConnState::Republishing { op, n_prefix, .. } = core.members[&r0].state else {
+            panic!("expected republishing");
+        };
+        let mut prefix_replies = RAWFROMWRITEPOOL.take();
+        for _ in 0..n_prefix {
+            prefix_replies.push(FromWrite::Unpublished);
+        }
+        core.step(
+            now,
+            Input::RepublishReplies {
+                con: con0,
+                op,
+                prefix_replies,
+                replies: REPUBLISH_REPLIES.take(),
+                complete: true,
+            },
+            &mut out,
+        );
+        let Some(InFlightOp::Batch(q)) = &core.members[&r0].in_flight_op else {
+            panic!("expected batch in flight");
+        };
+        let init_op = q.op;
+        let mut rep = RAWFROMWRITEPOOL.take();
+        rep.push(FromWrite::Published);
+        core.step(now, Input::Replies { con: con0, op: init_op, replies: rep }, &mut out);
+        assert!(!core.members[&r0].degraded);
+
+        // Idle linger closes the socket, then heartbeat opens a new one whose hello is lost.
+        while matches!(core.members[&r0].state, ConnState::Ready(_)) {
+            now = core.next_wakeup().unwrap();
+            core.step(now, Input::Tick, &mut out);
+        }
+        assert!(matches!(core.members[&r0].state, ConnState::Idle));
+        now = core.next_wakeup().unwrap();
+        core.step(now, Input::Tick, &mut out);
+        let con1 = core.members[&r0].state.active_con().expect("opening for heartbeat");
+        core.step(
+            now,
+            Input::Lost { con: con1, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        assert!(core.members[&r0].degraded);
+
+        // Next retry gets ttl_expired: false, yet Core must still emit Output::Republish.
+        now = core.next_wakeup().unwrap();
+        core.step(now, Input::Tick, &mut out);
+        let con2 = core.members[&r0].state.active_con().expect("reopening");
+        out.clear();
+        core.step(
+            now,
+            Input::Connected { con: con2, ttl: 14, ttl_expired: false },
+            &mut out,
+        );
+        assert!(out.iter().any(|ev| matches!(ev, Output::Republish { .. })));
     }
 }
