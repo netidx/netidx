@@ -3229,8 +3229,8 @@ impl Core {
         if !self.expired_referrals.is_empty() {
             self.expired_referrals.retain(|(exp_path, exp_set)| {
                 if *exp_path == r.path {
-                    if *exp_set != new_set
-                        && !exp_set.shares_member(&new_set)
+                    if (!all_agree
+                        || (*exp_set != new_set && !exp_set.shares_member(&new_set)))
                         && !replaced_sets
                             .iter()
                             .any(|(p, s)| p == exp_path && s == exp_set)
@@ -4166,7 +4166,7 @@ impl Core {
         con.pending_cleanup_since = None;
         if prev.is_some() || republished {
             let reconnected = !matches!(prev, Some(Unavailable::Pending));
-            if reconnected || was_failed {
+            if !republished && (reconnected || was_failed) {
                 con.referred.clear();
             }
             self.on_member_up(now, addr, out);
@@ -4275,6 +4275,9 @@ impl Core {
             con.retry_at = None;
             self.on_member_ready(now, addr, false, out);
             return;
+        }
+        if !matches!(con.unavailable, Some(Unavailable::Pending)) {
+            con.referred.clear();
         }
         let mut prefix = RAWTOWRITEPOOL.take();
         if con.pending_clear {
@@ -5050,7 +5053,7 @@ impl Core {
             })
         };
         let Some(mut cur_from_group) = effective_from else {
-            if rc.served && !keep_from {
+            if rc.served {
                 self.invalidate_reclaimed_router_prefix(now, &rc.prefix, &rc.origin_set);
             }
             unpublish_stray(self, &mut rc.accepted_by, out);
@@ -5101,7 +5104,6 @@ impl Core {
             self.invalidate_reclaimed_router_prefix(now, &rc.prefix, &rc.origin_set);
         }
         if !rc.referred_to.is_empty() && wave.hops + 1 <= MAX_REFERRALS {
-            let branch_keep = keep_from || rc.referred_to.len() > 1;
             let mut next_excluded = wave.excluded;
             for &m in self.target_members(&wave.target).iter() {
                 if !next_excluded.contains(&m) {
@@ -5110,6 +5112,8 @@ impl Core {
             }
             let from_set =
                 self.groups.get(&cur_from_group).map(|g| self.target_members(&g.target));
+            let mut valid_refs: LPooled<Vec<(Arc<Referral>, MemberSet)>> =
+                LPooled::take();
             for next_ref in rc.referred_to.drain(..) {
                 let filtered =
                     MemberSet::from_referral(&next_ref).without_addrs(&next_excluded);
@@ -5124,6 +5128,11 @@ impl Core {
                 if self.target_to_group.get(&next_target) == Some(&cur_from_group) {
                     continue;
                 }
+                valid_refs.push((next_ref, filtered));
+            }
+            let branch_keep = keep_from || valid_refs.len() > 1;
+            for (next_ref, filtered) in valid_refs.drain(..) {
+                let next_target = self.target_for_set(filtered.clone());
                 if &*next_ref.path == "/" {
                     // Parent referrals always carry path "/" regardless of the parent's
                     // actual mount, so a single sample can miss keys that the new parent
@@ -8098,5 +8107,310 @@ mod tests {
             &mut out,
         );
         assert!(out.iter().any(|ev| matches!(ev, Output::Republish { .. })));
+    }
+
+    fn raw_referral(path: &str, addrs: &[SocketAddr]) -> Referral {
+        Referral {
+            path: Path::from(path.to_owned()),
+            ttl: None,
+            addrs: GPooled::orphan(
+                addrs.iter().map(|addr| (*addr, Auth::Anonymous)).collect(),
+            ),
+        }
+    }
+
+    fn connect_empty(
+        core: &mut Core,
+        now: Instant,
+        a: SocketAddr,
+        out: &mut Vec<Output>,
+    ) {
+        let con = core.members[&a].state.active_con().unwrap();
+        core.step(now, Input::Connected { con, ttl: 120, ttl_expired: true }, out);
+        if let ConnState::Republishing { op, n_prefix, .. } = core.members[&a].state {
+            let mut prefix_replies = RAWFROMWRITEPOOL.take();
+            for _ in 0..n_prefix {
+                prefix_replies.push(FromWrite::Unpublished);
+            }
+            core.step(
+                now,
+                Input::RepublishReplies {
+                    con,
+                    op,
+                    prefix_replies,
+                    replies: REPUBLISH_REPLIES.take(),
+                    complete: true,
+                },
+                out,
+            );
+        }
+    }
+
+    #[test]
+    fn reclaim_wave_with_excluded_sibling_referral_replaces_dead_child() {
+        let (r0, r1, c0, c1, n0, n1) =
+            (addr(1), addr(2), addr(3), addr(4), addr(5), addr(6));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0, r1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        let key = PubKey { path: Path::from("/a/b/x"), kind: PubKind::Val };
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(key.path.clone()));
+        core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+
+        // r0 refers /a/b to [c0, c1] while r1 is down.
+        connect_empty(&mut core, now, r0, &mut out);
+        let con_r1 = core.members[&r1].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Lost { con: con_r1, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        let op_r0 = match &core.members[&r0].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected r0 batch"),
+        };
+        let mut rep = RAWFROMWRITEPOOL.take();
+        rep.push(FromWrite::Referral(raw_referral("/a/b", &[c0, c1])));
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        core.step(now, Input::Replies { con: con_r0, op: op_r0, replies: rep }, &mut out);
+
+        for c in [c0, c1] {
+            connect_empty(&mut core, now, c, &mut out);
+            if let Some(InFlightOp::Batch(q)) = &core.members[&c].in_flight_op {
+                let op = q.op;
+                let con = core.members[&c].state.active_con().unwrap();
+                let mut r = RAWFROMWRITEPOOL.take();
+                r.push(FromWrite::Published);
+                core.step(now, Input::Replies { con, op, replies: r }, &mut out);
+            }
+        }
+        assert_eq!(
+            core.groups[&core.desired[&key].group].target,
+            Target::Cluster(MemberSet::from_slice(&[c0, c1]))
+        );
+
+        // Now c0, c1 die, r0 restarts referring /a/b -> [n0, n1], and r1 comes up referring / -> [r0].
+        for c in [c0, c1] {
+            let con = core.members[&c].state.active_con().unwrap();
+            core.step(
+                now,
+                Input::Lost { con, reason: PublishError::ResolverUnreachable },
+                &mut out,
+            );
+        }
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Lost { con: con_r0, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        let now = now + Duration::from_secs(2);
+        core.step(now, Input::Tick, &mut out);
+        // r0 reconnects and launches a reclaim probe to [r0, r1].
+        connect_empty(&mut core, now, r0, &mut out);
+        let op_r0 = match &core.members[&r0].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected reclaim probe on r0"),
+        };
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        let mut rep = RAWFROMWRITEPOOL.take();
+        rep.push(FromWrite::Referral(raw_referral("/a/b", &[n0, n1])));
+        core.step(now, Input::Replies { con: con_r0, op: op_r0, replies: rep }, &mut out);
+
+        // r1 reconnects and replies to the same reclaim probe with "/" -> [r0] (excluded).
+        connect_empty(&mut core, now, r1, &mut out);
+        let op_r1 = match &core.members[&r1].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected reclaim probe on r1"),
+        };
+        let con_r1 = core.members[&r1].state.active_con().unwrap();
+        let mut rep = RAWFROMWRITEPOOL.take();
+        rep.push(FromWrite::Referral(raw_referral("/", &[r0])));
+        core.step(now, Input::Replies { con: con_r1, op: op_r1, replies: rep }, &mut out);
+
+        // Drain the hop wave on [n0, n1] and any follow-up waves on [r0, r1] and [n0, n1].
+        for _ in 0..8 {
+            let mut progressed = false;
+            for a in [n0, n1, r0, r1] {
+                if let Some(con) = core.members.get(&a).and_then(|c| c.state.active_con())
+                {
+                    if matches!(core.members[&a].state, ConnState::Opening(_)) {
+                        connect_empty(&mut core, now, a, &mut out);
+                        progressed = true;
+                        continue;
+                    }
+                    if let Some(InFlightOp::Batch(q)) = &core.members[&a].in_flight_op {
+                        let op = q.op;
+                        let n = q.batch.len();
+                        let mut r = RAWFROMWRITEPOOL.take();
+                        for _ in 0..n {
+                            if a == r0 {
+                                r.push(FromWrite::Referral(raw_referral(
+                                    "/a/b",
+                                    &[n0, n1],
+                                )));
+                            } else if a == r1 {
+                                r.push(FromWrite::Referral(raw_referral("/", &[r0])));
+                            } else {
+                                r.push(FromWrite::Published);
+                            }
+                        }
+                        core.step(now, Input::Replies { con, op, replies: r }, &mut out);
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        assert_eq!(
+            core.groups[&core.desired[&key].group].target,
+            Target::Cluster(MemberSet::from_slice(&[n0, n1])),
+            "dead child members must not stay merged into the replacement cluster"
+        );
+        assert!(core.condition_for_path(&key.path).is_empty());
+    }
+
+    #[test]
+    fn reclaim_wave_invalidates_router_when_group_empties_under_disagreement() {
+        let (r0, r1, c0) = (addr(1), addr(2), addr(3));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0, r1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        let key = PubKey { path: Path::from("/d/tmp"), kind: PubKind::Val };
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(key.path.clone()));
+        core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+
+        // r0 fails while r1 refers /d -> [c0], so router caches /d -> [c0].
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Lost { con: con_r0, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        connect_empty(&mut core, now, r1, &mut out);
+        let op_r1 = match &core.members[&r1].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected r1 batch"),
+        };
+        let con_r1 = core.members[&r1].state.active_con().unwrap();
+        let mut rep = RAWFROMWRITEPOOL.take();
+        rep.push(FromWrite::Referral(raw_referral("/d", &[c0])));
+        core.step(now, Input::Replies { con: con_r1, op: op_r1, replies: rep }, &mut out);
+        connect_empty(&mut core, now, c0, &mut out);
+        if let Some(InFlightOp::Batch(q)) = &core.members[&c0].in_flight_op {
+            let op = q.op;
+            let con = core.members[&c0].state.active_con().unwrap();
+            let mut r = RAWFROMWRITEPOOL.take();
+            r.push(FromWrite::Published);
+            core.step(now, Input::Replies { con, op, replies: r }, &mut out);
+        }
+        assert!(core.router.live_entries(now).any(|(p, _)| &**p == "/d"));
+
+        // r0 comes back, launching a reclaim probe on [r0, r1].
+        let now = now + Duration::from_secs(2);
+        core.step(now, Input::Tick, &mut out);
+        connect_empty(&mut core, now, r0, &mut out);
+
+        // Before the reclaim probe finishes, /d/tmp is unpublished so [c0] empties.
+        let mut unpub = GPooled::orphan(vec![]);
+        unpub.push(ToWrite::Unpublish(key.path.clone()));
+        core.step(now, Input::Send { req: ReqId::new(), batch: unpub }, &mut out);
+
+        // r0 accepts the reclaim probe (still keeps /d) while r1 still refers /d -> [c0].
+        let op_r0 = match &core.members[&r0].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected r0 reclaim probe"),
+        };
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        let mut r = RAWFROMWRITEPOOL.take();
+        r.push(FromWrite::Published);
+        core.step(now, Input::Replies { con: con_r0, op: op_r0, replies: r }, &mut out);
+
+        let op_r1 = match &core.members[&r1].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected r1 reclaim probe"),
+        };
+        let con_r1 = core.members[&r1].state.active_con().unwrap();
+        let mut r = RAWFROMWRITEPOOL.take();
+        r.push(FromWrite::Referral(raw_referral("/d", &[c0])));
+        core.step(now, Input::Replies { con: con_r1, op: op_r1, replies: r }, &mut out);
+
+        assert!(
+            !core.router.live_entries(now).any(|(p, _)| &**p == "/d"),
+            "disagreeing parent reclaim must invalidate cached /d even when group emptied"
+        );
+    }
+
+    #[test]
+    fn expired_referral_under_disagreeing_parents_reprobes_parent() {
+        let (r0, r1, c0) = (addr(1), addr(2), addr(3));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0, r1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        let key = PubKey { path: Path::from("/d/v"), kind: PubKind::Val };
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(key.path.clone()));
+        core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+
+        // r0 is down while r1 caches /d -> [c0] with a 1s TTL.
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Lost { con: con_r0, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        connect_empty(&mut core, now, r1, &mut out);
+        let op_r1 = match &core.members[&r1].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected r1 batch"),
+        };
+        let con_r1 = core.members[&r1].state.active_con().unwrap();
+        let mut short_ref = raw_referral("/d", &[c0]);
+        short_ref.ttl = Some(1);
+        let mut r = RAWFROMWRITEPOOL.take();
+        r.push(FromWrite::Referral(short_ref.clone()));
+        core.step(now, Input::Replies { con: con_r1, op: op_r1, replies: r }, &mut out);
+        connect_empty(&mut core, now, c0, &mut out);
+        if let Some(InFlightOp::Batch(q)) = &core.members[&c0].in_flight_op {
+            let op = q.op;
+            let con = core.members[&c0].state.active_con().unwrap();
+            let mut r = RAWFROMWRITEPOOL.take();
+            r.push(FromWrite::Published);
+            core.step(now, Input::Replies { con, op, replies: r }, &mut out);
+        }
+
+        // Simulate r0 already up while /d is expired in route_path by a new publish,
+        // and r1 answering Referral(/d -> [c0]) before r0 answers Published.
+        core.members.get_mut(&r0).unwrap().unavailable = None;
+        core.members.get_mut(&r0).unwrap().retry_at = None;
+        core.members.get_mut(&r0).unwrap().degraded = false;
+        let now = now + Duration::from_secs(2);
+        let mut b2 = GPooled::orphan(vec![]);
+        b2.push(ToWrite::Publish(Path::from("/d/nudge")));
+        core.step(now, Input::Send { req: ReqId::new(), batch: b2 }, &mut out);
+        assert!(core.expired_referrals.iter().any(|(p, _)| &**p == "/d"));
+
+        let op_r1 = match &core.members[&r1].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected r1 batch"),
+        };
+        let con_r1 = core.members[&r1].state.active_con().unwrap();
+        let mut r = RAWFROMWRITEPOOL.take();
+        r.push(FromWrite::Referral(short_ref));
+        core.step(now, Input::Replies { con: con_r1, op: op_r1, replies: r }, &mut out);
+
+        assert!(
+            core.waves
+                .values()
+                .any(|w| { w.reclaim.as_ref().is_some_and(|rc| &*rc.prefix == "/d") }),
+            "disagreeing referral consuming expired_referrals must still reprobe parent"
+        );
     }
 }
