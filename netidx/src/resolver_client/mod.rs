@@ -303,6 +303,7 @@ impl Router {
 
     pub(super) fn add_referral(
         &mut self,
+        now: Instant,
         default_path: &Path,
         from_default: bool,
         r: Arc<Referral>,
@@ -310,7 +311,7 @@ impl Router {
         if r.path == *default_path || (&*r.path == "/" && !from_default) {
             return r;
         }
-        let exp = r.ttl.map(|ttl| Instant::now() + Duration::from_secs(ttl as u64));
+        let exp = r.ttl.map(|ttl| now + Duration::from_secs(ttl as u64));
         let key = r.path.clone();
         self.cached.insert(key, (exp, r.clone()));
         r
@@ -538,10 +539,11 @@ impl ResolverRead {
                     }
                 }
                 if !batch_refs.is_empty() {
+                    let now = Instant::now();
                     let mut inner = self.0.lock();
                     let default_path = inner.default.borrow().path.clone();
                     for r in batch_refs.drain(..) {
-                        inner.router.add_referral(&default_path, from_default, r);
+                        inner.router.add_referral(now, &default_path, from_default, r);
                     }
                 }
             }
@@ -680,6 +682,7 @@ impl ResolverRead {
                             referral
                         } else {
                             inner.router.add_referral(
+                                Instant::now(),
                                 &default.path,
                                 from_default,
                                 referral,
