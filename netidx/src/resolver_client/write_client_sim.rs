@@ -195,6 +195,8 @@ impl Core {
                         finished,
                         remaining: r.remaining,
                         first_err: r.first_err.as_ref().map(clone_error),
+                        failed_pubs: clone_lpooled_vec(&r.failed_pubs),
+                        has_non_pub_err: r.has_non_pub_err,
                     },
                 )
             })
@@ -307,6 +309,7 @@ pub(super) struct SimServer {
     pub(super) publishers: BTreeMap<SocketAddr, SimPubState>,
     pub(super) flags: BTreeMap<Path, u32>,
     pub(super) default_flags: BTreeMap<Path, u32>,
+    pub(super) flags_by_writer: BTreeMap<Path, BTreeMap<SocketAddr, u32>>,
 }
 
 impl SimServer {
@@ -329,6 +332,7 @@ impl SimServer {
             publishers: BTreeMap::new(),
             flags: BTreeMap::new(),
             default_flags: BTreeMap::new(),
+            flags_by_writer: BTreeMap::new(),
         }
     }
 
@@ -358,6 +362,7 @@ impl SimServer {
         self.publishers.clear();
         self.flags.clear();
         self.default_flags.clear();
+        self.flags_by_writer.clear();
         self.config_gen += 1;
     }
 
@@ -366,6 +371,7 @@ impl SimServer {
         self.publishers.clear();
         self.flags.clear();
         self.default_flags.clear();
+        self.flags_by_writer.clear();
     }
 
     pub(super) fn reload(
@@ -401,6 +407,7 @@ impl SimServer {
         if !listed {
             self.flags.remove(path);
             self.default_flags.remove(path);
+            self.flags_by_writer.remove(path);
         } else if !self.publishers.values().any(|p| p.defaults.contains(path)) {
             self.default_flags.remove(path);
         }
@@ -575,6 +582,7 @@ impl SimServer {
         }
         if let Some(f) = flags {
             self.flags.insert(path.clone(), f);
+            self.flags_by_writer.entry(path.clone()).or_default().insert(write_addr, f);
             if default {
                 self.default_flags.insert(path.clone(), f);
             }
@@ -693,7 +701,7 @@ impl SimServer {
 // SimWorld — simulated multi-writer / multi-server network & property oracle
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum ConnPhase {
     Connecting,
     Open,
@@ -2066,6 +2074,15 @@ impl SimWorld {
                 if con.unavailable.is_none() && !self.server_reachable(addr) {
                     return false;
                 }
+                // If a server restarted while idle, the client has no open socket
+                // and cannot detect the cleared registration until its next heartbeat.
+                if con.unavailable.is_none()
+                    && self.server_reachable(addr)
+                    && !member_published_is_empty(&con.published)
+                    && !self.servers[&addr].publishers.contains_key(&w.write_addr)
+                {
+                    return false;
+                }
             }
             for g in w.core.groups.values() {
                 if g.retry_at.is_some() {
@@ -2286,35 +2303,19 @@ impl SimWorld {
                             key.kind, key.path, w.default_addrs, w.server_referrals, w.core.referred_by
                         ));
                     } else if let Some(want_flags) = expected_flags {
-                        // When multiple writers publish the same path with different flags,
-                        // accept any flag written by a writer that publishes it on this server.
-                        let valid_flags: Vec<u32> = self
-                            .writers
-                            .iter()
-                            .filter(|other| {
-                                srv.lists(other.write_addr, &key.path, PubKind::Val)
-                                    || srv.lists(
-                                        other.write_addr,
-                                        &key.path,
-                                        PubKind::Default,
-                                    )
-                            })
-                            .flat_map(|other| {
-                                other
-                                    .values
-                                    .get(&key.path)
-                                    .copied()
-                                    .flatten()
-                                    .into_iter()
-                                    .chain(
-                                        other.defaults.get(&key.path).copied().flatten(),
-                                    )
-                            })
-                            .collect();
+                        // Store::flags_by_path holds a single last-writer-wins flag per
+                        // path until the last publisher unpublishes it. Verify this
+                        // writer delivered `want_flags` and the server's live flag came
+                        // from a writer that published this path while it stayed listed.
+                        let written = srv.flags_by_writer.get(&key.path);
+                        let delivered = written.and_then(|m| m.get(&w.write_addr))
+                            == Some(&want_flags);
                         let got = srv.flags_of(&key.path);
-                        if !valid_flags.contains(&got) {
+                        let valid =
+                            written.is_some_and(|m| m.values().any(|&v| v == got));
+                        if !delivered || !valid {
                             errs.push(format!(
-                                "Found: writer {w_idx} keeper {keeper} has {} with flags {got}, expected {want_flags} (valid {valid_flags:?})",
+                                "Found: writer {w_idx} keeper {keeper} has {} with flags {got}, expected {want_flags} (written {written:?})",
                                 key.path
                             ));
                         }
@@ -2749,6 +2750,16 @@ impl SimWorld {
                     reasons.push(format!(
                         "w{w_idx} member {addr} unavailable=None while unreachable (retry={:?}, hb={:?})",
                         con.retry_at.map(|t| t.saturating_duration_since(self.now)),
+                        con.heartbeat_at.saturating_duration_since(self.now)
+                    ));
+                }
+                if con.unavailable.is_none()
+                    && self.server_reachable(addr)
+                    && !member_published_is_empty(&con.published)
+                    && !self.servers[&addr].publishers.contains_key(&w.write_addr)
+                {
+                    reasons.push(format!(
+                        "w{w_idx} member {addr} restarted while idle (awaiting heartbeat in {:?})",
                         con.heartbeat_at.saturating_duration_since(self.now)
                     ));
                 }
@@ -4134,3 +4145,6 @@ mod differential {
         assert!(matches!(real_r2[3], FromWrite::Referral(_)));
     }
 }
+
+#[path = "write_client_bfs.rs"]
+mod bfs;

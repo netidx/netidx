@@ -1610,6 +1610,96 @@ pub(crate) mod republish {
         assert!(many < few * 4, "took {few:?}, and {many:?} with 100000 published");
     }
 
+    #[cfg(target_os = "linux")]
+    fn rss_kib() -> Option<usize> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            let rest = line.strip_prefix("VmRSS:")?;
+            rest.split_whitespace().next()?.parse::<usize>().ok()
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn rss_kib() -> Option<usize> {
+        None
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn bench_write_client_400k_paths() {
+        let _ = env_logger::try_init();
+        let port = free_port();
+        let _s = start_member(&[port], 120, 0).await;
+        let w = writer(&[addr(port)]);
+        let batches: Vec<Vec<Path>> = (0..40)
+            .map(|b| (0..10_000).map(|i| p(&format!("/held/{b}/{i}"))).collect())
+            .collect();
+        let t0 = time::Instant::now();
+        for batch in batches {
+            w.publish(batch).await.unwrap();
+        }
+        let bulk = t0.elapsed();
+        let rss_mb = rss_kib().map(|kb| kb as f64 / 1024.0);
+        let one_hundred = fastest(async || {
+            let start = time::Instant::now();
+            for i in 0..100 {
+                w.publish([p(&format!("/one/{i}"))]).await.unwrap();
+            }
+            start.elapsed()
+        })
+        .await;
+        eprintln!(
+            "BENCH 400k paths (10k/batch): bulk={bulk:?}, rss={rss_mb:?} MB, 1-publish={:.4} ms",
+            one_hundred.as_secs_f64() * 1000.0 / 100.0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn bench_write_client_200_children() {
+        let _ = env_logger::try_init();
+        let root_port = free_port();
+        let mut child_ports = Vec::with_capacity(200);
+        let mut children_cfg = Vec::with_capacity(200);
+        for i in 0..200 {
+            let cp = free_port();
+            child_ports.push(cp);
+            children_cfg.push(child(&format!("/c{i}"), cp));
+        }
+        let _root = start(cfg_with(&[root_port], 120, None, children_cfg), 0).await;
+        let mut child_servers = Vec::with_capacity(200);
+        for (i, &cp) in child_ports.iter().enumerate() {
+            child_servers.push(
+                start(
+                    cfg_with(
+                        &[cp],
+                        120,
+                        Some(child(&format!("/c{i}"), root_port)),
+                        vec![],
+                    ),
+                    0,
+                )
+                .await,
+            );
+        }
+        let w = writer(&[addr(root_port)]);
+        for i in 0..200 {
+            w.publish((0..2_000).map(|j| p(&format!("/c{i}/{j}")))).await.unwrap();
+        }
+        let one_hundred = fastest(async || {
+            let start = time::Instant::now();
+            for i in 0..100 {
+                w.publish([p(&format!("/c{}/probe/{i}", i % 200))]).await.unwrap();
+            }
+            start.elapsed()
+        })
+        .await;
+        eprintln!(
+            "BENCH 200 children x 2000 paths: 1-publish={:.4} ms",
+            one_hundred.as_secs_f64() * 1000.0 / 100.0
+        );
+    }
+
     /// root, /a below it, and a server below /a that serves only /a/b/c, though
     /// /a sends all of /a/b to it. It refers the rest to its parent, as `/`.
     async fn a_server_that_refers_back_up() -> ([Server; 3], SocketAddr) {

@@ -1180,6 +1180,8 @@ struct ClientReq {
     finished: GPooled<Vec<(usize, FromWrite)>>,
     remaining: usize,
     first_err: Option<Error>,
+    failed_pubs: LPooled<Vec<(usize, PubKey, u64)>>,
+    has_non_pub_err: bool,
 }
 
 struct ClearReq {
@@ -1294,6 +1296,10 @@ pub(super) struct Core {
     waves: AHashMap<WaveId, Wave>,
     pending_reclaim_probes: VecDeque<PendingReclaimProbe>,
     member_ops: AHashMap<WaveId, (SocketAddr, bool)>,
+}
+
+fn referral_same(a: &Referral, b: &Referral) -> bool {
+    a.path == b.path && a.ttl == b.ttl && *a.addrs == *b.addrs
 }
 
 impl Core {
@@ -3025,7 +3031,13 @@ impl Core {
         }
     }
 
-    fn fail_slot(&mut self, slot: ReqSlot, err: Error, out: &mut Vec<Output>) {
+    fn fail_slot(
+        &mut self,
+        slot: ReqSlot,
+        err: Error,
+        pub_info: Option<(&PubKey, u64)>,
+        out: &mut Vec<Output>,
+    ) {
         match slot {
             ReqSlot::Send(req_id, idx) => {
                 if let Some(entry) = self.split_slots.get_mut(&(req_id, idx)) {
@@ -3042,6 +3054,10 @@ impl Core {
                 let done = if let Some(req) = self.send_reqs.get_mut(&req_id) {
                     if req.first_err.is_none() {
                         req.first_err = Some(err);
+                    }
+                    match pub_info {
+                        Some((key, seq)) => req.failed_pubs.push((idx, key.clone(), seq)),
+                        None => req.has_non_pub_err = true,
                     }
                     req.remaining -= 1;
                     req.remaining == 0
@@ -3071,6 +3087,19 @@ impl Core {
 
     fn complete_send_req(&mut self, req_id: ReqId, out: &mut Vec<Output>) {
         let Some(mut req) = self.send_reqs.remove(&req_id) else { return };
+        if req.first_err.is_some()
+            && !req.has_non_pub_err
+            && !req.failed_pubs.is_empty()
+            && req
+                .failed_pubs
+                .iter()
+                .all(|(_, key, seq)| self.key_accepted_by_live_member(key, *seq))
+        {
+            req.first_err = None;
+            for (idx, _, _) in req.failed_pubs.drain(..) {
+                req.finished.push((idx, FromWrite::Published));
+            }
+        }
         let result = match req.first_err {
             Some(err) => Err(err),
             None => {
@@ -3109,7 +3138,10 @@ impl Core {
         if target_members.is_empty() {
             for mut item in items.drain(..) {
                 if let Some(slot) = item.req.take() {
-                    self.fail_slot(slot, ResolverError::Unreachable.err(), out);
+                    let pub_info = PubKey::is_publish(&item.msg)
+                        .then(|| item.key.as_ref().map(|k| (k, item.seq)))
+                        .flatten();
+                    self.fail_slot(slot, ResolverError::Unreachable.err(), pub_info, out);
                 }
             }
             return;
@@ -4069,7 +4101,7 @@ impl Core {
                         exp_gid,
                         exp_path.clone(),
                         pt.clone(),
-                        None,
+                        Some(referrer),
                         out,
                     );
                 }
@@ -4082,7 +4114,7 @@ impl Core {
             for g in self.ordered_groups() {
                 if let Target::Cluster(set) = &g.target
                     && skip_reclaim_group != Some(g.id)
-                    && !self.has_active_reclaim_probe(g.id, &r.path, pt, None)
+                    && !self.has_active_reclaim_probe(g.id, &r.path, pt, Some(referrer))
                     && !set.contains(&referrer)
                     && !g.published.read().is_empty()
                     && (if all_agree {
@@ -5555,9 +5587,19 @@ impl Core {
             None => return,
         };
         let mut settled_prefix = 0_usize;
+        let mut prefix_refs: LPooled<Vec<Arc<Referral>>> = LPooled::take();
         for r in prefix_replies.iter() {
             match r {
-                FromWrite::Unpublished | FromWrite::Referral(_) => settled_prefix += 1,
+                FromWrite::Unpublished => settled_prefix += 1,
+                FromWrite::Referral(raw) => {
+                    settled_prefix += 1;
+                    if !raw.addrs.iter().any(|(a, _)| *a == addr) {
+                        let r_val = Referral::from(raw.clone());
+                        if !prefix_refs.iter().any(|prev| referral_same(prev, &r_val)) {
+                            prefix_refs.push(Arc::new(r_val));
+                        }
+                    }
+                }
                 other => warn!(
                     "republish unexpected response to retry {:?} from resolver {:?}",
                     other, addr
@@ -5569,11 +5611,12 @@ impl Core {
         if all_prefix_settled
             && n_prefix > 0
             && let Some(con) = self.members.get_mut(&addr)
+            && !con.lagged
         {
             if sent_clear {
                 con.pending_clear = false;
                 con.pending_unpublish.clear();
-            } else if !con.lagged {
+            } else {
                 let mut done: LPooled<Vec<PubKey>> = LPooled::take();
                 done.extend(con.pending_unpublish.keys().cloned());
                 for k in done.drain(..) {
@@ -5646,35 +5689,36 @@ impl Core {
                 for k in rejected_keys.iter() {
                     con.sent_keys.remove(k);
                 }
+                if !con.has_possible_publish() {
+                    con.pending_clear = false;
+                    con.pending_unpublish.clear();
+                }
                 info!(
                     "connected to resolver {:?} for write degraded: {}",
                     addr, con.degraded
                 );
             }
-            if !dirty.is_empty() {
-                self.sync_paths_errors(dirty.drain(..), out);
+        } else if let Some(con) = self.members.get_mut(&addr) {
+            con.degraded = true;
+            let repub = mem::replace(&mut con.repub_sent_keys, SentKeys::Empty);
+            if pub_accepted || !repub.is_empty() {
+                con.sent_keys.merge(repub);
             }
-            if !referred.is_empty() {
-                self.handle_member_referred(now, addr, referred, out);
+            for k in rejected_keys.iter() {
+                con.sent_keys.remove(k);
             }
+        }
+        if !dirty.is_empty() {
+            self.sync_paths_errors(dirty.drain(..), out);
+        }
+        for r in prefix_refs.drain(..) {
+            self.record_referral(now, addr, &r, out);
+        }
+        if !referred.is_empty() {
+            self.handle_member_referred(now, addr, referred, out);
+        }
+        if complete {
             self.on_member_ready(now, addr, true, out);
-        } else {
-            if let Some(con) = self.members.get_mut(&addr) {
-                con.degraded = true;
-                let repub = mem::replace(&mut con.repub_sent_keys, SentKeys::Empty);
-                if pub_accepted || !repub.is_empty() {
-                    con.sent_keys.merge(repub);
-                }
-                for k in rejected_keys.iter() {
-                    con.sent_keys.remove(k);
-                }
-            }
-            if !dirty.is_empty() {
-                self.sync_paths_errors(dirty.drain(..), out);
-            }
-            if !referred.is_empty() {
-                self.handle_member_referred(now, addr, referred, out);
-            }
         }
     }
 
@@ -5789,6 +5833,7 @@ impl Core {
             let mut dirty: LPooled<Vec<Path>> = LPooled::take();
             let mut referred =
                 if queued.report_referred { Some(REFERRED.take()) } else { None };
+            let mut unpub_refs: LPooled<Vec<Arc<Referral>>> = LPooled::take();
             let mut became_degraded = false;
             for ((seq, msg), rx) in queued.batch.iter().zip(replies.iter()) {
                 match msg {
@@ -5817,6 +5862,16 @@ impl Core {
                         {
                             dirty.push(key.path);
                         }
+                        if queued.report_referred
+                            && let FromWrite::Referral(r) = rx
+                            && !r.addrs.iter().any(|(a, _)| *a == addr)
+                        {
+                            let r_val = Referral::from(r.clone());
+                            if !unpub_refs.iter().any(|prev| referral_same(prev, &r_val))
+                            {
+                                unpub_refs.push(Arc::new(r_val));
+                            }
+                        }
                     }
                     ToWrite::Clear => {
                         if let Some(con) = self.members.get_mut(&addr) {
@@ -5833,6 +5888,9 @@ impl Core {
             }
             if !dirty.is_empty() {
                 self.sync_paths_errors(dirty.drain(..), out);
+            }
+            for r in unpub_refs.drain(..) {
+                self.record_referral(now, addr, &r, out);
             }
             if let Some(referred) = referred
                 && !referred.is_empty()
@@ -5894,6 +5952,16 @@ impl Core {
                         let repub =
                             mem::replace(&mut con.repub_sent_keys, SentKeys::Empty);
                         con.sent_keys.merge(repub);
+                        if member_published_is_empty(&con.published)
+                            && con.has_possible_publish()
+                            && !con.pending_clear
+                            && con.pending_unpublish.is_empty()
+                        {
+                            con.pending_clear = true;
+                            if con.pending_cleanup_since.is_none() {
+                                con.pending_cleanup_since = Some(now);
+                            }
+                        }
                     }
                     con.state = ConnState::Idle;
                     con.disconnect_at = None;
@@ -5908,6 +5976,10 @@ impl Core {
                     if con.lagged {
                         con.lagged = false;
                         con.degraded = true;
+                        if con.has_possible_publish() {
+                            con.pending_clear = true;
+                            con.pending_unpublish.clear();
+                        }
                     }
                     while let Some(q) = con.queued.pop_front() {
                         con.degraded = true;
@@ -5925,6 +5997,7 @@ impl Core {
                 for (op, is_wave) in failed_ops.drain(..) {
                     self.handle_batch_reply(now, addr, op, is_wave, Err(()), out);
                 }
+                self.reap_idle_members(now, out);
             }
             ConnState::Ready(_) => {
                 let in_flight = {
@@ -5938,6 +6011,15 @@ impl Core {
                         self.open_member(addr, out);
                     }
                     Some(InFlightOp::Batch(failed_op)) => {
+                        let mut stray_pubs: LPooled<Vec<PubKey>> = LPooled::take();
+                        for (_, m) in failed_op.batch.iter() {
+                            if PubKey::is_publish(m)
+                                && let Some(k) = PubKey::from_write(m)
+                                && !self.member_holds_key(addr, &k)
+                            {
+                                stray_pubs.push(k);
+                            }
+                        }
                         if let Some(con) = self.members.get_mut(&addr) {
                             for (_, m) in failed_op.batch.iter() {
                                 if PubKey::is_publish(m)
@@ -5948,6 +6030,17 @@ impl Core {
                             }
                             con.degraded = true;
                             Self::record_failed_removals(con, &failed_op.batch);
+                            if !stray_pubs.is_empty() {
+                                for k in stray_pubs.drain(..) {
+                                    if !con.pending_clear {
+                                        let msg = k.unpublish_msg();
+                                        con.pending_unpublish.insert(k, msg);
+                                    }
+                                }
+                                if con.pending_cleanup_since.is_none() {
+                                    con.pending_cleanup_since = Some(now);
+                                }
+                            }
                             if con.heartbeat_at <= now {
                                 con.heartbeat_at = now + con.hb_interval;
                             }
@@ -5982,7 +6075,10 @@ impl Core {
                                 self.schedule_member_retry(now, addr);
                             }
                         }
-                        self.drive_member(now, addr, out);
+                        self.reap_idle_members(now, out);
+                        if self.members.contains_key(&addr) {
+                            self.drive_member(now, addr, out);
+                        }
                     }
                 }
             }
@@ -6117,7 +6213,7 @@ impl Core {
             if r.addrs.iter().any(|(a, _)| *a == addr) {
                 continue;
             }
-            let r = match seen_refs.iter().find(|prev| ***prev == r) {
+            let r = match seen_refs.iter().find(|prev| referral_same(prev, &r)) {
                 Some(existing) => existing.clone(),
                 None => {
                     let arc = Arc::new(r);
@@ -6322,7 +6418,15 @@ impl Core {
                     {
                         self.finish_slot(slot, FromWrite::Published, out);
                     } else {
-                        self.fail_slot(slot, ResolverError::Unreachable.err(), out);
+                        let pub_info = PubKey::is_publish(&item.msg)
+                            .then(|| item.key.as_ref().map(|k| (k, item.seq)))
+                            .flatten();
+                        self.fail_slot(
+                            slot,
+                            ResolverError::Unreachable.err(),
+                            pub_info,
+                            out,
+                        );
                     }
                 }
             }
@@ -6711,9 +6815,25 @@ impl Core {
                     MemberSet::from_referral(&next_ref).without_addrs(&next_excluded);
                 if filtered.is_empty()
                     || (Path::is_parent(&rc.prefix, &next_ref.path)
-                        && from_set
-                            .as_ref()
-                            .is_some_and(|fs| filtered.iter().all(|m| fs.contains(m))))
+                        && from_set.as_ref().is_some_and(|fs| {
+                            filtered.iter().all(|m| fs.contains(m))
+                                && !fs.iter().any(|m| {
+                                    !filtered.contains(m)
+                                        && !extra_keepers.contains(m)
+                                        && !self.default_set.contains(m)
+                                        && self.members.get(m).is_none_or(|c| {
+                                            matches!(
+                                                c.unavailable,
+                                                Some(Unavailable::Failed(_))
+                                            )
+                                        })
+                                        && sample_key.as_ref().is_some_and(|sk| {
+                                            !self.member_referred_for_path(
+                                                now, *m, &sk.path,
+                                            )
+                                        })
+                                })
+                        }))
                 {
                     continue;
                 }
@@ -7031,6 +7151,7 @@ impl Core {
                             ResolverError::ReferralLimit.err().context(format_compact!(
                                 "giving up after {MAX_REFERRALS}"
                             )),
+                            Some((&key, item.seq)),
                             out,
                         );
                     }
@@ -7060,6 +7181,7 @@ impl Core {
                                 ResolverError::ReferralLimit.err().context(
                                     format_compact!("giving up after {MAX_REFERRALS}"),
                                 ),
+                                Some((&key, item.seq)),
                                 out,
                             );
                         }
@@ -7091,7 +7213,12 @@ impl Core {
                     } else if last_member {
                         item.settled_for_caller = true;
                         if let Some(slot) = item.req.take() {
-                            self.fail_slot(slot, ResolverError::Unreachable.err(), out);
+                            self.fail_slot(
+                                slot,
+                                ResolverError::Unreachable.err(),
+                                Some((&key, item.seq)),
+                                out,
+                            );
                         }
                     }
                 }
@@ -7103,7 +7230,12 @@ impl Core {
                 if last_member {
                     item.settled_for_caller = true;
                     if let Some(slot) = item.req.take() {
-                        self.fail_slot(slot, ResolverError::ReferralLimit.err(), out);
+                        self.fail_slot(
+                            slot,
+                            ResolverError::ReferralLimit.err(),
+                            Some((&key, item.seq)),
+                            out,
+                        );
                     }
                 }
             } else if self.key_accepted_by_live_member(&key, item.seq) {
@@ -7160,6 +7292,7 @@ impl Core {
                     ResolverError::ReferralLimit
                         .err()
                         .context(format_compact!("giving up after {MAX_REFERRALS}")),
+                    None,
                     out,
                 );
             }
@@ -7218,10 +7351,8 @@ impl Core {
         member_addr: SocketAddr,
         old_set: &MemberSet,
         key: &PubKey,
-        item: &WaveItem,
         same_gen: bool,
         dirty_paths: &mut LPooled<Vec<Path>>,
-        extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
     ) {
         let cur_gid = self.desired[key].group;
         let cur_target = self.groups[&cur_gid].target.clone();
@@ -7249,8 +7380,6 @@ impl Core {
                 self.move_desired_to_group(key, next_gid, None, None);
             }
             dirty_paths.push(key.path.clone());
-        } else {
-            extra_unpubs.push((member_addr, key.clone(), item.seq));
         }
     }
 
@@ -7351,10 +7480,8 @@ impl Core {
                     member_addr,
                     old_set,
                     key,
-                    item,
                     same_gen,
                     dirty_paths,
-                    extra_unpubs,
                 );
             }
             ProbeKind::Shrink { old_set, remove } => {
@@ -7373,11 +7500,16 @@ impl Core {
                     && self.member_reachable_for_path(now, member_addr, &key.path)
                 {
                     let mut next_members: LPooled<Vec<SocketAddr>> = LPooled::take();
-                    next_members.extend(
-                        self.target_members(&self.groups[&cur_gid].target)
-                            .iter()
-                            .copied(),
-                    );
+                    for &m in self.target_members(&self.groups[&cur_gid].target).iter() {
+                        let dead_unreferred = !self.default_set.contains(&m)
+                            && self.members.get(&m).is_none_or(|c| {
+                                matches!(c.unavailable, Some(Unavailable::Failed(_)))
+                            })
+                            && !self.member_referred_for_path(now, m, &key.path);
+                        if !dead_unreferred {
+                            next_members.push(m);
+                        }
+                    }
                     if !next_members.contains(&member_addr) {
                         next_members.push(member_addr);
                     }
@@ -7389,6 +7521,10 @@ impl Core {
                 }
             }
             ProbeKind::Reclaim { .. } => {}
+        }
+        if !self.member_holds_key(member_addr, key) {
+            extra_unpubs.push((member_addr, key.clone(), item.seq));
+            return;
         }
         let cur_gid = self.desired[key].group;
         let cur_target = self.groups[&cur_gid].target.clone();
@@ -7521,9 +7657,15 @@ impl Core {
                                 if last_member && !item.settled_for_caller {
                                     item.settled_for_caller = true;
                                     if let Some(slot) = item.req.take() {
+                                        let pub_info = PubKey::is_publish(&item.msg)
+                                            .then(|| {
+                                                item.key.as_ref().map(|k| (k, item.seq))
+                                            })
+                                            .flatten();
                                         self.fail_slot(
                                             slot,
                                             ResolverError::Unreachable.err(),
+                                            pub_info,
                                             out,
                                         );
                                     }
@@ -7531,7 +7673,10 @@ impl Core {
                                 continue;
                             }
                             let r_val = Referral::from(raw);
-                            let r = match seen_refs.iter().find(|prev| ***prev == r_val) {
+                            let r = match seen_refs
+                                .iter()
+                                .find(|prev| referral_same(prev, &r_val))
+                            {
                                 Some(existing) => existing.clone(),
                                 None => {
                                     let arc = Arc::new(r_val);
@@ -7757,6 +7902,8 @@ impl Core {
                 finished: FROMWRITEPOOL.take(),
                 remaining: batch.len(),
                 first_err: None,
+                failed_pubs: LPooled::take(),
+                has_non_pub_err: false,
             },
         );
 
@@ -10823,6 +10970,476 @@ mod tests {
         assert_eq!(
             core.groups[&core.desired[&key].group].target,
             Target::Cluster(MemberSet::from_slice(&[h0]))
+        );
+    }
+
+    #[test]
+    fn stale_hop_publish_acceptance_unpublishes_untracked_member() {
+        let (r0, r1) = (addr(1), addr(2));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        core.ensure_member(now, r0, false, &mut out);
+        core.ensure_member(now, r1, false, &mut out);
+        let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+        let gid = core.default_group;
+        core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 2 });
+        core.groups[&gid]
+            .published
+            .write()
+            .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+
+        let item = WaveItem {
+            req: None,
+            seq: 1,
+            msg: ToWrite::Publish(key.path.clone()),
+            key: Some(key.clone()),
+            hop_gen: 1,
+            settled_for_caller: true,
+            probe: ProbeKind::None,
+        };
+        let mut acc: LPooled<Vec<(Target, Path)>> = LPooled::take();
+        let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+        let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+        core.handle_published_reply(
+            now,
+            r1,
+            &Target::Default,
+            &item,
+            &mut acc,
+            &mut dirty,
+            &mut unpubs,
+        );
+        assert_eq!(
+            unpubs.as_slice(),
+            &[(r1, key, 1)],
+            "stale hop acceptance from non-holding member must queue an unpublish"
+        );
+    }
+
+    #[test]
+    fn plain_published_reply_drops_dead_unreferred_child_on_replace() {
+        let (r0, r1, h2, h3) = (addr(1), addr(2), addr(3), addr(4));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0, r1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        for m in [r0, r1, h2, h3] {
+            core.ensure_member(now, m, false, &mut out);
+        }
+        let r_new = Arc::new(Referral::from(raw_referral("/a", &[h3])));
+        core.record_referral_with_reconcile(now, r0, &r_new, false, None, &mut out);
+        core.members.get_mut(&h2).unwrap().unavailable =
+            Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+        let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+        let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[r1, h2])));
+        core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+        core.groups[&gid]
+            .published
+            .write()
+            .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+
+        let item = WaveItem {
+            req: None,
+            seq: 1,
+            msg: ToWrite::Publish(key.path.clone()),
+            key: Some(key.clone()),
+            hop_gen: 1,
+            settled_for_caller: true,
+            probe: ProbeKind::None,
+        };
+        let mut acc: LPooled<Vec<(Target, Path)>> = LPooled::take();
+        let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+        let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+        core.handle_published_reply(
+            now,
+            h3,
+            &Target::Cluster(MemberSet::from_slice(&[h3])),
+            &item,
+            &mut acc,
+            &mut dirty,
+            &mut unpubs,
+        );
+        assert_eq!(
+            core.groups[&core.desired[&key].group].target,
+            Target::Cluster(MemberSet::from_slice(&[r1, h3])),
+            "dead unreferred non-default member h2 must be dropped when h3 accepts"
+        );
+    }
+
+    #[test]
+    fn lagged_partial_republish_preserves_pending_clear_across_lost() {
+        let r0 = addr(1);
+        let now = Instant::now();
+        let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), 1);
+        let mut out = Vec::new();
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(Path::from("/a/1")));
+        core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+        connect_empty(&mut core, now, r0, &mut out);
+        let op = match &core.members[&r0].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected publish wave"),
+        };
+        let con1 = core.members[&r0].state.active_con().unwrap();
+        let mut r = RAWFROMWRITEPOOL.take();
+        r.push(FromWrite::Published);
+        core.step(now, Input::Replies { con: con1, op, replies: r }, &mut out);
+
+        // Drop connection and enter a Republish with sent_clear = true.
+        core.step(
+            now,
+            Input::Lost { con: con1, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        core.members.get_mut(&r0).unwrap().pending_clear = true;
+        core.open_member(r0, &mut out);
+        let con2 = core.members[&r0].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Connected { con: con2, ttl: 10, ttl_expired: false, mount: None },
+            &mut out,
+        );
+        let rep_op = match core.members[&r0].state {
+            ConnState::Republishing { op, sent_clear: true, .. } => op,
+            other => panic!("expected Republishing with sent_clear, got {other:?}"),
+        };
+
+        // Overflow the queue while Republishing so lagged + pending_clear are set.
+        core.step(now, Input::Clear { req: ReqId::new() }, &mut out);
+        core.step(now, Input::Clear { req: ReqId::new() }, &mut out);
+        assert!(core.members[&r0].lagged);
+        assert!(core.members[&r0].pending_clear);
+
+        // Partial republish reply followed by Lost must preserve pending_clear.
+        let mut pr = RAWFROMWRITEPOOL.take();
+        pr.push(FromWrite::Unpublished);
+        core.step(
+            now,
+            Input::RepublishReplies {
+                con: con2,
+                op: rep_op,
+                prefix_replies: pr,
+                replies: REPUBLISH_REPLIES.take(),
+                accepted: true,
+                complete: false,
+            },
+            &mut out,
+        );
+        assert!(core.members[&r0].pending_clear);
+        core.step(
+            now,
+            Input::Lost { con: con2, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        assert!(
+            core.members[&r0].pending_clear,
+            "pending_clear must stay set after lagged Republish is lost"
+        );
+    }
+
+    #[test]
+    fn reload_replaced_referral_launches_reclaim_even_when_stale_wave_pending() {
+        let (r0, r1, h2, h3) = (addr(1), addr(2), addr(3), addr(4));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0, r1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        for m in [r0, r1, h2, h3] {
+            core.ensure_member(now, m, false, &mut out);
+            core.open_member(m, &mut out);
+            connect_empty(&mut core, now, m, &mut out);
+        }
+        let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+        let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[r1, h2])));
+        core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+        core.groups[&gid]
+            .published
+            .write()
+            .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+
+        let old_ref = Arc::new(Referral::from(raw_referral("/a", &[h2])));
+        core.record_referral_with_reconcile(now, r0, &old_ref, false, None, &mut out);
+
+        // Simulate an in-flight reclaim wave targeting Default that r0 already answered
+        // with pre-reload data (only r1 remains in pending_members).
+        core.launch_reclaim_probe(
+            now,
+            gid,
+            Path::from("/a"),
+            Target::Default,
+            None,
+            &mut out,
+        );
+        let old_wave_id = *core.waves.keys().next().unwrap();
+        core.waves.get_mut(&old_wave_id).unwrap().pending_members.retain(|a| *a != r0);
+        assert!(!core.waves[&old_wave_id].pending_members.contains(&r0));
+
+        // r0 now reports a reloaded referral /a -> [h3]; a fresh reclaim probe must launch
+        // (or queue as pending) rather than being suppressed by the stale wave.
+        let new_ref = Arc::new(Referral::from(raw_referral("/a", &[h3])));
+        core.record_referral_with_reconcile(now, r0, &new_ref, true, None, &mut out);
+        assert!(
+            core.waves.len() > 1 || !core.pending_reclaim_probes.is_empty(),
+            "replaced referral from r0 must launch or enqueue a fresh reclaim probe"
+        );
+    }
+
+    #[test]
+    fn fire_and_forget_unpublish_referral_records_and_grows_cluster() {
+        let (r0, h1, h2) = (addr(1), addr(2), addr(3));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        core.ensure_member(now, r0, false, &mut out);
+        core.open_member(r0, &mut out);
+        connect_empty(&mut core, now, r0, &mut out);
+        core.ensure_member(now, h1, false, &mut out);
+        let old_ref = Arc::new(Referral::from(raw_referral("/a", &[h1])));
+        core.record_referral_with_reconcile(now, r0, &old_ref, false, None, &mut out);
+
+        let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+        let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[h1])));
+        core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+        core.groups[&gid]
+            .published
+            .write()
+            .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+
+        let mut unpub = TOWRITEPOOL.take();
+        unpub.push((1, ToWrite::Unpublish(Path::from("/a/y"))));
+        core.send_fire_and_forget(now, r0, unpub, &mut out);
+        let op = match &core.members[&r0].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected fire-and-forget unpublish in flight"),
+        };
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        let mut r = RAWFROMWRITEPOOL.take();
+        r.push(FromWrite::Referral(raw_referral("/a", &[h1, h2])));
+        core.step(now, Input::Replies { con: con_r0, op, replies: r }, &mut out);
+
+        assert!(
+            core.has_pending_grow_probe_for_key(&MemberSet::from_slice(&[h1]), h2, &key),
+            "referral reply to fire-and-forget Unpublish must record new referral and grow cluster"
+        );
+    }
+
+    #[test]
+    fn seen_refs_distinguishes_different_paths_with_same_addrs() {
+        let (r0, h1) = (addr(1), addr(2));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(Path::from("/a/x")));
+        batch.push(ToWrite::Publish(Path::from("/b/x")));
+        core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+        connect_empty(&mut core, now, r0, &mut out);
+        let op = match &core.members[&r0].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected wave on r0"),
+        };
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        let mut r = RAWFROMWRITEPOOL.take();
+        r.push(FromWrite::Referral(raw_referral("/a", &[h1])));
+        r.push(FromWrite::Referral(raw_referral("/b", &[h1])));
+        core.step(now, Input::Replies { con: con_r0, op, replies: r }, &mut out);
+
+        let refs: Vec<Path> = core.members[&r0]
+            .referred
+            .live_entries(now)
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert!(refs.contains(&Path::from("/a")));
+        assert!(
+            refs.contains(&Path::from("/b")),
+            "batch referrals with identical addrs but distinct paths must both be recorded"
+        );
+    }
+
+    #[test]
+    fn lost_in_flight_publish_for_unheld_key_queues_pending_unpublish() {
+        let (r0, h1, h2) = (addr(1), addr(2), addr(3));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        let key = PubKey { path: Path::from("/a/b/x"), kind: PubKind::Val };
+        let gid2 = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[h2])));
+        core.desired.insert(key.clone(), DesiredMeta { group: gid2, hop_gen: 1 });
+        core.groups[&gid2]
+            .published
+            .write()
+            .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+        core.ensure_member(now, h1, false, &mut out);
+        core.ensure_member(now, h2, false, &mut out);
+        core.open_member(h2, &mut out);
+        connect_empty(&mut core, now, h2, &mut out);
+
+        // Move /a/b/x to h1 while sending a publish wave on h2, then drop h2 before reply.
+        let gid1 = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[h1])));
+        core.groups[&gid2].published.write().swap_remove(&key);
+        core.desired.insert(key.clone(), DesiredMeta { group: gid1, hop_gen: 2 });
+        core.groups[&gid1]
+            .published
+            .write()
+            .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+
+        let mut b = TOWRITEPOOL.take();
+        b.push((1, ToWrite::Publish(key.path.clone())));
+        core.send_fire_and_forget(now, h2, b, &mut out);
+        let con_h2 = core.members[&h2].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Lost { con: con_h2, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+
+        let con = core.members.get(&h2).expect(
+            "member with lost in-flight unheld publish must not be reaped before cleanup",
+        );
+        assert!(con.pending_unpublish.contains_key(&key));
+        assert!(con.pending_cleanup_since.is_some());
+    }
+
+    #[test]
+    fn lost_partial_republish_reaps_idle_member_without_sent_keys() {
+        let (r0, h1) = (addr(1), addr(2));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        core.ensure_member(now, h1, false, &mut out);
+        let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+        {
+            let con = core.members.get_mut(&h1).unwrap();
+            con.pending_unpublish.insert(key.clone(), key.unpublish_msg());
+            con.pending_cleanup_since = Some(now);
+            con.degraded = true;
+        }
+        core.open_member(h1, &mut out);
+        let con_h1 = core.members[&h1].state.active_con().unwrap();
+        // Server restarted (ttl_expired = true), clearing sent_keys, and runs the prefix
+        // unpublish; a partial republish reply followed by Lost must reap h1.
+        core.step(
+            now,
+            Input::Connected { con: con_h1, ttl: 10, ttl_expired: true, mount: None },
+            &mut out,
+        );
+        let rep_op = match core.members[&h1].state {
+            ConnState::Republishing { op, .. } => op,
+            other => panic!("expected Republishing, got {other:?}"),
+        };
+        let mut pr = RAWFROMWRITEPOOL.take();
+        pr.push(FromWrite::Unpublished);
+        core.step(
+            now,
+            Input::RepublishReplies {
+                con: con_h1,
+                op: rep_op,
+                prefix_replies: pr,
+                replies: REPUBLISH_REPLIES.take(),
+                accepted: false,
+                complete: false,
+            },
+            &mut out,
+        );
+        core.step(
+            now,
+            Input::Lost { con: con_h1, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        assert!(
+            !core.members.contains_key(&h1),
+            "member with empty sent_keys and published must be reaped after lost partial republish"
+        );
+    }
+
+    #[test]
+    fn batch_publish_succeeds_when_failed_slot_recovers_before_completion() {
+        let (r0, c0) = (addr(1), addr(2));
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        core.ensure_member(now, r0, false, &mut out);
+        core.open_member(r0, &mut out);
+        connect_empty(&mut core, now, r0, &mut out);
+
+        // Teach router /d -> [c0] while leaving c0 still opening.
+        let r_d = Arc::new(Referral::from(raw_referral("/d", &[c0])));
+        core.record_referral_with_reconcile(now, r0, &r_d, false, None, &mut out);
+        core.ensure_member(now, c0, false, &mut out);
+
+        // Send a two-item batch: /a/1 goes to r0, /d/1 goes to c0.
+        let req = ReqId::new();
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(Path::from("/a/1")));
+        batch.push(ToWrite::Publish(Path::from("/d/1")));
+        core.step(now, Input::Send { req, batch }, &mut out);
+
+        // r0 drops before replying to /a/1, recording a transient failure for slot 0
+        // while slot 1 (/d/1) is still waiting on c0.
+        let con_r0 = core.members[&r0].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Lost { con: con_r0, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        assert!(core.send_reqs.contains_key(&req));
+
+        // r0 reconnects and republishes /a/1 cleanly before c0 replies to /d/1.
+        core.open_member(r0, &mut out);
+        let con_r0_2 = core.members[&r0].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Connected { con: con_r0_2, ttl: 10, ttl_expired: true, mount: None },
+            &mut out,
+        );
+        let rep_op = match core.members[&r0].state {
+            ConnState::Republishing { op, .. } => op,
+            other => panic!("expected Republishing on r0, got {other:?}"),
+        };
+        let mut rr = REPUBLISH_REPLIES.take();
+        rr.push((
+            PubKey { path: Path::from("/a/1"), kind: PubKind::Val },
+            1,
+            FromWrite::Published,
+        ));
+        core.step(
+            now,
+            Input::RepublishReplies {
+                con: con_r0_2,
+                op: rep_op,
+                prefix_replies: RAWFROMWRITEPOOL.take(),
+                replies: rr,
+                accepted: true,
+                complete: true,
+            },
+            &mut out,
+        );
+
+        // Now c0 connects and accepts /d/1: both items were accepted before FinishSend.
+        connect_empty(&mut core, now, c0, &mut out);
+        let op_c0 = match &core.members[&c0].in_flight_op {
+            Some(InFlightOp::Batch(q)) => q.op,
+            _ => panic!("expected wave on c0"),
+        };
+        let con_c0 = core.members[&c0].state.active_con().unwrap();
+        let mut r = RAWFROMWRITEPOOL.take();
+        r.push(FromWrite::Published);
+        out.clear();
+        core.step(now, Input::Replies { con: con_c0, op: op_c0, replies: r }, &mut out);
+        assert!(
+            out.iter().any(|ev| matches!(
+                ev,
+                Output::FinishSend { req: id, result: Ok(v) }
+                    if *id == req && v.as_slice() == [FromWrite::Published, FromWrite::Published]
+            )),
+            "batch must succeed when transiently failed publish slot recovered before completion"
         );
     }
 }
