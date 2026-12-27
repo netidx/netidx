@@ -1411,10 +1411,15 @@ impl Core {
                 | ToWrite::PublishDefaultWithFlags(_, _)
                 | ToWrite::Heartbeat => (),
                 ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
-                    let key = PubKey::from_write(tx).unwrap();
-                    con.pending_unpublish.insert(key, tx.clone());
+                    if !con.pending_clear {
+                        let key = PubKey::from_write(tx).unwrap();
+                        con.pending_unpublish.insert(key, tx.clone());
+                    }
                 }
-                ToWrite::Clear => con.pending_clear = true,
+                ToWrite::Clear => {
+                    con.pending_clear = true;
+                    con.pending_unpublish.clear();
+                }
             }
         }
     }
@@ -1449,14 +1454,22 @@ impl Core {
             return;
         }
         if con.lagged {
-            // CR claude for claude: [bug/high] A member that falls behind
+            // XCR claude for claude: [bug/high] A member that falls behind
             // republishes what we hold but is never told of the unpublishes
             // and clears it missed. Its heartbeats then keep the stale paths
             // listed for good. Test:
             // a_connection_that_falls_behind_hears_of_unpublishes. Fix
             // (tried): set pending_clear as well. In 0.32.0. (rv-client-07)
+            // 2026-12-26 gemini: Setting pending_clear (and clearing
+            // pending_unpublish) whenever a member queue overflows or drains
+            // lagged batches so the ensuing republish clears stale paths before
+            // republishing desired state. Verified by
+            // a_connection_that_falls_behind_hears_of_unpublishes and
+            // lagged_member_republishes_with_clear.
             con.lagged = false;
             con.degraded = true;
+            con.pending_clear = true;
+            con.pending_unpublish.clear();
             let active_con = con.state.active_con();
             let mut dropped: LPooled<Vec<(WaveId, bool)>> = LPooled::take();
             while con.queued.len() > 1 {
@@ -2106,6 +2119,8 @@ impl Core {
             let Some(con) = self.members.get_mut(&addr) else { return };
             if con.queued.len() >= self.max_queue {
                 con.lagged = true;
+                con.pending_clear = true;
+                con.pending_unpublish.clear();
                 if has_removal && con.pending_cleanup_since.is_none() {
                     con.pending_cleanup_since = Some(now);
                 }
@@ -2640,6 +2655,8 @@ impl Core {
             let con = self.members.get_mut(&addr).unwrap();
             if con.queued.len() >= self.max_queue {
                 con.lagged = true;
+                con.pending_clear = true;
+                con.pending_unpublish.clear();
                 if has_removal && con.pending_cleanup_since.is_none() {
                     con.pending_cleanup_since = Some(now);
                 }
@@ -4546,6 +4563,10 @@ impl Core {
                 self.on_member_down(now, addr, reason, out);
                 let mut failed_ops: LPooled<Vec<(WaveId, bool)>> = LPooled::take();
                 if let Some(con) = self.members.get_mut(&addr) {
+                    if con.lagged {
+                        con.lagged = false;
+                        con.degraded = true;
+                    }
                     while let Some(q) = con.queued.pop_front() {
                         con.degraded = true;
                         Self::record_failed_removals(con, &q.batch);
@@ -7889,5 +7910,85 @@ mod tests {
             core.groups[&gid].target,
             Target::Cluster(MemberSet::from_slice(&[new1, new2]))
         );
+    }
+
+    #[test]
+    fn lagged_member_republishes_with_clear() {
+        let r0 = addr(1);
+        let now = Instant::now();
+        let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), 2);
+        let mut out = Vec::new();
+
+        // Publish /t/keep and /t/drop and bring r0 Ready.
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(Path::from("/t/keep")));
+        batch.push(ToWrite::Publish(Path::from("/t/drop")));
+        core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+        let con0 = core.members[&r0].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Connected { con: con0, ttl: TTL, ttl_expired: false },
+            &mut out,
+        );
+        let ConnState::Republishing { op, .. } = core.members[&r0].state else {
+            panic!("expected republishing");
+        };
+        core.step(
+            now,
+            Input::RepublishReplies {
+                con: con0,
+                op,
+                prefix_replies: RAWFROMWRITEPOOL.take(),
+                replies: REPUBLISH_REPLIES.take(),
+                complete: true,
+            },
+            &mut out,
+        );
+        let Some(InFlightOp::Batch(q)) = &core.members[&r0].in_flight_op else {
+            panic!("expected initial batch in flight");
+        };
+        let init_op = q.op;
+        let mut rep = RAWFROMWRITEPOOL.take();
+        rep.push(FromWrite::Published);
+        rep.push(FromWrite::Published);
+        core.step(now, Input::Replies { con: con0, op: init_op, replies: rep }, &mut out);
+        assert!(!core.members[&r0].degraded);
+
+        // Stall r0 with /t/stall, then unpublish /t/drop and overflow max_queue=2.
+        let mut stall = GPooled::orphan(vec![]);
+        stall.push(ToWrite::Publish(Path::from("/t/stall")));
+        core.step(now, Input::Send { req: ReqId::new(), batch: stall }, &mut out);
+        let mut unpub = GPooled::orphan(vec![]);
+        unpub.push(ToWrite::Unpublish(Path::from("/t/drop")));
+        core.step(now, Input::Send { req: ReqId::new(), batch: unpub }, &mut out);
+        for i in 0..4 {
+            let mut b = GPooled::orphan(vec![]);
+            b.push(ToWrite::Publish(Path::from(ArcStr::from(
+                format_compact!("/t/m/{i}").as_str(),
+            ))));
+            core.step(now, Input::Send { req: ReqId::new(), batch: b }, &mut out);
+        }
+        assert!(core.members[&r0].lagged);
+        assert!(core.members[&r0].pending_clear);
+
+        // Link drops and reconnects: Republish must carry ToWrite::Clear in prefix.
+        out.clear();
+        core.step(
+            now,
+            Input::Lost { con: con0, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        let con1 = core.members[&r0].state.active_con().expect("reopened");
+        assert_ne!(con1, con0);
+        out.clear();
+        core.step(
+            now,
+            Input::Connected { con: con1, ttl: TTL, ttl_expired: false },
+            &mut out,
+        );
+        let has_clear_prefix = out.iter().any(|ev| {
+            matches!(ev, Output::Republish { prefix, .. } if prefix.as_slice() == [ToWrite::Clear])
+        });
+        assert!(has_clear_prefix, "expected Republish prefix to begin with Clear");
     }
 }
