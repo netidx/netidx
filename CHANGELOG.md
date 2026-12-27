@@ -29,6 +29,11 @@
   not exist. `ResolverWrite` now publishes a path to every server that would
   accept it until all of them agree.
 
+- Fixed: a resolver could go on listing paths that were no longer published, after
+  its connection fell behind or an anonymous publisher was restarted at the same
+  address, and could be left without any paths if it restarted and the next
+  connection to it was lost.
+
 - Fixed: after a resolver returns a referral, the client now sends each
   referred request directly to the cluster the referral names instead of
   re-routing through the prefix cache, where a longer cached prefix (such as

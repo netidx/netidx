@@ -9,13 +9,17 @@ use crate::{
         },
     },
 };
-use anyhow::bail;
+use anyhow::{Context, bail};
+use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::time::Instant;
@@ -2705,6 +2709,11 @@ impl SimWorld {
         false
     }
 
+    // CR claude for gemini: [structure/low] This repeats every condition of is_settled,
+    // and the two will drift apart. Keep one that returns the first reason, as
+    // Option<CompactString>, and let is_settled be its is_none(). That costs an
+    // allocation only when the state isn't settled, so check that the exhaustive
+    // scenarios don't get slower. (rv-client-73)
     fn unsettled_reason(&self) -> String {
         let mut reasons = Vec::new();
         for (id, c) in self.conns.iter() {
@@ -3531,6 +3540,20 @@ fn core_fork_does_not_share_published_maps() {
     assert_eq!(forked.members[&r0].published.read().groups[0].read().len(), 2);
 }
 
+fn run_seed(seed: u64, trace: bool) -> Result<()> {
+    let max_queue = if seed % 8 == 0 { 4 } else { DEFAULT_MAX_QUEUE };
+    let plan = Plan::new(seed);
+    SimPlanRunner::new(plan.clone(), max_queue, trace).run().with_context(|| {
+        format!(
+            "layouts={:?} writers={:?} ops={:?}",
+            plan.layouts, plan.writers, plan.ops
+        )
+    })?;
+    run_disagreeing_start_seed(seed, trace)
+}
+
+/// `NETIDX_SIM_HAMMER=A..B` picks the seeds, and `NETIDX_SIM_TRACE=1` adds what each
+/// failing run did.
 #[test]
 fn sim_hammer_plans_and_disagreeing_starts() {
     let range = match std::env::var("NETIDX_SIM_HAMMER") {
@@ -3538,24 +3561,35 @@ fn sim_hammer_plans_and_disagreeing_starts() {
             let (from, to) = s.split_once("..").expect("NETIDX_SIM_HAMMER is FROM..TO");
             from.parse::<u64>().unwrap()..to.parse::<u64>().unwrap()
         }
-        Err(_) => 0..128,
+        Err(_) => 0..24_000,
     };
     let trace = std::env::var_os("NETIDX_SIM_TRACE").is_some();
-    for seed in range.clone() {
-        let max_queue = if seed % 8 == 0 { 4 } else { DEFAULT_MAX_QUEUE };
-        let plan = Plan::new(seed);
-        let runner = SimPlanRunner::new(plan.clone(), max_queue, trace);
-        runner.run().unwrap_or_else(|e| {
-            panic!(
-                "sim hammer failed:\n  {e}\n  layouts={:?}\n  writers={:?}\n  ops={:?}",
-                plan.layouts, plan.writers, plan.ops
-            )
-        });
-    }
-    for seed in range {
-        run_disagreeing_start_seed(seed, trace)
-            .unwrap_or_else(|e| panic!("disagreeing-start sim failed:\n  {e}"));
-    }
+    let next = AtomicU64::new(range.start);
+    let failed = Mutex::new(vec![]);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= range.end {
+                        break;
+                    }
+                    if let Err(e) = run_seed(seed, trace) {
+                        let e = match trace {
+                            true => format!("{e:?}"),
+                            false => format!("{:.300}", e.root_cause().to_string()),
+                        };
+                        failed.lock().push((seed, e))
+                    }
+                }
+            });
+        }
+    });
+    let mut failed = failed.into_inner();
+    failed.sort();
+    let lines: Vec<_> = failed.iter().map(|(s, e)| format!("seed {s}: {e}")).collect();
+    assert!(lines.is_empty(), "{} seeds failed:\n{}", lines.len(), lines.join("\n"));
 }
 
 #[test]

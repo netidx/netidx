@@ -1,8 +1,8 @@
 # Checking the resolver write client
 
-**Status:** proposed 2026-12-26, nothing built. Function names refer to 59dd8792.
-Start only when rv-client-63 to rv-client-65 are closed, since every phase edits
-`write_client.rs`.
+**Status:** phases 1 to 4 are built (88c08d10 to 38e1412a) and were reviewed on
+2026-12-27; [what they found](#what-phases-3-and-4-found) is below. Lean isn't
+started. Where the text describes the code before that, it refers to 59dd8792.
 
 ## Why
 
@@ -105,8 +105,8 @@ run on 0338fb8b:
 | Settles | rv-client-61 |
 | none | a missing timeout on a socket (09), a delay that ends by itself (31), speed and memory (25, 34, 35, 55, 58), code and test structure (18 to 21, 37, 62), readers (10, 22, 26) |
 
-This is a judgment from the CRs, not a test. Phase 3 tests it: put a sample of
-these bugs back one at a time and see whether the property fails.
+This is a judgment from the CRs. What 26 of them did when they were put back is under
+[What phases 3 and 4 found](#what-phases-3-and-4-found).
 
 ### A cluster whose members disagree
 
@@ -134,7 +134,7 @@ should start plans in it, and not only pass through it.
 
 ## Making the client a state machine
 
-### Where it stands
+### Where it stood before phase 1
 
 `WriteMgr` is one task that handles one event at a time, which is most of the way.
 In its 4,003 lines:
@@ -156,8 +156,8 @@ the manager never hears about:
 | `active`, `heartbeat`, `disconnect`, `retry_attempts`, `retry_at` | when to connect, and when to give up |
 | `lagged` | which batches are dropped |
 
-Three open bugs are in those decisions (rv-client-07, rv-client-08 and
-rv-server-06), so a split that leaves them in the task would miss them.
+Three bugs were in those decisions (rv-client-07, rv-client-08 and rv-server-06, now
+fixed), so a split that left them in the task would have missed them.
 
 ### The interface
 
@@ -311,13 +311,58 @@ turned on, which needs rv-client-09 fixed first. It uses no logins, so those sta
 untested by all of this.
 
 **Speed and memory to hold,** release build, measured 2026-12-26 with the fixes for
-rv-client-54 and rv-client-55:
+rv-client-54 and rv-client-55. Compare with the old version on the same day: on
+2026-12-27 both ae14609e and 38e1412a took 1.2 to 1.6 s and 219 to 238 MB for the
+second line, and 0.10 to 0.25 ms for the third.
 
 | | |
 |---|---|
 | one publish with 400,000 paths already published | 0.06 to 0.08 ms |
 | 400,000 paths, 10,000 at a time | 0.8 to 0.9 s, 265 to 269 MB afterwards |
 | 200 children with 2,000 paths each, one publish | 0.08 to 0.12 ms |
+
+### What phases 3 and 4 found
+
+Checked on 2026-12-27, on 38e1412a.
+
+**The simulator works.** A seed replays exactly. It runs about 1,300 seeds a second
+on this 16 thread machine, each a random plan and a start in disagreement, so what the
+hammer did in a night takes minutes. It found real failures that 512 new plans on real
+sockets didn't: 12 of seeds 0 to 23999, and 106 of 320,000 runs before plans could
+swap one member of a cluster. Its default range was 0 to 127, where nothing fails. It
+is now 0 to 23999, which takes 18 s and fails until rv-client-66, 67, 69 and 70 are
+fixed.
+
+| Property | Failures in 320,000 runs | |
+|---|---|---|
+| Found | 53 | rv-client-66, rv-client-70 |
+| Quiet | 32 | rv-client-69 |
+| Told | 11 | rv-client-69 |
+| Settles | 9 | rv-client-67 |
+| Gone | 1 | rv-client-70 |
+
+**Old bugs put back.** 26 of them, one at a time, by turning off the code that fixed
+them:
+
+| | caught |
+|---|---|
+| seeds 0 to 127 | 9 |
+| seeds 0 to 6999 | 20 |
+| the exhaustive scenarios | 11 |
+| neither, nor any other test | 2 (rv-client-71) |
+
+So the random plans are the stronger check today, and passing the exhaustive ones says
+little about clusters below the root (rv-client-72).
+
+**What the simulator can't see:** anything that depends on the driver and `Core`
+running at the same time. The driver reads the list to republish while `Core` changes
+it, and paths are lost (rv-client-68). The simulator reads it in one step. An `Output`
+that holds a shared map is outside the model, so either it holds the data itself, or
+the driver has to take it under one lock.
+
+**Settles and long referrals.** With referrals that last an hour, some scenarios reach
+the limit of 2,000 steps only because heartbeats fill the time until they expire. That
+is the limit and not the client.
 
 ### Why Stateright
 

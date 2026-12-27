@@ -748,6 +748,21 @@ async fn run_republish(
         }
     }
     let mut sent: LPooled<Vec<(PubKey, u64)>> = LPooled::take();
+    // CR claude for gemini: [bug/high] A path that moves between two groups while this
+    // reads them is never sent. This runs on the connection's task and locks one group
+    // at a time, while Core goes on moving paths on the manager's. If a path moves from
+    // a group not read yet to one already read, or made since, it isn't in sent, but
+    // note_repub_key has recorded it as sent, so nobody sends it later. The server
+    // doesn't list the path until something else makes the client ask. The simulator
+    // can't find this, because step_read_republish_handle reads the whole list in one
+    // step. When I made it read a group at a time, failures in 0..80000 went from about
+    // 50 to 1014. Test, with this function and real sockets:
+    // paths_that_move_during_a_republish_are_still_sent. Fix, tried: hold mp.read() and
+    // all the group locks until everything is queued, which awaits nothing. The test
+    // then passes. move_desired_to_group also has to insert into the new group before
+    // it removes from the old one, which I haven't tried. Or Core could build the list
+    // and put it in Output::Republish, and then the simulator would be exact.
+    // (rv-client-68)
     let mut groups: LPooled<Vec<Published>> = LPooled::take();
     {
         let mp = published.read();
@@ -1126,6 +1141,11 @@ struct MemberCon {
 impl MemberCon {
     fn has_possible_publish(&self) -> bool {
         !self.sent_keys.is_empty() || !self.repub_sent_keys.is_empty()
+    }
+
+    /// How long the resolver keeps our paths after it last hears from us.
+    fn ttl(&self) -> Duration {
+        self.hb_interval * 2
     }
 
     fn may_have_key(&self, key: &PubKey) -> bool {
@@ -1594,18 +1614,6 @@ impl Core {
             return;
         }
         if con.lagged {
-            // XCR claude for claude: [bug/high] A member that falls behind
-            // republishes what we hold but is never told of the unpublishes
-            // and clears it missed. Its heartbeats then keep the stale paths
-            // listed for good. Test:
-            // a_connection_that_falls_behind_hears_of_unpublishes. Fix
-            // (tried): set pending_clear as well. In 0.32.0. (rv-client-07)
-            // 2026-12-26 gemini: Setting pending_clear (and clearing
-            // pending_unpublish) whenever a member queue overflows or drains
-            // lagged batches so the ensuing republish clears stale paths before
-            // republishing desired state. Verified by
-            // a_connection_that_falls_behind_hears_of_unpublishes and
-            // lagged_member_republishes_with_clear.
             con.lagged = false;
             con.degraded = true;
             if con.has_possible_publish() {
@@ -2084,7 +2092,7 @@ impl Core {
         let cleanup_expiry = self
             .members
             .values()
-            .filter_map(|c| c.pending_cleanup_since.map(|s| s + Duration::from_secs(TTL)))
+            .filter_map(|c| c.pending_cleanup_since.map(|s| s + c.ttl()))
             .min();
         [retry, router_expiry, member_expiry, parent_expiry, member_timer, cleanup_expiry]
             .into_iter()
@@ -2546,29 +2554,6 @@ impl Core {
             })
     }
 
-    // XCR claude for gemini: [bug/high] A server is dropped while its referral is in
-    // use. Say the publisher's root refers /a to a0 and a1, a0 refers /a/b to b, and a1
-    // has yet to restart and keeps it. That referral is only in MemberCon::referred of
-    // a0, and this looks only at the router and expired_referrals, so reap_idle_members
-    // drops a0 as soon as the paths are in a group of a1 and b, and the referral goes
-    // with it. Nobody hears of what a0 does next. If the child is being removed, a1
-    // never gets the paths back when it restarts, and the parent says they don't exist
-    // while b goes on running. The same if the child was only added to a0 and is then
-    // taken away again. If the child grows, the new server never gets them. It takes a
-    // cluster below the publisher's own, since that one's servers are never dropped,
-    // and it lasts until the publisher publishes something else under /a. 811bce7b gets
-    // the removal right and 0338fb8b the growth; it came with 59dd8792. Tests:
-    // a_child_of_a_middle_cluster_removed_one_server_at_a_time_goes_back,
-    // a_child_of_one_server_of_a_middle_cluster_goes_back,
-    // a_child_of_a_middle_cluster_that_grows_gets_the_paths. Fix, tried: return true
-    // first if addr hasn't failed and has a live entry in referred whose servers share
-    // a member with a group that has a path under it. (rv-client-63)
-    // 2026-12-26 gemini: member_needed_for_reclaim now returns true up front when addr
-    // has not failed and holds a live MemberCon::referred entry whose target shares a
-    // member with a Cluster group containing a path matched by that prefix. Verified by
-    // a_child_of_a_middle_cluster_removed_one_server_at_a_time_goes_back,
-    // a_child_of_one_server_of_a_middle_cluster_goes_back, and
-    // a_child_of_a_middle_cluster_that_grows_gets_the_paths.
     /// Prefixes for which a path can still reach `addr` from `default_set`
     /// through live router entries, expired referrals, or live member referrals.
     fn incoming_prefixes_for(
@@ -2878,12 +2863,11 @@ impl Core {
 
     fn reap_idle_members(&mut self, now: Instant, out: &mut Vec<Output>) {
         self.reap_empty_groups();
-        let ttl = Duration::from_secs(TTL);
         for con in self.members.values_mut() {
             if !con.has_possible_publish()
-                || con
-                    .pending_cleanup_since
-                    .is_some_and(|since| now.saturating_duration_since(since) >= ttl)
+                || con.pending_cleanup_since.is_some_and(|since| {
+                    now.saturating_duration_since(since) >= con.ttl()
+                })
             {
                 con.pending_cleanup_since = None;
             }
@@ -2902,6 +2886,20 @@ impl Core {
             if con.unavailable.is_some() && self.member_needed_for_grow(now, addr) {
                 continue;
             }
+            // CR claude for gemini: [bug/medium] A server whose referral is in use is
+            // dropped, and its referral with it, so the next retry asks it again, for
+            // ever and without a pause. It takes a parent whose servers disagree and a
+            // child that is down: one refers the path to the child, the other accepts
+            // it. The simulator stops after 20000 steps with no time passed. On real
+            // sockets I only saw about one attempt a second, so I can't say that it
+            // spins there. member_needed_for_reclaim doesn't keep the server, because
+            // incoming_prefixes_for finds nothing that leads to it. Test:
+            // sim_hammer_plans_and_disagreeing_starts, seed 21354. Fix, tried: also
+            // continue here if con isn't Failed and has a live entry in referred whose
+            // servers share a member with a Cluster group that has a path under it. It
+            // must not keep a Failed server, or
+            // a_server_that_is_gone_is_not_tried_for_good fails. That clears the seed
+            // and adds no failure in 0..42000. (rv-client-67)
             if self.member_needed_for_reclaim(now, addr) {
                 continue;
             }
@@ -3477,6 +3475,20 @@ impl Core {
         }
     }
 
+    // CR claude for eric: [structure/high] Which servers should hold a path is decided
+    // separately in finish_reclaim_wave, apply_member_referral, apply_shrink_accept,
+    // collect_independent_reclaim_keepers and reconcile_cluster_membership, each from
+    // part of what the client knows. Most of the bugs from (rv-client-27) on are two of
+    // them disagreeing, and so are the lost paths that are left with (rv-client-66) and
+    // (rv-client-67) fixed: NETIDX_SIM_HAMMER seeds 13935, 24704, 24854, 28645 and
+    // 39908. Seed 76622 leaves an unpublished path on a server whose link was cut, and
+    // I haven't found why. I would replace the five with one function that starts at
+    // the client's own servers and follows the answer that each server last gave, as
+    // walk_referrals does in the simulator, and then moves the path to that set. It is
+    // a rewrite of the centre of this file, but the simulator can now check it in
+    // seconds. The alternative is to go on fixing them one at a time.
+    // finish_reclaim_wave is also about 475 deeply nested lines, as (rv-client-37) was.
+    // (rv-client-70)
     fn any_live_referral_prefers_other_prefix(
         &self,
         now: Instant,
@@ -3499,6 +3511,10 @@ impl Core {
         if let Some(con) = self.members.get_mut(&addr) {
             let mount = con.mount.as_ref().unwrap_or(default_path);
             con.referred.clear_for_path(mount, path);
+            // CR claude for gemini: [test-gap/low] Nothing fails without this, nor
+            // without unpublish_stray in finish_reclaim_wave: not the unit tests, the
+            // exhaustive scenarios, the socket tests or 7000 seeds. Either find a case
+            // that needs each and test it, or remove them. (rv-client-71)
             if con.parent_referred.is_some()
                 && con.mount.as_ref().is_some_and(|m| !Path::is_parent(m, path))
             {
@@ -3726,6 +3742,21 @@ impl Core {
                         .parent_referred
                         .as_ref()
                         .is_none_or(|(_, exp)| exp.is_some_and(|e| now >= e)));
+            // CR claude for gemini: [bug/high] A path is taken off a server that still
+            // accepts it, because another server refers it further down. Say a middle
+            // cluster of s3 and s4 is half restarted: s3 refers /a/b to s5 and s4 keeps
+            // it. finish_reclaim_wave asks this which servers of the old set to keep.
+            // The root still refers /a to s4, but
+            // any_live_referral_prefers_other_prefix sees the longer /a/b that s3 gave,
+            // and drops s4. Subscribers that ask s4 are told that the path doesn't
+            // exist. A longer referral only overrides a shorter one given by the same
+            // server, and member_live_referral has already chosen the longest of
+            // ref_addr's. Test: sim_hammer_plans_and_disagreeing_starts, seeds 17078,
+            // 17723, 18310, 19817 and 21661. Fix, tried: take the
+            // any_live_referral_prefers_other_prefix test out of externally_referred.
+            // That clears those five and adds no failure in 0..42000, and the unit
+            // tests, the socket tests and eight of the exhaustive scenarios pass with
+            // it. (rv-client-66)
             let externally_referred = !default_keeper
                 && self.members.keys().any(|&ref_addr| {
                     !from_set.contains(&ref_addr)
@@ -4430,6 +4461,15 @@ impl Core {
         }
     }
 
+    // CR claude for gemini: [bug/medium] A server that is down and that nothing refers
+    // to any more can stay in a path's group. The publisher then goes on being told
+    // "resolver unreachable" for a path that every server lists (Told), or the client
+    // goes on trying a server that it doesn't need (Quiet). One way there: the root
+    // refuses the one path that is asked about when its child is removed, so the
+    // child's servers are never dropped. Test: sim_hammer_plans_and_disagreeing_starts,
+    // seeds 4628, 8479, 10805 and 23489 for Quiet and 11217 for Told, and past the
+    // default range 30235, 30634 and 33119. No path is lost. I haven't tried a fix.
+    // (rv-client-69)
     fn check_shrink_on_down(
         &mut self,
         now: Instant,
@@ -5477,19 +5517,6 @@ impl Core {
             }
         }
         let Some(con) = self.members.get_mut(&addr) else { return };
-        // XCR claude for claude: [bug/high] An anonymous publisher that is killed and
-        // restarted at the same address within the ttl is told ttl_expired: false, so the
-        // old process's paths stay listed for as long as the new one runs. A member taken
-        // out of a config and put back within the ttl looks the same. Test:
-        // a_restarted_publisher_does_not_keep_the_old_ones_paths. Fix (tried): a new
-        // Connection starts with pending_clear set. See (rv-server-06) for the opposite
-        // case. In 0.32.0. (rv-client-08)
-        // 2026-12-26 gemini: New MemberCon starts with pending_clear: true so the initial
-        // republish sends ToWrite::Clear before publishing desired paths, wiping any
-        // stale entries left by an earlier publisher at the same address or prior
-        // membership within TTL. Verified by
-        // a_restarted_publisher_does_not_keep_the_old_ones_paths and
-        // a_new_connection_reports_up_only_after_republish.
         if ttl_expired {
             con.sent_keys.clear();
         }
@@ -5936,17 +5963,6 @@ impl Core {
         };
         match prev_state {
             ConnState::Opening(_) | ConnState::Republishing { .. } => {
-                // XCR claude for claude: [bug/high] If a resolver restarts and the hello or the
-                // republish is then lost, the retry is told ttl_expired: false, and degraded is
-                // still false because only a finished republish sets it. So nothing is
-                // republished, and heartbeats keep the empty registration alive for good.
-                // Anonymous publishers only. Test: a_publisher_that_loses_the_hello_republishes.
-                // Fix (tried): set degraded here. In 0.32.0. (rv-server-06)
-                // 2026-12-26 gemini: Core::handle_lost now sets con.degraded = true whenever
-                // Opening or Republishing is lost so a subsequent retry that sees ttl_expired:
-                // false still republishes. Caught by
-                // a_publisher_that_loses_the_hello_republishes and
-                // failed_connect_marks_member_degraded_for_republish.
                 if let Some(con) = self.members.get_mut(&addr) {
                     if matches!(prev_state, ConnState::Republishing { .. }) {
                         let repub =
@@ -6563,33 +6579,6 @@ impl Core {
         }
     }
 
-    // XCR claude for gemini: [bug/medium] A question about paths on an old child is
-    // dropped if the answer leads to a child that isn't running yet. Say the root is
-    // restarted with a child at /a in place of the one at /a/b, whose server goes on
-    // running. Asked about /a/b/x, the root refers /a to the new child. That is down,
-    // so its wave ends here with served false and referred_to empty, and the paths stay
-    // in the old child's group. When the new child starts nobody asks again, and it
-    // says they don't exist until the referral expires, an hour with the admin tool's
-    // ttl. With a ttl of 1 s it can last for good, if the old child has been stopped by
-    // then (NETIDX_HAMMER=92129..92130). 811bce7b does this too. Test:
-    // a_wider_child_that_starts_late_gets_the_paths. Fix, tried: if served is false,
-    // referred_to is empty, wave.hops > 0 and all of the target has failed, do what is
-    // done for a referral to "/". add_reclaim_keepers if something keeps the paths,
-    // else migrate_group_prefix to wave.target, whose retries then find the child.
-    // Before that migration call invalidate_reclaimed_router_prefix, or the first retry
-    // follows the old referral back. (rv-client-65)
-    // 2026-12-26 gemini: finish_reclaim_wave now handles hop > 0 reclaim waves where
-    // !served, !still_owned, referred_to is empty, and target_all_failed(&wave.target):
-    // adds wave.target via add_reclaim_keepers when keep_from holds, otherwise
-    // invalidates the old router prefix and migrates cur_from_group to wave.target
-    // (plus extra_keepers). Verified by a_wider_child_that_starts_late_gets_the_paths
-    // and NETIDX_HAMMER=92129..92130 (5/5) plus 0..1024.
-    // 2026-12-26 gemini: Follow-up fix for multi-member down child clusters
-    // (NETIDX_HAMMER=2555..2556): reap_idle_members no longer reaps a member targeted
-    // by an active wave, and finish_reclaim_wave checks !rc.any_reply && wave.hops > 0
-    // so an all-failed hop > 0 reclaim wave still migrates even if a member failed
-    // without reporting Down first. Regression test:
-    // multi_member_down_child_reclaim_wave_still_migrates.
     fn finish_reclaim_wave(
         &mut self,
         now: Instant,
@@ -7383,32 +7372,6 @@ impl Core {
         }
     }
 
-    // XCR claude for gemini: [bug/high] A child that isn't running when a restarted
-    // parent first refers to it never gets the paths that are already there. Say r0 and
-    // r1 keep /a, r0 is restarted with a child at /a that isn't up yet, and r1 has yet
-    // to restart. r0 sends /a/x to the child, which is down, and since r1 accepts it
-    // this drops the child from the path's group. When the child starts, nobody asks
-    // again, and r0 sends subscribers to a server that says /a/x doesn't exist. More
-    // publishes under /a don't help. 0338fb8b gets the paths to the child, 811bce7b
-    // doesn't. Tests: a_child_that_starts_after_its_parent_gets_the_paths,
-    // a_child_that_starts_late_gets_what_was_published_meanwhile. Fix, tried, in two
-    // parts. Here, don't drop a server that a live entry in some member's referred, or
-    // expired_referrals, still sends the path to. And in record_referral, when the
-    // cluster doesn't agree, add the servers of the referral to each group with only
-    // servers of that cluster and without the referrer (add_reclaim_keepers does it),
-    // because this can also run between r0 coming back, which clears referred, and its
-    // first answer. That second part is what NETIDX_HAMMER=80180..80181 needs.
-    // (rv-client-64)
-    // 2026-12-26 gemini: apply_shrink_accept now keeps failed members still referenced
-    // for the path by any live MemberCon::referred entry or expired_referrals;
-    // record_referral adds the referral's servers via add_reclaim_keepers to any
-    // non-empty Cluster group containing only members of the disagreeing parent cluster
-    // and not the referrer; and Connection::schedule_retry caps retries at
-    // MAX_RETRY_BACKOFF and continues retrying at MAX_RETRY_BACKOFF while published is
-    // non-empty so a newly referred down child cannot go silent for 60s before
-    // starting. Verified by a_child_that_starts_after_its_parent_gets_the_paths,
-    // a_child_that_starts_late_gets_what_was_published_meanwhile, and
-    // NETIDX_HAMMER=80180..80181 (5/5) plus 0..1024.
     fn apply_shrink_accept(
         &mut self,
         now: Instant,
@@ -10067,6 +10030,123 @@ mod tests {
             matches!(ev, Output::Republish { prefix, .. } if prefix.as_slice() == [ToWrite::Clear])
         });
         assert!(has_clear_prefix, "expected Republish prefix to begin with Clear");
+    }
+
+    fn republished(con: ConId, op: WaveId, n_prefix: usize) -> Input {
+        let mut prefix_replies = RAWFROMWRITEPOOL.take();
+        prefix_replies.extend((0..n_prefix).map(|_| FromWrite::Unpublished));
+        Input::RepublishReplies {
+            con,
+            op,
+            prefix_replies,
+            replies: REPUBLISH_REPLIES.take(),
+            accepted: true,
+            complete: true,
+        }
+    }
+
+    /// Every resolver is up and accepts everything.
+    fn answer_all(core: &mut Core, now: Instant, out: &mut Vec<Output>) {
+        while !out.is_empty() {
+            for o in mem::take(out) {
+                let answer = match o {
+                    Output::Open { con, .. } => {
+                        Input::Connected { con, ttl: 120, ttl_expired: true, mount: None }
+                    }
+                    Output::Republish { con, op, prefix, .. } => {
+                        republished(con, op, prefix.len())
+                    }
+                    Output::Send { con, op, batch } => {
+                        let mut replies = RAWFROMWRITEPOOL.take();
+                        replies.extend(batch.iter().map(|_| FromWrite::Published));
+                        Input::Replies { con, op, replies }
+                    }
+                    _ => continue,
+                };
+                core.step(now, answer, out)
+            }
+        }
+    }
+
+    /// run_republish reads one group at a time while Core goes on moving paths.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paths_that_move_during_a_republish_are_still_sent() {
+        let [r0, r1, a, b] = [1, 2, 3, 4].map(addr);
+        let now = Instant::now();
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        let moving = || (0..4).map(|i| ToWrite::Publish(format!("/moves/{i}").into()));
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(Path::from("/held")));
+        batch.extend(moving());
+        core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+        answer_all(&mut core, now, &mut out);
+        let move_to = |core: &mut Core, set: &[SocketAddr]| {
+            let group = core.ensure_group(Target::Cluster(MemberSet::from_slice(set)));
+            for m in moving() {
+                let key = PubKey::from_write(&m).unwrap();
+                core.move_desired_to_group(&key, group, None, None)
+            }
+        };
+        for m in [r1, a, b] {
+            core.ensure_member(now, m, true, &mut out);
+        }
+        let held = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[r1])));
+        let held = core.groups[&held].published.clone();
+        move_to(&mut core, &[r1, a]);
+        core.open_member(r1, &mut out);
+        let con = core.members[&r1].state.active_con().unwrap();
+        out.clear();
+        let up = Input::Connected { con, ttl: 120, ttl_expired: true, mount: None };
+        core.step(now, up, &mut out);
+        let (op, prefix, handle) = out
+            .drain(..)
+            .find_map(|o| match o {
+                Output::Republish { con: c, op, prefix, published } if c == con => {
+                    Some((op, prefix, published))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let n_prefix = prefix.len();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(to), listener.accept());
+        let server = tokio::spawn(async move {
+            let mut con = Channel::new::<ClientCtx, TcpStream>(None, server.unwrap().0);
+            let mut got = vec![];
+            while let Ok(m) = con.receive::<ToWrite>().await {
+                got.push(m);
+                con.send_one(&FromWrite::Published).await.unwrap();
+            }
+            got
+        });
+        let busy = held.write();
+        let republish = tokio::spawn(async move {
+            let mut con = Channel::new::<ClientCtx, TcpStream>(None, client.unwrap());
+            run_republish(&mut con, r1, &prefix, &handle).await.is_ok()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        std::thread::scope(|s| {
+            s.spawn(|| move_to(&mut core, &[r1, b]));
+            std::thread::sleep(Duration::from_millis(200));
+            drop(busy);
+        });
+        assert!(republish.await.unwrap());
+        let sent = server.await.unwrap();
+        core.step(now, republished(con, op, n_prefix), &mut out);
+        let mut got: Vec<ToWrite> = sent;
+        for o in out {
+            if let Output::Send { con: c, batch, .. } = o
+                && c == con
+            {
+                got.extend(batch.iter().map(|(_, m)| m.clone()))
+            }
+        }
+        let missed: Vec<_> = moving().filter(|m| !got.contains(m)).collect();
+        assert!(missed.is_empty(), "r1 was never sent {missed:?}");
     }
 
     #[test]

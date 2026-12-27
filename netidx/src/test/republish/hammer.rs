@@ -130,7 +130,7 @@ impl Layout {
     pub(crate) fn changed(&self, rng: &mut StdRng, new: &mut Range<usize>) -> Layout {
         let mut l = self.clone();
         let i = rng.random_range(0..l.0.len());
-        match rng.random_range(0..8) {
+        match rng.random_range(0..9) {
             0..=2 => {
                 if let Some(mount) = l.free_mount(rng) {
                     l.mount(rng, mount, new)
@@ -153,6 +153,12 @@ impl Layout {
                 let fresh: Vec<usize> = new.take(l.0[i].hosts.len()).collect();
                 if !fresh.is_empty() {
                     l.0[i].hosts = fresh
+                }
+            }
+            7 if l.0[i].hosts.len() > 1 => {
+                if let Some(host) = new.next() {
+                    let k = rng.random_range(0..l.0[i].hosts.len());
+                    l.0[i].hosts[k] = host
                 }
             }
             _ => {
