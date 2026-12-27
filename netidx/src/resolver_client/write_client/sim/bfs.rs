@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    plan::{host_addr, make_referral, writer_addr},
+    *,
+};
 use stateright::{Checker, HasDiscoveries, Model, Property, report::WriteReporter};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
