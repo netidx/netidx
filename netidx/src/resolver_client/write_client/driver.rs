@@ -16,7 +16,7 @@ use futures::{
     prelude::*,
     select_biased,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rand::{RngExt, rng};
 use tokio::{net::TcpStream, sync::watch, task, time};
 
@@ -245,7 +245,7 @@ pub(super) async fn run_republish(
     con: &mut Channel,
     resolver_addr: SocketAddr,
     prefix: &[ToWrite],
-    published: &MemberPublishedHandle,
+    entries: &[(PubKey, u64, ToWrite)],
 ) -> std::result::Result<
     (GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
     (Error, GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
@@ -263,8 +263,7 @@ pub(super) async fn run_republish(
             return Err((e, prefix_replies, replies, false));
         }
     }
-    let mut sent: LPooled<Vec<(PubKey, u64)>> = LPooled::take();
-    // CR claude for gemini: [bug/high] A path that moves between two groups while this
+    // XCR claude for gemini: [bug/high] A path that moves between two groups while this
     // reads them is never sent. This runs on the connection's task and locks one group
     // at a time, while Core goes on moving paths on the manager's. If a path moves from
     // a group not read yet to one already read, or made since, it isn't in sent, but
@@ -279,27 +278,17 @@ pub(super) async fn run_republish(
     // it removes from the old one, which I haven't tried. Or Core could build the list
     // and put it in Output::Republish, and then the simulator would be exact.
     // (rv-client-68)
-    let mut groups: LPooled<Vec<Published>> = LPooled::take();
-    {
-        let mp = published.read();
-        groups.extend(mp.groups.iter().cloned());
-        for (key, (seq, msg)) in mp.holding.iter() {
-            if let Err(e) = con.queue_send(msg) {
-                return Err((e, prefix_replies, replies, false));
-            }
-            sent.push((key.clone(), *seq));
+    // 2026-12-27 gemini: Core now snapshots republish entries into Output::Republish
+    // (REPUBLISH_ENTRIES pool) and drops MemberPublishedHandle/RwLock, note_repub_key,
+    // and RepulishPending so the driver never races with group moves and the simulator
+    // is exact. Verified by paths_that_move_during_a_republish_are_still_sent and
+    // core_fork_does_not_share_published_maps.
+    for (_, _, msg) in entries.iter() {
+        if let Err(e) = con.queue_send(msg) {
+            return Err((e, prefix_replies, replies, false));
         }
     }
-    for group in groups.iter() {
-        let published = group.read();
-        for (key, (seq, msg)) in published.iter() {
-            if let Err(e) = con.queue_send(msg) {
-                return Err((e, prefix_replies, replies, false));
-            }
-            sent.push((key.clone(), *seq));
-        }
-    }
-    let len = prefix.len() + sent.len();
+    let len = prefix.len() + entries.len();
     if len == 0 {
         info!("connected to resolver {:?} for write", resolver_addr);
         return Ok((prefix_replies, replies, false));
@@ -315,10 +304,10 @@ pub(super) async fn run_republish(
         }
     }
     let mut accepted = false;
-    for (key, seq) in sent.drain(..) {
+    for (key, seq, _) in entries.iter() {
         match con.receive::<FromWrite>().await {
             Ok(FromWrite::Published) => accepted = true,
-            Ok(r) => replies.push((key, seq, r)),
+            Ok(r) => replies.push((key.clone(), *seq, r)),
             Err(e) => return Err((e, prefix_replies, replies, accepted)),
         }
     }
@@ -411,8 +400,8 @@ async fn run_connection_task(
             }
             cmd = cmd_rx.next().fuse() => match cmd {
                 None => break,
-                Some(ConCmd::Republish { op, prefix, published }) => {
-                    let fut = run_republish(&mut channel, addr, &prefix, &published).fuse();
+                Some(ConCmd::Republish { op, prefix, entries }) => {
+                    let fut = run_republish(&mut channel, addr, &prefix, &entries).fuse();
                     futures::pin_mut!(fut);
                     select_biased! {
                         _ = stop => {
@@ -587,12 +576,12 @@ impl WriteDriver {
                         let _ = dc.tx.unbounded_send(ConCmd::Send { op, batch });
                     }
                 }
-                Output::Republish { con, op, prefix, published } => {
+                Output::Republish { con, op, prefix, entries } => {
                     if let Some(dc) = self.cons.get(&con) {
                         let _ = dc.tx.unbounded_send(ConCmd::Republish {
                             op,
                             prefix,
-                            published,
+                            entries,
                         });
                     }
                 }

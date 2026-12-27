@@ -9,6 +9,7 @@ use crate::{
 };
 use cross_krb5::ClientCtx;
 use futures::{StreamExt, channel::mpsc};
+use parking_lot::RwLock;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
@@ -58,10 +59,9 @@ impl CoreHarness {
         let def_gid = core.default_group;
         core.desired.insert(key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
         core.groups
-            .get(&def_gid)
+            .get_mut(&def_gid)
             .unwrap()
             .published
-            .write()
             .insert(key, (0, ToWrite::Publish(path.clone())));
         let mut out = Vec::new();
         for &a in initial {
@@ -112,8 +112,12 @@ impl CoreHarness {
         let group =
             self.core.ensure_group(Target::Cluster(MemberSet::from_slice(target)));
         self.core.desired.insert(key.clone(), DesiredMeta { group, hop_gen: 0 });
-        let published = &self.core.groups[&group].published;
-        published.write().insert(key, (1, ToWrite::Publish(path)));
+        self.core
+            .groups
+            .get_mut(&group)
+            .unwrap()
+            .published
+            .insert(key, (1, ToWrite::Publish(path)));
     }
 
     fn refer(&mut self, from: SocketAddr, path: &str, to: SocketAddr) {
@@ -152,8 +156,14 @@ impl CoreHarness {
             let mut replies = REPUBLISH_REPLIES.take();
             replies.extend(repub_replies);
             let total_pub = {
-                let mp = self.core.members[&a].published.read();
-                mp.holding.len() + mp.groups.iter().map(|g| g.read().len()).sum::<usize>()
+                let con = &self.core.members[&a];
+                con.holding.len()
+                    + con
+                        .groups
+                        .iter()
+                        .filter_map(|gid| self.core.groups.get(gid))
+                        .map(|g| g.published.len())
+                        .sum::<usize>()
             };
             let accepted = total_pub > replies.len();
             self.step(Input::RepublishReplies {
@@ -206,10 +216,9 @@ impl DriverHarness {
         driver
             .core
             .groups
-            .get(&def_gid)
+            .get_mut(&def_gid)
             .unwrap()
             .published
-            .write()
             .insert(key, (0, ToWrite::Publish(path.clone())));
         let mut out: LPooled<Vec<Output>> = LPooled::take();
         for &a in initial {
@@ -455,10 +464,9 @@ async fn interrupted_republish_reports_the_replies_it_received() -> Result<()> {
             .insert(second_key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
         h.core_mut()
             .groups
-            .get(&def_gid)
+            .get_mut(&def_gid)
             .unwrap()
             .published
-            .write()
             .insert(second_key, (1, ToWrite::Publish(second)));
         h.reconcile(&[a]);
         let mut con = accept(&listener).await?;
@@ -496,10 +504,9 @@ async fn val_and_default_errors_are_tracked_separately() {
         .insert(def_key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
     h.core_mut()
         .groups
-        .get(&def_gid)
+        .get_mut(&def_gid)
         .unwrap()
         .published
-        .write()
         .insert(def_key.clone(), (1, ToWrite::PublishDefault(path.clone())));
     h.bring_up(addr(1), false, vec![(val_key.clone(), 0, FromWrite::Denied)]);
     assert!(h.errors().contains(PublishError::Denied));
@@ -507,10 +514,10 @@ async fn val_and_default_errors_are_tracked_separately() {
     h.events.clear();
 
     h.core_mut().desired.remove(&val_key);
-    h.core_mut().groups[&def_gid].published.write().swap_remove(&val_key);
+    h.core_mut().groups.get_mut(&def_gid).unwrap().published.swap_remove(&val_key);
     h.core_mut().members.get_mut(&addr(1)).unwrap().refused.remove(&val_key);
     h.run(|core, _, out| core.sync_paths_errors([path.clone()], out));
-    assert!(h.core().groups[&def_gid].published.read().contains_key(&def_key));
+    assert!(h.core().groups[&def_gid].published.contains_key(&def_key));
     assert!(h.errors().is_empty());
     assert_eq!(h.events.len(), 1);
     assert_eq!(h.events[0].path, h.path);
@@ -534,9 +541,11 @@ async fn down_cluster_retry_backs_off_and_resets_on_recovery() {
     h.core_mut()
         .desired
         .insert(child_key.clone(), DesiredMeta { group: child_gid, hop_gen: 0 });
-    h.core_mut().groups[&child_gid]
+    h.core_mut()
+        .groups
+        .get_mut(&child_gid)
+        .unwrap()
         .published
-        .write()
         .insert(child_key, (1, ToWrite::Publish(child_path)));
     h.run(|core, now, out| {
         core.ensure_member(now, addr(2), false, out);
@@ -603,9 +612,11 @@ async fn reclaim_probe_denied_still_reports_denied_after_migration() -> Result<(
         h.core_mut()
             .desired
             .insert(denied_key.clone(), DesiredMeta { group: child_gid, hop_gen: 0 });
-        h.core_mut().groups[&child_gid]
+        h.core_mut()
+            .groups
+            .get_mut(&child_gid)
+            .unwrap()
             .published
-            .write()
             .insert(denied_key.clone(), (1, ToWrite::Publish(denied_path.clone())));
 
         h.run_core(|core, now, out| {
@@ -684,9 +695,11 @@ async fn grow_accept_after_interleaved_unpublish_republishes_and_drains_in_fligh
         h.core_mut()
             .desired
             .insert(key.clone(), DesiredMeta { group: old_gid, hop_gen: 1 });
-        h.core_mut().groups[&old_gid]
+        h.core_mut()
+            .groups
+            .get_mut(&old_gid)
+            .unwrap()
             .published
-            .write()
             .insert(key.clone(), (1, ToWrite::Publish(path.clone())));
 
         h.run_core(|core, now, out| {
@@ -740,9 +753,11 @@ async fn failed_member_in_multi_member_grow_wave_is_reprobed_on_up() {
     let old_set = MemberSet::from_slice(&[m1]);
     let old_gid = h.core_mut().ensure_group(Target::Cluster(old_set.clone()));
     h.core_mut().desired.insert(key.clone(), DesiredMeta { group: old_gid, hop_gen: 1 });
-    h.core_mut().groups[&old_gid]
+    h.core_mut()
+        .groups
+        .get_mut(&old_gid)
+        .unwrap()
         .published
-        .write()
         .insert(key, (1, ToWrite::Publish(path)));
 
     h.run(|core, now, out| {
@@ -805,9 +820,11 @@ async fn rolling_add_keeps_sibling_until_it_refers_and_caches_only_on_agreement(
     let key = PubKey { path: path.clone(), kind: PubKind::Val };
     let def_gid = h.core().default_group;
     h.core_mut().desired.insert(key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
-    h.core_mut().groups[&def_gid]
+    h.core_mut()
+        .groups
+        .get_mut(&def_gid)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(path.clone())));
 
     let r = Referral {
@@ -871,9 +888,11 @@ async fn rolling_remove_adds_restarted_parent_while_keeping_child() {
     h.core_mut()
         .desired
         .insert(key.clone(), DesiredMeta { group: child_gid, hop_gen: 0 });
-    h.core_mut().groups[&child_gid]
+    h.core_mut()
+        .groups
+        .get_mut(&child_gid)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(path.clone())));
     h.run(|core, now, out| {
         core.ensure_member(now, child, false, out);
@@ -1066,7 +1085,7 @@ fn outputs_are_deterministic_across_runs() {
                         op,
                         prefix_replies,
                         replies: REPUBLISH_REPLIES.take(),
-                        accepted: !member_published_is_empty(&core.members[&r].published),
+                        accepted: !core.member_published_is_empty(r),
                         complete: true,
                     },
                     &mut out,
@@ -1370,7 +1389,7 @@ fn answer_all(core: &mut Core, now: Instant, out: &mut Vec<Output>) {
     }
 }
 
-/// run_republish reads one group at a time while Core goes on moving paths.
+/// Moving paths between groups while a republish is in flight does not lose them.
 #[tokio::test(flavor = "multi_thread")]
 async fn paths_that_move_during_a_republish_are_still_sent() {
     let [r0, r1, a, b] = [1, 2, 3, 4].map(addr);
@@ -1393,19 +1412,18 @@ async fn paths_that_move_during_a_republish_are_still_sent() {
     for m in [r1, a, b] {
         core.ensure_member(now, m, true, &mut out);
     }
-    let held = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[r1])));
-    let held = core.groups[&held].published.clone();
+    let _held = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[r1])));
     move_to(&mut core, &[r1, a]);
     core.open_member(r1, &mut out);
     let con = core.members[&r1].state.active_con().unwrap();
     out.clear();
     let up = Input::Connected { con, ttl: 120, ttl_expired: true, mount: None };
     core.step(now, up, &mut out);
-    let (op, prefix, handle) = out
+    let (op, prefix, entries) = out
         .drain(..)
         .find_map(|o| match o {
-            Output::Republish { con: c, op, prefix, published } if c == con => {
-                Some((op, prefix, published))
+            Output::Republish { con: c, op, prefix, entries } if c == con => {
+                Some((op, prefix, entries))
             }
             _ => None,
         })
@@ -1424,17 +1442,11 @@ async fn paths_that_move_during_a_republish_are_still_sent() {
         }
         got
     });
-    let busy = held.write();
     let republish = tokio::spawn(async move {
         let mut con = Channel::new::<ClientCtx, TcpStream>(None, client.unwrap());
-        run_republish(&mut con, r1, &prefix, &handle).await.is_ok()
+        run_republish(&mut con, r1, &prefix, &entries).await.is_ok()
     });
-    std::thread::sleep(Duration::from_millis(200));
-    std::thread::scope(|s| {
-        s.spawn(|| move_to(&mut core, &[r1, b]));
-        std::thread::sleep(Duration::from_millis(200));
-        drop(busy);
-    });
+    move_to(&mut core, &[r1, b]);
     assert!(republish.await.unwrap());
     let sent = server.await.unwrap();
     core.step(now, republished(con, op, n_prefix), &mut out);
@@ -1552,7 +1564,7 @@ fn connect_empty(core: &mut Core, now: Instant, a: SocketAddr, out: &mut Vec<Out
                 op,
                 prefix_replies,
                 replies: REPUBLISH_REPLIES.take(),
-                accepted: !member_published_is_empty(&core.members[&a].published),
+                accepted: !core.member_published_is_empty(a),
                 complete: true,
             },
             out,
@@ -1993,7 +2005,7 @@ fn confirmed_unpublish_evicts_migrating_holder_and_reports_not_published() {
     out.clear();
     core.step(now, Input::Replies { con: con_r0, op: unpub_op, replies: ur }, &mut out);
     assert!(!core.migrating.contains_key(&key));
-    assert!(!core.members[&r0].published.read().holding.contains_key(&key));
+    assert!(!core.members[&r0].holding.contains_key(&key));
     assert!(core.condition_for_path(&key.path).contains(PublishError::NotPublished));
 }
 
@@ -2149,9 +2161,10 @@ fn reconcile_cluster_membership_grows_new_key_while_earlier_grow_pending() {
     let k1 = PubKey { path: Path::from("/a/1"), kind: PubKind::Val };
     let k2 = PubKey { path: Path::from("/a/2"), kind: PubKind::Val };
     core.desired.insert(k1.clone(), DesiredMeta { group: gid, hop_gen: 1 });
-    core.groups[&gid]
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
         .published
-        .write()
         .insert(k1.clone(), (1, ToWrite::Publish(k1.path.clone())));
 
     let grown = MemberSet::from_slice(&[m1, m2, m3]);
@@ -2161,9 +2174,10 @@ fn reconcile_cluster_membership_grows_new_key_while_earlier_grow_pending() {
 
     // Add k2 to the same group while k1's grow wave to m3 is still in flight.
     core.desired.insert(k2.clone(), DesiredMeta { group: gid, hop_gen: 2 });
-    core.groups[&gid]
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
         .published
-        .write()
         .insert(k2.clone(), (2, ToWrite::Publish(k2.path.clone())));
 
     core.reconcile_cluster_membership(now, &Path::from("/a"), &grown, &mut out);
@@ -2282,9 +2296,10 @@ fn referral_dropping_failed_member_retriggers_deferred_shrink() {
     let key = PubKey { path: Path::from("/d/v"), kind: PubKind::Val };
     let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[h0, h1])));
     core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
-    core.groups[&gid]
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
     core.ensure_member(now, h0, false, &mut out);
     core.open_member(h0, &mut out);
@@ -2339,9 +2354,10 @@ fn stale_hop_publish_acceptance_unpublishes_untracked_member() {
     let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
     let gid = core.default_group;
     core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 2 });
-    core.groups[&gid]
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
 
     let item = WaveItem {
@@ -2389,9 +2405,10 @@ fn plain_published_reply_drops_dead_unreferred_child_on_replace() {
     let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
     let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[r1, h2])));
     core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
-    core.groups[&gid]
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
 
     let item = WaveItem {
@@ -2508,9 +2525,10 @@ fn reload_replaced_referral_launches_reclaim_even_when_stale_wave_pending() {
     let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
     let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[r1, h2])));
     core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
-    core.groups[&gid]
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
 
     let old_ref = Arc::new(Referral::from(raw_referral("/a", &[h2])));
@@ -2556,9 +2574,10 @@ fn fire_and_forget_unpublish_referral_records_and_grows_cluster() {
     let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
     let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[h1])));
     core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
-    core.groups[&gid]
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
 
     let mut unpub = TOWRITEPOOL.take();
@@ -2618,9 +2637,10 @@ fn lost_in_flight_publish_for_unheld_key_queues_pending_unpublish() {
     let key = PubKey { path: Path::from("/a/b/x"), kind: PubKind::Val };
     let gid2 = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[h2])));
     core.desired.insert(key.clone(), DesiredMeta { group: gid2, hop_gen: 1 });
-    core.groups[&gid2]
+    core.groups
+        .get_mut(&gid2)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
     core.ensure_member(now, h1, false, &mut out);
     core.ensure_member(now, h2, false, &mut out);
@@ -2629,11 +2649,12 @@ fn lost_in_flight_publish_for_unheld_key_queues_pending_unpublish() {
 
     // Move /a/b/x to h1 while sending a publish wave on h2, then drop h2 before reply.
     let gid1 = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[h1])));
-    core.groups[&gid2].published.write().swap_remove(&key);
+    core.groups.get_mut(&gid2).unwrap().published.swap_remove(&key);
     core.desired.insert(key.clone(), DesiredMeta { group: gid1, hop_gen: 2 });
-    core.groups[&gid1]
+    core.groups
+        .get_mut(&gid1)
+        .unwrap()
         .published
-        .write()
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
 
     let mut b = TOWRITEPOOL.take();

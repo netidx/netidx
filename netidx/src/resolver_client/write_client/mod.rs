@@ -28,7 +28,6 @@ use futures::channel::oneshot;
 use indexmap::IndexMap;
 use log::{debug, info, warn};
 use netidx_netproto::resolver::PublisherPriority;
-use parking_lot::RwLock;
 use poolshark::{
     global::{GPooled, Pool},
     local::LPooled,
@@ -266,6 +265,8 @@ static REFERRED: LazyLock<Pool<Vec<(PubKey, u64, Referral)>>> =
     LazyLock::new(|| Pool::new(64, 10_000));
 pub(super) static REPUBLISH_REPLIES: LazyLock<Pool<Vec<(PubKey, u64, FromWrite)>>> =
     LazyLock::new(|| Pool::new(64, 10_000));
+pub(super) static REPUBLISH_ENTRIES: LazyLock<Pool<Vec<(PubKey, u64, ToWrite)>>> =
+    LazyLock::new(|| Pool::new(16, 65536));
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct MemberSet(Arc<[SocketAddr]>);
@@ -393,7 +394,7 @@ pub(super) enum Output {
         con: ConId,
         op: WaveId,
         prefix: GPooled<Vec<ToWrite>>,
-        published: MemberPublishedHandle,
+        entries: GPooled<Vec<(PubKey, u64, ToWrite)>>,
     },
     FinishSend {
         req: ReqId,
@@ -414,7 +415,7 @@ enum ConCmd {
     Republish {
         op: WaveId,
         prefix: GPooled<Vec<ToWrite>>,
-        published: MemberPublishedHandle,
+        entries: GPooled<Vec<(PubKey, u64, ToWrite)>>,
     },
 }
 
@@ -468,33 +469,6 @@ const HB: Duration = Duration::from_secs(TTL / 2);
 const LINGER: Duration = Duration::from_secs(TTL / 10);
 
 type PublishedMap = IndexMap<PubKey, (u64, ToWrite), BuildHasherDefault<AHasher>>;
-
-/// Shared publish set for one target cluster.
-/// `Core` is the only writer; connection tasks only read it.
-pub(super) type Published = Arc<RwLock<PublishedMap>>;
-
-/// Everything a single member connection must republish on reconnect:
-/// the shared `Published` map(s) of its active `TargetGroup`(s) plus a sparse
-/// `holding` map for paths currently in make-before-break migration.
-#[derive(Default)]
-pub(super) struct MemberPublished {
-    pub(super) groups: Vec<Published>,
-    pub(super) holding: PublishedMap,
-}
-
-pub(super) type MemberPublishedHandle = Arc<RwLock<MemberPublished>>;
-
-fn member_published_is_empty(handle: &MemberPublishedHandle) -> bool {
-    let mut groups: LPooled<Vec<Published>> = LPooled::take();
-    {
-        let mp = handle.read();
-        if !mp.holding.is_empty() {
-            return false;
-        }
-        groups.extend(mp.groups.iter().cloned());
-    }
-    groups.drain(..).all(|g| g.read().is_empty())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnState {
@@ -593,48 +567,13 @@ impl SentKeys {
             }
         }
     }
-
-    fn insert_member_published(&mut self, handle: &MemberPublishedHandle) {
-        if matches!(self, Self::Many) {
-            return;
-        }
-        let mut groups: LPooled<Vec<Published>> = LPooled::take();
-        let mut holding_keys: LPooled<Vec<PubKey>> = LPooled::take();
-        {
-            let mp = handle.read();
-            if mp.holding.len() > SENT_KEYS_EXACT_CAP {
-                *self = Self::Many;
-                return;
-            }
-            holding_keys.extend(mp.holding.keys().cloned());
-            groups.extend(mp.groups.iter().cloned());
-        }
-        for k in holding_keys.drain(..) {
-            self.insert(k);
-            if matches!(self, Self::Many) {
-                return;
-            }
-        }
-        for g in groups.drain(..) {
-            let guard = g.read();
-            if guard.len() > SENT_KEYS_EXACT_CAP {
-                *self = Self::Many;
-                return;
-            }
-            for k in guard.keys() {
-                self.insert(k.clone());
-                if matches!(self, Self::Many) {
-                    return;
-                }
-            }
-        }
-    }
 }
 
 struct MemberCon {
     auth: Auth,
     mount: Option<Path>,
-    published: MemberPublishedHandle,
+    groups: Vec<GroupId>,
+    holding: PublishedMap,
     state: ConnState,
     /// A `Clear` that failed to reach *this* member, to retry on reconnect.
     pending_clear: bool,
@@ -696,7 +635,7 @@ impl MemberCon {
 struct TargetGroup {
     id: GroupId,
     target: Target,
-    published: Published,
+    published: PublishedMap,
     retry_at: Option<Instant>,
     retry_backoff: Duration,
 }
@@ -868,7 +807,7 @@ impl Core {
             TargetGroup {
                 id: default_group,
                 target: Target::Default,
-                published: Arc::new(RwLock::new(IndexMap::default())),
+                published: PublishedMap::default(),
                 retry_at: None,
                 retry_backoff: RETRY_DELAY,
             },
@@ -879,7 +818,7 @@ impl Core {
             TargetGroup {
                 id: stranded_group,
                 target: Target::Stranded,
-                published: Arc::new(RwLock::new(IndexMap::default())),
+                published: PublishedMap::default(),
                 retry_at: None,
                 retry_backoff: RETRY_DELAY,
             },
@@ -948,14 +887,41 @@ impl Core {
     fn desired_seq_msg(&self, key: &PubKey) -> Option<(GroupId, u64, u64, ToWrite)> {
         let meta = self.desired.get(key)?;
         let g = self.groups.get(&meta.group)?;
-        let pub_map = g.published.read();
-        let (seq, msg) = pub_map.get(key)?;
+        let (seq, msg) = g.published.get(key)?;
         Some((meta.group, meta.hop_gen, *seq, msg.clone()))
     }
 
     fn desired_seq(&self, key: &PubKey) -> Option<u64> {
         let meta = self.desired.get(key)?;
-        self.groups.get(&meta.group)?.published.read().get(key).map(|(seq, _)| *seq)
+        self.groups.get(&meta.group)?.published.get(key).map(|(seq, _)| *seq)
+    }
+
+    fn member_published_is_empty(&self, addr: SocketAddr) -> bool {
+        let Some(con) = self.members.get(&addr) else { return true };
+        con.holding.is_empty()
+            && con
+                .groups
+                .iter()
+                .all(|gid| self.groups.get(gid).is_none_or(|g| g.published.is_empty()))
+    }
+
+    fn collect_member_republish(
+        &self,
+        addr: SocketAddr,
+    ) -> GPooled<Vec<(PubKey, u64, ToWrite)>> {
+        let mut entries = REPUBLISH_ENTRIES.take();
+        let Some(con) = self.members.get(&addr) else { return entries };
+        for (key, (seq, msg)) in con.holding.iter() {
+            entries.push((key.clone(), *seq, msg.clone()));
+        }
+        for gid in con.groups.iter() {
+            if let Some(g) = self.groups.get(gid) {
+                for (key, (seq, msg)) in g.published.iter() {
+                    entries.push((key.clone(), *seq, msg.clone()));
+                }
+            }
+        }
+        entries
     }
 
     fn ensure_group(&mut self, target: Target) -> GroupId {
@@ -963,14 +929,12 @@ impl Core {
             return gid;
         }
         let gid = GroupId::new();
-        let published: Published = Arc::new(RwLock::new(IndexMap::default()));
         let members = self.target_members(&target);
         for &addr in members.iter() {
-            if let Some(con) = self.members.get(&addr) {
-                let mut mp = con.published.write();
-                if !mp.groups.iter().any(|g| Arc::ptr_eq(g, &published)) {
-                    mp.groups.push(published.clone());
-                }
+            if let Some(con) = self.members.get_mut(&addr)
+                && !con.groups.contains(&gid)
+            {
+                con.groups.push(gid);
             }
         }
         self.groups.insert(
@@ -978,7 +942,7 @@ impl Core {
             TargetGroup {
                 id: gid,
                 target: target.clone(),
-                published,
+                published: PublishedMap::default(),
                 retry_at: None,
                 retry_backoff: RETRY_DELAY,
             },
@@ -987,26 +951,17 @@ impl Core {
         gid
     }
 
-    fn attach_group_to_member(&mut self, addr: SocketAddr, published: &Published) {
-        if let Some(con) = self.members.get_mut(&addr) {
-            let added = {
-                let mut mp = con.published.write();
-                if !mp.groups.iter().any(|g| Arc::ptr_eq(g, published)) {
-                    mp.groups.push(published.clone());
-                    true
-                } else {
-                    false
-                }
-            };
-            if added && matches!(con.state, ConnState::Republishing { .. }) {
-                con.repub_sent_keys.insert_member_published(&con.published);
-            }
+    fn attach_group_to_member(&mut self, addr: SocketAddr, gid: GroupId) {
+        if let Some(con) = self.members.get_mut(&addr)
+            && !con.groups.contains(&gid)
+        {
+            con.groups.push(gid);
         }
     }
 
-    fn detach_group_from_member(&self, addr: SocketAddr, published: &Published) {
-        if let Some(con) = self.members.get(&addr) {
-            con.published.write().groups.retain(|g| !Arc::ptr_eq(g, published));
+    fn detach_group_from_member(&mut self, addr: SocketAddr, gid: GroupId) {
+        if let Some(con) = self.members.get_mut(&addr) {
+            con.groups.retain(|g| *g != gid);
         }
     }
 

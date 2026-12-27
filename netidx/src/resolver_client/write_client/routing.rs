@@ -37,7 +37,7 @@ impl Core {
         let in_group =
             self.desired.get(key).is_some_and(|m| self.group_contains(m.group, addr));
         if let Some(con) = self.members.get_mut(&addr) {
-            if con.published.write().holding.swap_remove(key).is_some() {
+            if con.holding.swap_remove(key).is_some() {
                 removed = true;
             }
             if !in_group {
@@ -71,7 +71,7 @@ impl Core {
             let in_group =
                 self.desired.get(key).is_some_and(|m| self.group_contains(m.group, addr));
             if let Some(con) = self.members.get_mut(&addr) {
-                con.published.write().holding.swap_remove(key);
+                con.holding.swap_remove(key);
                 if !in_group {
                     con.refused.remove(key);
                     extra_unpubs.push((addr, key.clone(), seq));
@@ -94,10 +94,9 @@ impl Core {
         let Some((seq, msg)) = (if old_group == new_group {
             if let Some(pair) = override_entry {
                 self.groups
-                    .get(&new_group)
+                    .get_mut(&new_group)
                     .unwrap()
                     .published
-                    .write()
                     .insert(key.clone(), pair.clone());
                 Some(pair)
             } else {
@@ -105,14 +104,13 @@ impl Core {
             }
         } else {
             let removed =
-                self.groups.get(&old_group).unwrap().published.write().swap_remove(key);
+                self.groups.get_mut(&old_group).unwrap().published.swap_remove(key);
             let pair = override_entry.or(removed);
             if let Some((s, m)) = &pair {
                 self.groups
-                    .get(&new_group)
+                    .get_mut(&new_group)
                     .unwrap()
                     .published
-                    .write()
                     .insert(key.clone(), (*s, m.clone()));
                 self.desired.get_mut(key).unwrap().group = new_group;
             }
@@ -122,7 +120,6 @@ impl Core {
         };
 
         let new_members = self.target_members(&self.groups[&new_group].target);
-        self.note_repub_key(new_group, key);
         if let Some(holders) = self.migrating.get_mut(key) {
             let mut moved_back: LPooled<Vec<SocketAddr>> = LPooled::take();
             holders.retain(|a| {
@@ -135,19 +132,16 @@ impl Core {
             });
             let empty = holders.is_empty();
             for addr in moved_back.drain(..) {
-                if let Some(con) = self.members.get(&addr) {
-                    con.published.write().holding.swap_remove(key);
+                if let Some(con) = self.members.get_mut(&addr) {
+                    con.holding.swap_remove(key);
                 }
             }
             if empty {
                 self.migrating.remove(key);
             } else if let Some(holders) = self.migrating.get(key) {
                 for &addr in holders.iter() {
-                    if let Some(con) = self.members.get(&addr) {
-                        con.published
-                            .write()
-                            .holding
-                            .insert(key.clone(), (seq, msg.clone()));
+                    if let Some(con) = self.members.get_mut(&addr) {
+                        con.holding.insert(key.clone(), (seq, msg.clone()));
                     }
                 }
             }
@@ -165,10 +159,7 @@ impl Core {
                     con.refused.remove(key);
                     continue;
                 }
-                con.published.write().holding.insert(key.clone(), (seq, msg.clone()));
-                if matches!(con.state, ConnState::Republishing { .. }) {
-                    con.repub_sent_keys.insert(key.clone());
-                }
+                con.holding.insert(key.clone(), (seq, msg.clone()));
                 let holders =
                     self.migrating.entry(key.clone()).or_insert_with(LPooled::take);
                 if !holders.contains(&old_addr) {
@@ -188,7 +179,7 @@ impl Core {
                     &g.target,
                     Target::Cluster(old)
                         if !old.contains(&addr) && old.shares_member(set)
-                ) && g.published.read().keys().any(|k| {
+                ) && g.published.keys().any(|k| {
                     self.referral_prefix_matches_path(p, &k.path)
                         && !self.any_live_referral_prefers_other_prefix(now, &k.path, p)
                         && referrer.is_none_or(|r| {
@@ -387,9 +378,11 @@ impl Core {
         now: Instant,
         addr: SocketAddr,
     ) -> bool {
-        if !self.groups.values().any(|g| {
-            matches!(g.target, Target::Cluster(_)) && !g.published.read().is_empty()
-        }) {
+        if !self
+            .groups
+            .values()
+            .any(|g| matches!(g.target, Target::Cluster(_)) && !g.published.is_empty())
+        {
             return false;
         }
         let incoming = self.incoming_prefixes_for(now, addr, true);
@@ -433,7 +426,7 @@ impl Core {
                 for g in self.groups.values() {
                     let Target::Cluster(set) = &g.target else { continue };
                     let direct = set.shares_member(ref_set);
-                    if g.published.read().keys().any(|k| {
+                    if g.published.keys().any(|k| {
                         self.referral_prefix_matches_path(&p, &k.path)
                             && incoming_matches_path(&k.path)
                             && self.probe_reaches_path(now, set, &probe_members, &k.path)
@@ -496,7 +489,7 @@ impl Core {
             if set.contains(&addr) || *set == probe_members {
                 continue;
             }
-            let pub_map = g.published.read();
+            let pub_map = &g.published;
             if pub_map.is_empty() {
                 continue;
             }
@@ -586,7 +579,7 @@ impl Core {
         for g in self.ordered_groups() {
             if let Target::Cluster(set) = &g.target
                 && set.shares_member(exp_set)
-                && !g.published.read().is_empty()
+                && !g.published.is_empty()
             {
                 gids.push(g.id);
             }
@@ -602,7 +595,7 @@ impl Core {
         let mut gids: LPooled<Vec<GroupId>> = LPooled::take();
         for g in self.ordered_groups() {
             let Target::Cluster(set) = &g.target else { continue };
-            let pub_map = g.published.read();
+            let pub_map = &g.published;
             if pub_map.is_empty() {
                 continue;
             }
@@ -620,7 +613,7 @@ impl Core {
     pub(super) fn has_cluster_group_sharing(&self, exp_set: &MemberSet) -> bool {
         self.groups.values().any(|g| {
             matches!(&g.target, Target::Cluster(set) if set.shares_member(exp_set))
-                && !g.published.read().is_empty()
+                && !g.published.is_empty()
         })
     }
 
@@ -743,7 +736,7 @@ impl Core {
                 let still_has = self
                     .groups
                     .get(&p.from_group)
-                    .is_some_and(|g| !g.published.read().is_empty());
+                    .is_some_and(|g| !g.published.is_empty());
                 if still_has {
                     self.launch_reclaim_probe_for(
                         now,
@@ -977,7 +970,7 @@ impl Core {
         }
         let mut keys: LPooled<Vec<(PubKey, u64, ToWrite)>> = LPooled::take();
         if let Some(g) = self.groups.get(&from_group) {
-            for (key, (seq, msg)) in g.published.read().iter() {
+            for (key, (seq, msg)) in g.published.iter() {
                 if Path::is_parent(prefix, &key.path)
                     && !skip_prefix.is_some_and(|sp| Path::is_parent(sp, &key.path))
                 {
@@ -1090,7 +1083,7 @@ impl Core {
             self.sync_paths_errors(dirty.drain(..), out);
         }
         self.launch_waves_by_target(now, by_target, 0, &[], out);
-        if self.groups.get(&from_group).is_some_and(|g| !g.published.read().is_empty()) {
+        if self.groups.get(&from_group).is_some_and(|g| !g.published.is_empty()) {
             from_group
         } else {
             last_group
@@ -1218,7 +1211,7 @@ impl Core {
         }
         let mut keys: LPooled<Vec<(PubKey, u64, ToWrite)>> = LPooled::take();
         if let Some(g) = self.groups.get(&from_group) {
-            for (key, (seq, msg)) in g.published.read().iter() {
+            for (key, (seq, msg)) in g.published.iter() {
                 if Path::is_parent(prefix, &key.path) {
                     keys.push((key.clone(), *seq, msg.clone()));
                 }
@@ -1323,7 +1316,7 @@ impl Core {
         let has_non_root_default =
             self.default_set.iter().any(|&m| &**self.member_mount(m) != "/");
         if let Some(g) = self.groups.get(&from_group) {
-            for (key, (seq, msg)) in g.published.read().iter() {
+            for (key, (seq, msg)) in g.published.iter() {
                 let matches = if &**prefix == "/" && has_non_root_default {
                     self.referral_prefix_matches_path(prefix, &key.path)
                 } else {
@@ -1541,7 +1534,7 @@ impl Core {
                     && skip_reclaim_group != Some(g.id)
                     && !self.has_active_reclaim_probe(g.id, &r.path, pt, Some(referrer))
                     && !set.contains(&referrer)
-                    && !g.published.read().is_empty()
+                    && !g.published.is_empty()
                     && (if all_agree {
                         set.iter().all(|m| parent_members.contains(m))
                     } else {
@@ -1602,7 +1595,7 @@ impl Core {
                 {
                     continue;
                 }
-                let pub_map = g.published.read();
+                let pub_map = &g.published;
                 if pub_map.is_empty() {
                     continue;
                 }
@@ -1692,7 +1685,7 @@ impl Core {
             if let Target::Cluster(set) = &g.target
                 && *set != *new_set
                 && set.shares_member(new_set)
-                && !g.published.read().is_empty()
+                && !g.published.is_empty()
             {
                 matching.push((g.id, set.clone()));
             }
@@ -1764,7 +1757,7 @@ impl Core {
             let mut shrink_items: LPooled<Vec<WaveItem>> = LPooled::take();
             let mut entries: LPooled<Vec<(PubKey, u64, ToWrite, u64)>> = LPooled::take();
             if let Some(g) = self.groups.get(&gid) {
-                for (key, (seq, msg)) in g.published.read().iter() {
+                for (key, (seq, msg)) in g.published.iter() {
                     if Path::is_parent(scope_path, &key.path)
                         && !self.any_live_referral_prefers_other_prefix(
                             now, &key.path, scope_path,
@@ -2070,7 +2063,7 @@ impl Core {
             MemberSet::from_slice(&outside_full)
         };
         let sample = self.groups.get(&from_group).and_then(|g| {
-            let map = g.published.read();
+            let map = &g.published;
             let mut router_fallback = None;
             let mut fallback = None;
             for (key, (seq, msg)) in map.iter() {
@@ -2266,7 +2259,7 @@ impl Core {
             {
                 continue;
             }
-            let pub_map = g.published.read();
+            let pub_map = &g.published;
             if pub_map.is_empty() {
                 continue;
             }
@@ -2527,38 +2520,29 @@ impl Core {
             return;
         }
 
-        let default_pub = self.groups[&self.default_group].published.clone();
+        let default_gid = self.default_group;
         let has_removed = old_set.iter().any(|m| !new_set.contains(m));
 
         // Normalize any Cluster(new_default) back into `default_group` so it follows
         // future config reloads.
         if let Some(old_gid) =
             self.target_to_group.remove(&Target::Cluster(new_set.clone()))
-            && let Some(old_g) = self.groups.remove(&old_gid)
+            && let Some(mut old_g) = self.groups.remove(&old_gid)
         {
             for &addr in new_set.iter() {
-                self.detach_group_from_member(addr, &old_g.published);
+                self.detach_group_from_member(addr, old_gid);
             }
             let mut moved: LPooled<Vec<(PubKey, u64, ToWrite)>> = LPooled::take();
-            for (k, (s, m)) in old_g.published.write().drain(..) {
+            for (k, (s, m)) in old_g.published.drain(..) {
                 moved.push((k, s, m));
             }
-            {
-                let mut def_map = default_pub.write();
-                for (k, s, m) in moved.drain(..) {
-                    if let Some(meta) = self.desired.get_mut(&k)
-                        && meta.group == old_gid
-                    {
-                        meta.group = self.default_group;
-                        def_map.insert(k, (s, m));
-                    }
-                }
-            }
-            for &addr in new_set.iter() {
-                if let Some(con) = self.members.get_mut(&addr)
-                    && matches!(con.state, ConnState::Republishing { .. })
+            let def_map = &mut self.groups.get_mut(&default_gid).unwrap().published;
+            for (k, s, m) in moved.drain(..) {
+                if let Some(meta) = self.desired.get_mut(&k)
+                    && meta.group == old_gid
                 {
-                    con.repub_sent_keys.insert_member_published(&con.published);
+                    meta.group = default_gid;
+                    def_map.insert(k, (s, m));
                 }
             }
         }
@@ -2567,12 +2551,9 @@ impl Core {
         // reprobe, and dirty error sync.
         let mut default_entries: LPooled<Vec<(PubKey, u64, ToWrite, u64)>> =
             LPooled::take();
-        {
-            let def_map = default_pub.read();
-            for (key, (seq, msg)) in def_map.iter() {
-                let hop_gen = self.desired.get(key).map(|m| m.hop_gen).unwrap_or(0);
-                default_entries.push((key.clone(), *seq, msg.clone(), hop_gen));
-            }
+        for (key, (seq, msg)) in self.groups[&default_gid].published.iter() {
+            let hop_gen = self.desired.get(key).map(|m| m.hop_gen).unwrap_or(0);
+            default_entries.push((key.clone(), *seq, msg.clone(), hop_gen));
         }
 
         if !self.migrating.is_empty() {
@@ -2589,8 +2570,8 @@ impl Core {
                     });
                     let empty = holders.is_empty();
                     for addr in joined.drain(..) {
-                        if let Some(con) = self.members.get(&addr) {
-                            con.published.write().holding.swap_remove(key);
+                        if let Some(con) = self.members.get_mut(&addr) {
+                            con.holding.swap_remove(key);
                         }
                     }
                     if empty {
@@ -2603,7 +2584,7 @@ impl Core {
         let mut removed_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
         for &m in old_set.iter() {
             if !new_set.contains(&m) {
-                self.detach_group_from_member(m, &default_pub);
+                self.detach_group_from_member(m, default_gid);
                 if let Some(con) = self.members.get_mut(&m) {
                     for (key, seq, _, _) in default_entries.iter() {
                         con.refused.remove(key);
@@ -2618,7 +2599,7 @@ impl Core {
             if !old_set.contains(&m) {
                 let existed = self.members.contains_key(&m);
                 if existed {
-                    self.attach_group_to_member(m, &default_pub);
+                    self.attach_group_to_member(m, default_gid);
                     if !has_removed && !default_entries.is_empty() {
                         existing_added.push(m);
                     }
@@ -3052,10 +3033,8 @@ impl Core {
         };
         let sample_key = item.key;
         let finish_key = sample_key.clone();
-        let still_exists = self
-            .groups
-            .get(&rc.from_group)
-            .is_some_and(|g| !g.published.read().is_empty());
+        let still_exists =
+            self.groups.get(&rc.from_group).is_some_and(|g| !g.published.is_empty());
 
         let unpublish_stray = |this: &mut Self,
                                accepted: &mut LPooled<Vec<SocketAddr>>,
@@ -3104,7 +3083,7 @@ impl Core {
                 match &g.target {
                     Target::Cluster(set)
                         if set.shares_member(&rc.origin_set)
-                            && !g.published.read().is_empty() =>
+                            && !g.published.is_empty() =>
                     {
                         Some(gid)
                     }
@@ -3132,11 +3111,7 @@ impl Core {
                     {
                         continue;
                     }
-                    if g.published
-                        .read()
-                        .keys()
-                        .any(|k| Path::is_parent(&rc.prefix, &k.path))
-                    {
+                    if g.published.keys().any(|k| Path::is_parent(&rc.prefix, &k.path)) {
                         other_gids.push(g.id);
                     }
                 }
@@ -3300,7 +3275,7 @@ impl Core {
                     let advances = self.groups.get(&cur_from_group).is_some_and(|g| {
                         let cur_set = self.target_members(&g.target);
                         let mut resolved: LPooled<Vec<SocketAddr>> = LPooled::take();
-                        g.published.read().keys().any(|k| {
+                        g.published.keys().any(|k| {
                             if !Path::is_parent(&rc.prefix, &k.path) {
                                 return false;
                             }
@@ -3468,7 +3443,7 @@ impl Core {
             {
                 let next_sample = self.groups.get(&cur_from_group).and_then(|g| {
                     let from_set = self.target_members(&g.target);
-                    g.published.read().iter().find_map(|(k, (seq, msg))| {
+                    g.published.iter().find_map(|(k, (seq, msg))| {
                         if self.referral_prefix_matches_path(&reprobe_prefix, &k.path)
                             && probe_members.iter().any(|&m| {
                                 self.member_live_referral(now, m, &sample.path).is_some()

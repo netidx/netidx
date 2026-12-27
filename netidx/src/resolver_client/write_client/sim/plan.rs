@@ -173,16 +173,11 @@ impl SimPlanRunner {
                 if c.phase == ConnPhase::Connecting {
                     actions.push((0, id));
                 }
-                if matches!(
-                    c.to_server.front(),
-                    Some(ToServerMsg::RepublishPending { .. })
-                ) {
+                if c.phase == ConnPhase::Open && !c.to_server.is_empty() {
                     actions.push((1, id));
-                } else if c.phase == ConnPhase::Open && !c.to_server.is_empty() {
-                    actions.push((2, id));
                 }
                 if !c.to_client.is_empty() {
-                    actions.push((3, id));
+                    actions.push((2, id));
                 }
             }
             if actions.is_empty() {
@@ -195,9 +190,6 @@ impl SimPlanRunner {
                     self.world.step_connect(id);
                 }
                 1 => {
-                    self.world.step_read_republish_handle(id);
-                }
-                2 => {
                     self.world.step_deliver_to_server(id);
                 }
                 _ => {
@@ -610,10 +602,10 @@ fn core_fork_does_not_share_published_maps() {
     b2.push(ToWrite::Publish(Path::from("/b")));
     forked.step(now, Input::Send { req: ReqId::new(), batch: b2 }, &mut out);
 
-    assert_eq!(core.groups[&core.default_group].published.read().len(), 1);
-    assert_eq!(forked.groups[&forked.default_group].published.read().len(), 2);
-    assert_eq!(core.members[&r0].published.read().groups[0].read().len(), 1);
-    assert_eq!(forked.members[&r0].published.read().groups[0].read().len(), 2);
+    assert_eq!(core.groups[&core.default_group].published.len(), 1);
+    assert_eq!(forked.groups[&forked.default_group].published.len(), 2);
+    assert_eq!(core.groups[&core.members[&r0].groups[0]].published.len(), 1);
+    assert_eq!(forked.groups[&forked.members[&r0].groups[0]].published.len(), 2);
 }
 
 fn run_seed(seed: u64, trace: bool) -> Result<()> {

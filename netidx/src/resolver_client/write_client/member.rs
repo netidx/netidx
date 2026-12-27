@@ -31,6 +31,7 @@ impl Core {
     }
 
     pub(super) fn schedule_member_retry(&mut self, now: Instant, addr: SocketAddr) {
+        let has_published = !self.member_published_is_empty(addr);
         let Some(con) = self.members.get_mut(&addr) else { return };
         if con.retry_attempts < 2 {
             con.retry_attempts += 1;
@@ -38,7 +39,7 @@ impl Core {
             con.retry_at = Some(now + Duration::from_secs(wait).min(MAX_RETRY_BACKOFF));
         } else if con.pending_clear || !con.pending_unpublish.is_empty() {
             con.retry_at = Some(now + RETRY_DELAY);
-        } else if !member_published_is_empty(&con.published) {
+        } else if has_published {
             con.retry_at = Some(now + MAX_RETRY_BACKOFF);
         } else {
             con.retry_attempts = 0;
@@ -168,17 +169,23 @@ impl Core {
         now: Instant,
         addr: SocketAddr,
         auth: Auth,
-        published: MemberPublishedHandle,
+        groups: Vec<GroupId>,
+        holding: PublishedMap,
         connect_now: bool,
         out: &mut Vec<Output>,
     ) {
-        let should_open = connect_now && !member_published_is_empty(&published);
+        let has_published = !holding.is_empty()
+            || groups
+                .iter()
+                .any(|gid| self.groups.get(gid).is_some_and(|g| !g.published.is_empty()));
+        let should_open = connect_now && has_published;
         self.members.insert(
             addr,
             MemberCon {
                 auth,
                 mount: None,
-                published,
+                groups,
+                holding,
                 state: ConnState::Idle,
                 pending_clear: true,
                 pending_unpublish: BTreeMap::new(),
@@ -219,7 +226,7 @@ impl Core {
     ) -> &mut MemberCon {
         if !self.members.contains_key(&addr) {
             let auth = self.known_auth.get(&addr).cloned().unwrap_or(Auth::Anonymous);
-            let mut mp = MemberPublished::default();
+            let mut groups = Vec::new();
             for g in self.ordered_groups() {
                 let in_group = match &g.target {
                     Target::Default => self.default_set.contains(&addr),
@@ -227,11 +234,18 @@ impl Core {
                     Target::Stranded => false,
                 };
                 if in_group {
-                    mp.groups.push(g.published.clone());
+                    groups.push(g.id);
                 }
             }
-            let published = Arc::new(RwLock::new(mp));
-            self.spawn_member_con(now, addr, auth, published, connect_now, out);
+            self.spawn_member_con(
+                now,
+                addr,
+                auth,
+                groups,
+                PublishedMap::default(),
+                connect_now,
+                out,
+            );
         }
         self.members.get_mut(&addr).unwrap()
     }
@@ -257,25 +271,12 @@ impl Core {
         }
         old.sent_keys.merge(old.repub_sent_keys);
         let old_sent_keys = old.sent_keys;
-        let published = old.published;
-        let connect_now = !member_published_is_empty(&published);
-        self.spawn_member_con(now, addr, new_auth, published, connect_now, out);
+        self.spawn_member_con(now, addr, new_auth, old.groups, old.holding, true, out);
         if let Some(con) = self.members.get_mut(&addr) {
             con.sent_keys = old_sent_keys;
         }
         for (op, is_wave) in abandoned.drain(..) {
             self.handle_batch_reply(now, addr, op, is_wave, Err(()), out);
-        }
-    }
-
-    pub(super) fn note_repub_key(&mut self, gid: GroupId, key: &PubKey) {
-        let members = self.target_members(&self.groups[&gid].target);
-        for &m in members.iter() {
-            if let Some(con) = self.members.get_mut(&m)
-                && matches!(con.state, ConnState::Republishing { .. })
-            {
-                con.repub_sent_keys.insert(key.clone());
-            }
         }
     }
 
@@ -403,7 +404,7 @@ impl Core {
     pub(super) fn sync_member_paths(&mut self, addr: SocketAddr, out: &mut Vec<Output>) {
         let mut paths: LPooled<Vec<Path>> = LPooled::take();
         if let Some(con) = self.members.get(&addr) {
-            for key in con.published.read().holding.keys() {
+            for key in con.holding.keys() {
                 paths.push(key.path.clone());
             }
         }
@@ -414,7 +415,7 @@ impl Core {
                 Target::Stranded => false,
             };
             if in_target {
-                for key in g.published.read().keys() {
+                for key in g.published.keys() {
                     paths.push(key.path.clone());
                 }
             }
@@ -462,7 +463,7 @@ impl Core {
             if let Target::Cluster(set) = &g.target
                 && set.contains(&addr)
                 && g.retry_at.is_none()
-                && !g.published.read().is_empty()
+                && !g.published.is_empty()
                 && self.target_all_failed(&g.target)
             {
                 gids.push(g.id);
@@ -505,7 +506,7 @@ impl Core {
         for key in self.migrating.keys() {
             if let Some(meta) = self.desired.get(key)
                 && gids.contains(&meta.group)
-                && let Some((seq, _)) = self.groups[&meta.group].published.read().get(key)
+                && let Some((seq, _)) = self.groups[&meta.group].published.get(key)
             {
                 keys.push((key.clone(), *seq));
             }
@@ -523,7 +524,7 @@ impl Core {
             if g.id == self.default_group || g.id == self.stranded_group {
                 continue;
             }
-            if !g.published.read().is_empty() {
+            if !g.published.is_empty() {
                 continue;
             }
             let in_wave = self.waves.values().any(|w| {
@@ -539,7 +540,7 @@ impl Core {
                 self.target_to_group.remove(&g.target);
                 let members = self.target_members(&g.target);
                 for &addr in members.iter() {
-                    self.detach_group_from_member(addr, &g.published);
+                    self.detach_group_from_member(addr, gid);
                 }
             }
         }
@@ -561,7 +562,7 @@ impl Core {
             if self.default_set.contains(&addr) || con.in_flight > 0 {
                 continue;
             }
-            if !member_published_is_empty(&con.published) {
+            if !self.member_published_is_empty(addr) {
                 continue;
             }
             if con.pending_cleanup_since.is_some() {
@@ -851,6 +852,7 @@ impl Core {
         if !matches!(con.unavailable, Some(Unavailable::Pending)) {
             self.clear_all_member_referrals(now, addr, out);
         }
+        let pub_empty = self.member_published_is_empty(addr);
         let Some(con) = self.members.get_mut(&addr) else { return };
         let mut prefix = RAWTOWRITEPOOL.take();
         let has_pending_clear = con.pending_clear;
@@ -861,12 +863,10 @@ impl Core {
             prefix.push(msg.clone());
         }
         let n_retry = prefix.len();
-        let pub_empty = member_published_is_empty(&con.published);
         if n_retry == 0 && pub_empty {
             if con.degraded {
                 prefix.push(ToWrite::Clear);
                 let op = WaveId::new();
-                let published = con.published.clone();
                 con.repub_sent_keys.clear();
                 con.state = ConnState::Republishing {
                     con: con_id,
@@ -875,7 +875,12 @@ impl Core {
                     n_prefix: 1,
                     sent_clear: true,
                 };
-                out.push(Output::Republish { con: con_id, op, prefix, published });
+                out.push(Output::Republish {
+                    con: con_id,
+                    op,
+                    prefix,
+                    entries: REPUBLISH_ENTRIES.take(),
+                });
             } else {
                 info!("connected to resolver {:?} for write", addr);
                 con.state = ConnState::Ready(con_id);
@@ -890,9 +895,12 @@ impl Core {
             return;
         }
         let op = WaveId::new();
-        let published = con.published.clone();
+        let entries = self.collect_member_republish(addr);
+        let con = self.members.get_mut(&addr).unwrap();
         con.repub_sent_keys.clear();
-        con.repub_sent_keys.insert_member_published(&published);
+        for (key, _, _) in entries.iter() {
+            con.repub_sent_keys.insert(key.clone());
+        }
         con.state = ConnState::Republishing {
             con: con_id,
             op,
@@ -900,7 +908,7 @@ impl Core {
             n_prefix: n_retry,
             sent_clear: has_pending_clear,
         };
-        out.push(Output::Republish { con: con_id, op, prefix, published });
+        out.push(Output::Republish { con: con_id, op, prefix, entries });
     }
 
     pub(super) fn handle_republish_replies(
@@ -1152,7 +1160,7 @@ impl Core {
                 let held_keys: LPooled<Vec<PubKey>> = self
                     .members
                     .get(&addr)
-                    .map(|c| c.published.read().holding.keys().cloned().collect())
+                    .map(|c| c.holding.keys().cloned().collect())
                     .unwrap_or_else(LPooled::take);
                 for k in held_keys.iter() {
                     if !has_later_pub(self, clear_idx, k)
@@ -1242,9 +1250,10 @@ impl Core {
         }
 
         self.handle_batch_reply(now, addr, queued.op, queued.is_wave, Ok(replies), out);
+        let pub_empty = self.member_published_is_empty(addr);
         if let Some(con) = self.members.get_mut(&addr)
             && con.in_flight_op.is_none()
-            && member_published_is_empty(&con.published)
+            && pub_empty
             && !con.degraded
             && !con.pending_clear
             && con.pending_unpublish.is_empty()
@@ -1278,12 +1287,13 @@ impl Core {
         };
         match prev_state {
             ConnState::Opening(_) | ConnState::Republishing { .. } => {
+                let pub_empty = self.member_published_is_empty(addr);
                 if let Some(con) = self.members.get_mut(&addr) {
                     if matches!(prev_state, ConnState::Republishing { .. }) {
                         let repub =
                             mem::replace(&mut con.repub_sent_keys, SentKeys::Empty);
                         con.sent_keys.merge(repub);
-                        if member_published_is_empty(&con.published)
+                        if pub_empty
                             && con.has_possible_publish()
                             && !con.pending_clear
                             && con.pending_unpublish.is_empty()
@@ -1495,8 +1505,7 @@ impl Core {
                         self.groups.get_mut(&gid).unwrap().retry_at = None;
                         let mut entries: LPooled<Vec<(PubKey, u64, ToWrite)>> =
                             LPooled::take();
-                        for (key, (seq, msg)) in self.groups[&gid].published.read().iter()
-                        {
+                        for (key, (seq, msg)) in self.groups[&gid].published.iter() {
                             entries.push((key.clone(), *seq, msg.clone()));
                         }
                         for (key, seq, msg) in entries.drain(..) {
@@ -1534,8 +1543,7 @@ impl Core {
                         }
                         let mut entries: LPooled<Vec<(PubKey, u64, ToWrite)>> =
                             LPooled::take();
-                        for (key, (seq, msg)) in self.groups[&gid].published.read().iter()
-                        {
+                        for (key, (seq, msg)) in self.groups[&gid].published.iter() {
                             entries.push((key.clone(), *seq, msg.clone()));
                         }
                         for (key, seq, msg) in entries.drain(..) {
@@ -1563,7 +1571,7 @@ impl Core {
                                 },
                             );
                         }
-                        let still_has = !self.groups[&gid].published.read().is_empty();
+                        let still_has = !self.groups[&gid].published.is_empty();
                         if still_has {
                             let mut prefixes: LPooled<Vec<Path>> = LPooled::take();
                             for (p, r) in self.router.live_entries(now) {

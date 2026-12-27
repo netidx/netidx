@@ -611,12 +611,7 @@ impl Core {
         if self.migrating.get(key).is_some_and(|holders| {
             holders.iter().any(|m| {
                 member_live(m)
-                    && self.members[m]
-                        .published
-                        .read()
-                        .holding
-                        .get(key)
-                        .is_some_and(|(s, _)| *s >= seq)
+                    && self.members[m].holding.get(key).is_some_and(|(s, _)| *s >= seq)
             })
         }) {
             return true;
@@ -680,7 +675,7 @@ impl Core {
         for gid in check_groups.drain(..) {
             let all_failed = self.groups.get(&gid).is_some_and(|g| {
                 matches!(g.target, Target::Cluster(_))
-                    && !g.published.read().is_empty()
+                    && !g.published.is_empty()
                     && self.target_all_failed(&g.target)
             });
             if all_failed {
@@ -1302,11 +1297,11 @@ impl Core {
         self.pending_shrinks.clear();
         self.pending_reclaim_probes.clear();
         for g in self.groups.values_mut() {
-            g.published.write().clear();
+            g.published.clear();
             g.clear_retry();
         }
         for con in self.members.values_mut() {
-            con.published.write().holding.clear();
+            con.holding.clear();
             con.refused.clear();
         }
     }
@@ -1328,7 +1323,7 @@ impl Core {
         }
         for g in self.ordered_groups() {
             if let Target::Cluster(set) = &g.target
-                && !g.published.read().is_empty()
+                && !g.published.is_empty()
                 && !targets.contains(&g.target)
             {
                 targets.push(g.target.clone());
@@ -1342,7 +1337,7 @@ impl Core {
             if covered.contains(&m) {
                 continue;
             }
-            let needs_clear = !member_published_is_empty(&con.published)
+            let needs_clear = !self.member_published_is_empty(m)
                 || con.degraded
                 || con.pending_clear
                 || !con.pending_unpublish.is_empty()
@@ -1502,12 +1497,10 @@ impl Core {
                         self.desired
                             .insert(key.clone(), DesiredMeta { group: gid, hop_gen });
                         self.groups
-                            .get(&gid)
+                            .get_mut(&gid)
                             .unwrap()
                             .published
-                            .write()
                             .insert(key.clone(), (seq, msg.clone()));
-                        self.note_repub_key(gid, &key);
                     }
                     dirty.push(key.path.clone());
                     by_target.entry(target).or_insert_with(LPooled::take).push(
@@ -1530,7 +1523,11 @@ impl Core {
                         if last_is_pub && let Some(meta) = self.desired.remove(&key) {
                             let old_members =
                                 self.target_members(&self.groups[&meta.group].target);
-                            self.groups[&meta.group].published.write().swap_remove(&key);
+                            self.groups
+                                .get_mut(&meta.group)
+                                .unwrap()
+                                .published
+                                .swap_remove(&key);
                             for &m in old_members.iter() {
                                 if let Some(con) = self.members.get_mut(&m) {
                                     con.refused.remove(&key);
@@ -1552,7 +1549,11 @@ impl Core {
                     match removed {
                         Some(meta) => {
                             let old_target = self.groups[&meta.group].target.clone();
-                            self.groups[&meta.group].published.write().swap_remove(&key);
+                            self.groups
+                                .get_mut(&meta.group)
+                                .unwrap()
+                                .published
+                                .swap_remove(&key);
                             for &m in self.target_members(&old_target).iter() {
                                 if let Some(con) = self.members.get_mut(&m) {
                                     con.refused.remove(&key);
@@ -1562,7 +1563,7 @@ impl Core {
                             if let Some(holders) = held.as_ref() {
                                 for &m in holders.iter() {
                                     if let Some(con) = self.members.get_mut(&m) {
-                                        con.published.write().holding.swap_remove(&key);
+                                        con.holding.swap_remove(&key);
                                         con.refused.remove(&key);
                                     }
                                 }

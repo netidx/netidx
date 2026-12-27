@@ -327,10 +327,6 @@ enum CanonicalToServerMsg {
         op: usize,
         batch: Vec<(u64, ToWrite)>,
     },
-    RepublishPending {
-        op: usize,
-        prefix: Vec<ToWrite>,
-    },
     RepublishSent {
         op: usize,
         prefix: Vec<ToWrite>,
@@ -374,7 +370,6 @@ struct CanonicalConn {
     phase: ConnPhase,
     to_server: Vec<CanonicalToServerMsg>,
     to_client: Vec<CanonicalToClientMsg>,
-    repub_observed: BTreeSet<PubKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -560,21 +555,12 @@ impl SimWorld {
                 member_ops,
             } = core;
 
-            // 3a. GroupId ranks: target_to_group in Target order, plus pointer map for Published.
+            // 3a. GroupId ranks: target_to_group in Target order.
             let mut group_ranks: HashMap<GroupId, usize> =
                 HashMap::with_capacity(groups.len());
-            let mut pub_ptr_to_group_rank: HashMap<
-                *const RwLock<
-                    IndexMap<PubKey, (u64, ToWrite), BuildHasherDefault<AHasher>>,
-                >,
-                usize,
-            > = HashMap::with_capacity(groups.len());
             for (_t, &gid) in target_to_group.iter() {
                 let r = group_ranks.len();
                 group_ranks.insert(gid, r);
-                if let Some(g) = groups.get(&gid) {
-                    pub_ptr_to_group_rank.insert(Arc::as_ptr(&g.published), r);
-                }
             }
             for &gid in [*default_group, *stranded_group].iter() {
                 let next = group_ranks.len();
@@ -604,7 +590,7 @@ impl SimWorld {
             };
 
             for g in groups.values() {
-                for &(seq, _) in g.published.read().values() {
+                for &(seq, _) in g.published.values() {
                     add_seq(seq);
                 }
             }
@@ -625,7 +611,7 @@ impl SimWorld {
                 }
             }
             for m in members.values() {
-                for &(seq, _) in m.published.read().holding.values() {
+                for &(seq, _) in m.holding.values() {
                     add_seq(seq);
                 }
                 for q in m.queued.iter() {
@@ -685,7 +671,6 @@ impl SimWorld {
                                 add_seq(seq);
                             }
                         }
-                        ToServerMsg::RepublishPending { .. } => (),
                     }
                 }
                 for m in c.to_client.iter() {
@@ -735,7 +720,6 @@ impl SimWorld {
                 for m in c.to_server.iter() {
                     match m {
                         ToServerMsg::Batch { op, .. }
-                        | ToServerMsg::RepublishPending { op, .. }
                         | ToServerMsg::RepublishSent { op, .. } => reg_wave(*op),
                     }
                 }
@@ -814,7 +798,6 @@ impl SimWorld {
                     let TargetGroup { id, target, published, retry_at, retry_backoff } =
                         &groups[gid];
                     let pub_vec = published
-                        .read()
                         .iter()
                         .map(|(k, (seq, msg))| {
                             (k.clone(), norm_seq(&seq_ranks, *seq), msg.clone())
@@ -904,7 +887,8 @@ impl SimWorld {
                     let MemberCon {
                         auth,
                         mount,
-                        published,
+                        groups,
+                        holding,
                         state,
                         pending_clear,
                         pending_unpublish,
@@ -928,20 +912,14 @@ impl SimWorld {
                         repub_sent_keys,
                         pending_cleanup_since,
                     } = mc;
-                    let mp = published.read();
-                    let published_groups: Vec<usize> = mp
-                        .groups
-                        .iter()
-                        .map(|g| pub_ptr_to_group_rank[&Arc::as_ptr(g)])
-                        .collect();
-                    let holding: Vec<(PubKey, u64, ToWrite)> = mp
-                        .holding
+                    let published_groups: Vec<usize> =
+                        groups.iter().map(|gid| group_ranks[gid]).collect();
+                    let holding: Vec<(PubKey, u64, ToWrite)> = holding
                         .iter()
                         .map(|(k, (s, m))| {
                             (k.clone(), norm_seq(&seq_ranks, *s), m.clone())
                         })
                         .collect();
-                    drop(mp);
                     let canon_state = match *state {
                         ConnState::Idle => CanonicalConnState::Idle,
                         ConnState::Opening(c) => {
@@ -1403,15 +1381,8 @@ impl SimWorld {
         let canon_conns: Vec<CanonicalConn> = con_order
             .into_iter()
             .map(|(_, _, cid)| {
-                let SimConn {
-                    con,
-                    writer,
-                    server,
-                    phase,
-                    to_server,
-                    to_client,
-                    repub_observed,
-                } = &conns[&cid];
+                let SimConn { con, writer, server, phase, to_server, to_client } =
+                    &conns[&cid];
                 let w_ranks = &writer_wave_ranks[*writer];
                 let s_ranks = &writer_seq_ranks[*writer];
                 let gen_ranks = &srv_gen_ranks[server];
@@ -1425,12 +1396,6 @@ impl SimWorld {
                                 .map(|(s, msg)| (norm_seq(s_ranks, *s), msg.clone()))
                                 .collect(),
                         },
-                        ToServerMsg::RepublishPending { op, prefix } => {
-                            CanonicalToServerMsg::RepublishPending {
-                                op: w_ranks[op],
-                                prefix: prefix.clone(),
-                            }
-                        }
                         ToServerMsg::RepublishSent { op, prefix, entries } => {
                             CanonicalToServerMsg::RepublishSent {
                                 op: w_ranks[op],
@@ -1512,7 +1477,6 @@ impl SimWorld {
                     phase: phase.clone(),
                     to_server: c_to_srv,
                     to_client: c_to_cli,
-                    repub_observed: repub_observed.clone(),
                 }
             })
             .collect();
@@ -1614,7 +1578,6 @@ struct ConnKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum BfsAction {
     Connect(ConnKey),
-    ReadRepublishHandle(ConnKey),
     DeliverToServer(ConnKey),
     DeliverToClient(ConnKey),
     Cmd(usize),
@@ -1790,18 +1753,8 @@ impl Model for BfsModel {
             if c.phase == ConnPhase::Connecting {
                 actions.push(BfsAction::Connect(key));
             }
-            if c.phase == ConnPhase::Open {
-                match c.to_server.front() {
-                    Some(ToServerMsg::RepublishPending { .. }) => {
-                        actions.push(BfsAction::ReadRepublishHandle(key));
-                    }
-                    Some(
-                        ToServerMsg::Batch { .. } | ToServerMsg::RepublishSent { .. },
-                    ) => {
-                        actions.push(BfsAction::DeliverToServer(key));
-                    }
-                    None => (),
-                }
+            if c.phase == ConnPhase::Open && !c.to_server.is_empty() {
+                actions.push(BfsAction::DeliverToServer(key));
             }
             if !c.to_client.is_empty() {
                 actions.push(BfsAction::DeliverToClient(key));
@@ -1914,12 +1867,6 @@ impl Model for BfsModel {
             BfsAction::Connect(key) => {
                 let cid = resolve_conn_key(&next.world, key)?;
                 if !next.world.step_connect(cid) {
-                    return None;
-                }
-            }
-            BfsAction::ReadRepublishHandle(key) => {
-                let cid = resolve_conn_key(&next.world, key)?;
-                if !next.world.step_read_republish_handle(cid) {
                     return None;
                 }
             }

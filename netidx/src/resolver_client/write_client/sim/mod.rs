@@ -101,17 +101,14 @@ fn clone_key_flight(src: &KeyFlight) -> KeyFlight {
 
 impl Core {
     pub(super) fn fork(&self) -> Self {
-        let mut ptr_map: AHashMap<usize, Published> = AHashMap::default();
         let mut groups: AHashMap<GroupId, TargetGroup> = AHashMap::default();
         for (&gid, g) in self.groups.iter() {
-            let new_pub: Published = Arc::new(RwLock::new(g.published.read().clone()));
-            ptr_map.insert(Arc::as_ptr(&g.published) as usize, new_pub.clone());
             groups.insert(
                 gid,
                 TargetGroup {
                     id: g.id,
                     target: g.target.clone(),
-                    published: new_pub,
+                    published: g.published.clone(),
                     retry_at: g.retry_at,
                     retry_backoff: g.retry_backoff,
                 },
@@ -119,24 +116,13 @@ impl Core {
         }
         let mut members: BTreeMap<SocketAddr, MemberCon> = BTreeMap::new();
         for (&addr, con) in self.members.iter() {
-            let new_mp = {
-                let old = con.published.read();
-                let mut new_groups = Vec::with_capacity(old.groups.len());
-                for gp in old.groups.iter() {
-                    let mapped = ptr_map
-                        .get(&(Arc::as_ptr(gp) as usize))
-                        .cloned()
-                        .unwrap_or_else(|| Arc::new(RwLock::new(gp.read().clone())));
-                    new_groups.push(mapped);
-                }
-                MemberPublished { groups: new_groups, holding: old.holding.clone() }
-            };
             members.insert(
                 addr,
                 MemberCon {
                     auth: con.auth.clone(),
                     mount: con.mount.clone(),
-                    published: Arc::new(RwLock::new(new_mp)),
+                    groups: con.groups.clone(),
+                    holding: con.holding.clone(),
                     state: con.state,
                     pending_clear: con.pending_clear,
                     pending_unpublish: con.pending_unpublish.clone(),
@@ -295,12 +281,7 @@ pub(super) enum ToServerMsg {
         op: WaveId,
         batch: Vec<(u64, ToWrite)>,
     },
-    /// Emitted by `Output::Republish`; reading `MemberPublishedHandle` is its own step.
-    RepublishPending {
-        op: WaveId,
-        prefix: Vec<ToWrite>,
-    },
-    /// Snapshot created when the handle is read; ready for delivery to `SimServer`.
+    /// Republish snapshot emitted by `Output::Republish`, ready for delivery to `SimServer`.
     RepublishSent {
         op: WaveId,
         prefix: Vec<ToWrite>,
@@ -344,7 +325,6 @@ pub(super) struct SimConn {
     pub(super) phase: ConnPhase,
     pub(super) to_server: VecDeque<ToServerMsg>,
     pub(super) to_client: VecDeque<ToClientMsg>,
-    pub(super) repub_observed: BTreeSet<PubKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -534,7 +514,6 @@ impl SimWorld {
                             phase: ConnPhase::Connecting,
                             to_server: VecDeque::new(),
                             to_client: VecDeque::new(),
-                            repub_observed: BTreeSet::new(),
                         },
                     );
                 }
@@ -561,30 +540,24 @@ impl SimWorld {
                         }
                     }
                 }
-                Output::Republish { con, op, prefix, published } => {
+                Output::Republish { con, op, prefix, entries } => {
                     let prefix_vec: Vec<ToWrite> = prefix.iter().cloned().collect();
+                    let entries_vec: Vec<(PubKey, u64, ToWrite)> =
+                        entries.iter().cloned().collect();
                     if let Some(c) = self.conns.get_mut(&con) {
                         let srv = c.server;
                         let w = &mut self.writers[w_idx];
-                        let mp = published.read();
-                        for key in mp.holding.keys() {
+                        for (key, _, _) in &entries_vec {
                             w.may_have_published
                                 .entry(srv)
                                 .or_default()
                                 .insert(key.clone(), None);
                         }
-                        for g in mp.groups.iter() {
-                            for key in g.read().keys() {
-                                w.may_have_published
-                                    .entry(srv)
-                                    .or_default()
-                                    .insert(key.clone(), None);
-                            }
-                        }
                         if c.phase == ConnPhase::Open {
-                            c.to_server.push_back(ToServerMsg::RepublishPending {
+                            c.to_server.push_back(ToServerMsg::RepublishSent {
                                 op,
                                 prefix: prefix_vec,
+                                entries: entries_vec,
                             });
                         }
                     }
@@ -612,24 +585,6 @@ impl SimWorld {
                         } else {
                             w.reported.insert(ev.path, ev.errors);
                         }
-                    }
-                }
-            }
-        }
-        // Track any keys present in `con.published` while a republish is active so
-        // if that connection drops, `may_have_published` reflects what the driver
-        // task could asynchronously have read from `MemberPublishedHandle`.
-        for con in self.writers[w_idx].core.members.values() {
-            if let ConnState::Republishing { con: con_id, .. } = con.state
-                && let Some(c) = self.conns.get_mut(&con_id)
-            {
-                let mp = con.published.read();
-                for k in mp.holding.keys() {
-                    c.repub_observed.insert(k.clone());
-                }
-                for g in mp.groups.iter() {
-                    for k in g.read().keys() {
-                        c.repub_observed.insert(k.clone());
                     }
                 }
             }
@@ -1052,57 +1007,12 @@ impl SimWorld {
         true
     }
 
-    /// Snapshot `MemberPublishedHandle` for a pending `Output::Republish`.
-    pub(super) fn step_read_republish_handle(&mut self, con_id: ConId) -> bool {
-        let Some((w_idx, srv_addr)) = self.conns.get(&con_id).and_then(|c| {
-            matches!(c.to_server.front(), Some(ToServerMsg::RepublishPending { .. }))
-                .then_some((c.writer, c.server))
-        }) else {
-            return false;
-        };
-        let Some(ToServerMsg::RepublishPending { op, prefix }) =
-            self.conns.get_mut(&con_id).unwrap().to_server.pop_front()
-        else {
-            unreachable!()
-        };
-        let mut entries = Vec::new();
-        if let Some(con) = self.writers[w_idx].core.members.get(&srv_addr) {
-            let mut groups: LPooled<Vec<Published>> = LPooled::take();
-            {
-                let mp = con.published.read();
-                groups.extend(mp.groups.iter().cloned());
-                for (key, (seq, msg)) in mp.holding.iter() {
-                    entries.push((key.clone(), *seq, msg.clone()));
-                }
-            }
-            for group in groups.iter() {
-                let published = group.read();
-                for (key, (seq, msg)) in published.iter() {
-                    entries.push((key.clone(), *seq, msg.clone()));
-                }
-            }
-        }
-        let w = &mut self.writers[w_idx];
-        for (key, _, _) in &entries {
-            w.may_have_published.entry(srv_addr).or_default().insert(key.clone(), None);
-        }
-        self.conns
-            .get_mut(&con_id)
-            .unwrap()
-            .to_server
-            .push_front(ToServerMsg::RepublishSent { op, prefix, entries });
-        true
-    }
-
     /// Deliver the next client->server message on `con_id` to `SimServer`.
     pub(super) fn step_deliver_to_server(&mut self, con_id: ConId) -> bool {
-        let ready = self.conns.get(&con_id).is_some_and(|c| {
-            c.phase == ConnPhase::Open
-                && matches!(
-                    c.to_server.front(),
-                    Some(ToServerMsg::Batch { .. } | ToServerMsg::RepublishSent { .. })
-                )
-        });
+        let ready = self
+            .conns
+            .get(&con_id)
+            .is_some_and(|c| c.phase == ConnPhase::Open && !c.to_server.is_empty());
         if !ready {
             return false;
         }
@@ -1201,7 +1111,6 @@ impl SimWorld {
                     }
                 }
             }
-            ToServerMsg::RepublishPending { .. } => unreachable!(),
         }
         true
     }
@@ -1387,23 +1296,6 @@ impl SimWorld {
                             .insert(key.clone(), status);
                     }
                 }
-                if !complete && let Some(c) = self.conns.get_mut(&con_id) {
-                    let now = self.now;
-                    let w = &mut self.writers[w_idx];
-                    for key in mem::take(&mut c.repub_observed) {
-                        let status = if w.publishes(&key.path, key.kind) {
-                            None
-                        } else {
-                            Some(now)
-                        };
-                        w.may_have_published
-                            .entry(srv_addr)
-                            .or_default()
-                            .insert(key, status);
-                    }
-                } else if let Some(c) = self.conns.get_mut(&con_id) {
-                    c.repub_observed.clear();
-                }
                 for (key, _, r) in replies.iter() {
                     if let FromWrite::Referral(ref_r) = r {
                         self.record_client_referral(
@@ -1445,29 +1337,7 @@ impl SimWorld {
                     self.output_trace
                         .push(format!("  <- w{w_idx}@{srv_addr} Lost({reason:?})"));
                 }
-                // If the connection drops mid-republish, `Core` cannot tell whether
-                // the driver task read the shared `MemberPublishedHandle` before or
-                // after keys were added to it, so those keys may have reached `srv_addr`.
-                let observed = self
-                    .conns
-                    .remove(&con_id)
-                    .map(|c| c.repub_observed)
-                    .unwrap_or_default();
-                if !observed.is_empty() {
-                    let now = self.now;
-                    let w = &mut self.writers[w_idx];
-                    for key in observed {
-                        let status = if w.publishes(&key.path, key.kind) {
-                            None
-                        } else {
-                            Some(now)
-                        };
-                        w.may_have_published
-                            .entry(srv_addr)
-                            .or_default()
-                            .insert(key, status);
-                    }
-                }
+                self.conns.remove(&con_id);
                 self.step_core(w_idx, Input::Lost { con: con_id, reason });
             }
         }
@@ -1658,7 +1528,7 @@ impl SimWorld {
                 // and cannot detect the cleared registration until its next heartbeat.
                 if con.unavailable.is_none()
                     && self.server_reachable(addr)
-                    && !member_published_is_empty(&con.published)
+                    && !w.core.member_published_is_empty(addr)
                     && !self.servers[&addr].publishers.contains_key(&w.write_addr)
                 {
                     return false;
@@ -1672,12 +1542,12 @@ impl SimWorld {
                         }
                         Target::Cluster(set) => {
                             set.iter().all(|a| !self.server_reachable(*a))
-                                && g.published.read().keys().all(|k| {
+                                && g.published.keys().all(|k| {
                                     let walk = self.walk_referrals(w_idx, &k.path);
                                     walk.cut_off || walk.cycle
                                 })
                         }
-                        Target::Stranded => g.published.read().keys().all(|k| {
+                        Target::Stranded => g.published.keys().all(|k| {
                             let walk = self.walk_referrals(w_idx, &k.path);
                             walk.cut_off || walk.cycle
                         }),
@@ -1717,13 +1587,11 @@ impl SimWorld {
             if c.phase == ConnPhase::Connecting {
                 actions.push((0, id));
             }
-            if matches!(c.to_server.front(), Some(ToServerMsg::RepublishPending { .. })) {
+            if c.phase == ConnPhase::Open && !c.to_server.is_empty() {
                 actions.push((1, id));
-            } else if c.phase == ConnPhase::Open && !c.to_server.is_empty() {
-                actions.push((2, id));
             }
             if !c.to_client.is_empty() {
-                actions.push((3, id));
+                actions.push((2, id));
             }
         }
         if !actions.is_empty() {
@@ -1732,8 +1600,7 @@ impl SimWorld {
             let (kind, id) = actions[idx];
             return match kind {
                 0 => self.step_connect(id),
-                1 => self.step_read_republish_handle(id),
-                2 => self.step_deliver_to_server(id),
+                1 => self.step_deliver_to_server(id),
                 _ => self.step_deliver_to_client(id),
             };
         }
@@ -1994,7 +1861,7 @@ impl SimWorld {
                                         c.state,
                                         c.unavailable,
                                         c.mount.clone(),
-                                        c.published.read().holding.contains_key(&vk),
+                                        c.holding.contains_key(&vk),
                                     )
                                 }),
                                 s.map(|s| {
@@ -2134,9 +2001,8 @@ impl SimWorld {
                     continue;
                 }
                 let con = &w.core.members[&addr];
-                let mp = con.published.read();
                 let holding: Vec<Path> =
-                    mp.holding.keys().map(|k| k.path.clone()).collect();
+                    con.holding.keys().map(|k| k.path.clone()).collect();
                 let group_paths: Vec<(Target, Vec<Path>)> = w
                     .core
                     .ordered_groups()
@@ -2144,7 +2010,7 @@ impl SimWorld {
                     .map(|g| {
                         (
                             g.target.clone(),
-                            g.published.read().keys().map(|k| k.path.clone()).collect(),
+                            g.published.keys().map(|k| k.path.clone()).collect(),
                         )
                     })
                     .collect();
@@ -2340,7 +2206,7 @@ impl SimWorld {
                 }
                 if con.unavailable.is_none()
                     && self.server_reachable(addr)
-                    && !member_published_is_empty(&con.published)
+                    && !w.core.member_published_is_empty(addr)
                     && !self.servers[&addr].publishers.contains_key(&w.write_addr)
                 {
                     reasons.push(format!(
@@ -2357,12 +2223,12 @@ impl SimWorld {
                         }
                         Target::Cluster(set) => {
                             set.iter().all(|a| !self.server_reachable(*a))
-                                && g.published.read().keys().all(|k| {
+                                && g.published.keys().all(|k| {
                                     let walk = self.walk_referrals(w_idx, &k.path);
                                     walk.cut_off || walk.cycle
                                 })
                         }
-                        Target::Stranded => g.published.read().keys().all(|k| {
+                        Target::Stranded => g.published.keys().all(|k| {
                             let walk = self.walk_referrals(w_idx, &k.path);
                             walk.cut_off || walk.cycle
                         }),
@@ -2372,7 +2238,7 @@ impl SimWorld {
                             "w{w_idx} group {:?} retry_at={:?} pubs={}",
                             g.target,
                             g.retry_at.map(|t| t.saturating_duration_since(self.now)),
-                            g.published.read().len()
+                            g.published.len()
                         ));
                     }
                 }
@@ -2409,15 +2275,11 @@ impl SimWorld {
                         .core
                         .ordered_groups()
                         .into_iter()
-                        .filter(|g| !g.published.read().is_empty())
+                        .filter(|g| !g.published.is_empty())
                         .map(|g| {
                             (
                                 g.target.clone(),
-                                g.published
-                                    .read()
-                                    .keys()
-                                    .map(|k| k.path.clone())
-                                    .collect(),
+                                g.published.keys().map(|k| k.path.clone()).collect(),
                             )
                         })
                         .collect();
