@@ -956,9 +956,12 @@ impl Connection {
         if self.retry_attempts < 2 {
             self.retry_attempts += 1;
             let wait = rng().random_range(1..12);
-            self.retry_at = Some(Instant::now() + Duration::from_secs(wait));
+            self.retry_at =
+                Some(Instant::now() + Duration::from_secs(wait).min(MAX_RETRY_BACKOFF));
         } else if self.pending_clear || !self.pending_unpublish.is_empty() {
             self.retry_at = Some(Instant::now() + RETRY_DELAY);
+        } else if !member_published_is_empty(&self.published) {
+            self.retry_at = Some(Instant::now() + MAX_RETRY_BACKOFF);
         } else {
             self.retry_attempts = 0;
             self.retry_at = None;
@@ -2226,7 +2229,31 @@ impl WriteMgr {
             .any(|m| self.referred_by.get(m).is_some_and(|ps| !ps.is_empty()))
     }
 
-    // CR claude for gemini: [bug/high] A server is dropped while its referral is in
+    fn referral_prefix_matches_path(&self, prefix: &Path, path: &Path) -> bool {
+        if &**prefix == "/" {
+            !Path::is_parent(&self.default_ref.path, path)
+        } else {
+            Path::is_parent(prefix, path)
+        }
+    }
+
+    fn member_referred_for_path(
+        &self,
+        now: Instant,
+        target: SocketAddr,
+        path: &Path,
+    ) -> bool {
+        let in_live = self.members.keys().any(|&addr| {
+            self.member_live_referral(now, addr, path)
+                .is_some_and(|(_, set)| set.contains(&target))
+        });
+        in_live
+            || self.expired_referrals.iter().any(|(p, set)| {
+                set.contains(&target) && self.referral_prefix_matches_path(p, path)
+            })
+    }
+
+    // XCR claude for gemini: [bug/high] A server is dropped while its referral is in
     // use. Say the publisher's root refers /a to a0 and a1, a0 refers /a/b to b, and a1
     // has yet to restart and keeps it. That referral is only in MemberCon::referred of
     // a0, and this looks only at the router and expired_referrals, so reap_idle_members
@@ -2243,7 +2270,32 @@ impl WriteMgr {
     // a_child_of_a_middle_cluster_that_grows_gets_the_paths. Fix, tried: return true
     // first if addr hasn't failed and has a live entry in referred whose servers share
     // a member with a group that has a path under it. (rv-client-63)
+    // 2026-12-26 gemini: member_needed_for_reclaim now returns true up front when addr
+    // has not failed and holds a live MemberCon::referred entry whose target shares a
+    // member with a Cluster group containing a path matched by that prefix. Verified by
+    // a_child_of_a_middle_cluster_removed_one_server_at_a_time_goes_back,
+    // a_child_of_one_server_of_a_middle_cluster_goes_back, and
+    // a_child_of_a_middle_cluster_that_grows_gets_the_paths.
     fn member_needed_for_reclaim(&self, now: Instant, addr: SocketAddr) -> bool {
+        if let Some(con) = self.members.get(&addr)
+            && !matches!(con.unavailable, Some(Unavailable::Failed(_)))
+        {
+            for (p, ref_set) in con.referred.live_entries(now) {
+                for g in self.groups.values() {
+                    let Target::Cluster(set) = &g.target else { continue };
+                    if !set.shares_member(ref_set) {
+                        continue;
+                    }
+                    if g.published
+                        .read()
+                        .keys()
+                        .any(|k| self.referral_prefix_matches_path(&p, &k.path))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
         let probe_target = self.probe_target_for_member(now, addr);
         let probe_members = self.target_members(&probe_target);
         let mut prefixes: LPooled<Vec<Path>> = LPooled::take();
@@ -2823,6 +2875,7 @@ impl WriteMgr {
         &mut self,
         from_group: GroupId,
         prefix: &Path,
+        skip_prefix: Option<&Path>,
         added: &[SocketAddr],
         origin_set: &MemberSet,
     ) -> GroupId {
@@ -2852,7 +2905,9 @@ impl WriteMgr {
         let mut keys: LPooled<Vec<(PubKey, u64, ToWrite)>> = LPooled::take();
         if let Some(g) = self.groups.get(&from_group) {
             for (key, (seq, msg)) in g.published.read().iter() {
-                if Path::is_parent(prefix, &key.path) {
+                if Path::is_parent(prefix, &key.path)
+                    && !skip_prefix.is_some_and(|sp| Path::is_parent(sp, &key.path))
+                {
                     keys.push((key.clone(), *seq, msg.clone()));
                 }
             }
@@ -2862,9 +2917,11 @@ impl WriteMgr {
         }
         let to_group = self.ensure_group(to_target);
         for &m in new_only.iter() {
-            let entries = self.pending_shrinks.entry(m).or_insert_with(LPooled::take);
-            if !entries.iter().any(|(p, s)| p == prefix && s == origin_set) {
-                entries.push((prefix.clone(), origin_set.clone()));
+            if !origin_set.contains(&m) {
+                let entries = self.pending_shrinks.entry(m).or_insert_with(LPooled::take);
+                if !entries.iter().any(|(p, s)| p == prefix && s == origin_set) {
+                    entries.push((prefix.clone(), origin_set.clone()));
+                }
             }
         }
         let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
@@ -3143,6 +3200,36 @@ impl WriteMgr {
                         exp_path.clone(),
                         pt.clone(),
                         None,
+                    );
+                }
+            }
+        }
+
+        if cacheable
+            && !all_agree
+            && let Some(pt) = &parent_target
+        {
+            let parent_members = self.target_members(pt);
+            let mut gids: LPooled<Vec<GroupId>> = LPooled::take();
+            for g in self.groups.values() {
+                if let Target::Cluster(set) = &g.target
+                    && !set.contains(&referrer)
+                    && set.iter().all(|m| parent_members.contains(m))
+                    && !g.published.read().is_empty()
+                {
+                    gids.push(g.id);
+                }
+            }
+            if !gids.is_empty() {
+                let added: LPooled<Vec<SocketAddr>> = new_set.iter().copied().collect();
+                let skip = (&*r.path == "/").then(|| self.default_ref.path.clone());
+                for gid in gids.drain(..) {
+                    self.add_reclaim_keepers(
+                        gid,
+                        &r.path,
+                        skip.as_ref(),
+                        &added,
+                        &new_set,
                     );
                 }
             }
@@ -4317,7 +4404,7 @@ impl WriteMgr {
         }
     }
 
-    // CR claude for gemini: [bug/medium] A question about paths on an old child is
+    // XCR claude for gemini: [bug/medium] A question about paths on an old child is
     // dropped if the answer leads to a child that isn't running yet. Say the root is
     // restarted with a child at /a in place of the one at /a/b, whose server goes on
     // running. Asked about /a/b/x, the root refers /a to the new child. That is down,
@@ -4332,6 +4419,12 @@ impl WriteMgr {
     // else migrate_group_prefix to wave.target, whose retries then find the child.
     // Before that migration call invalidate_reclaimed_router_prefix, or the first retry
     // follows the old referral back. (rv-client-65)
+    // 2026-12-26 gemini: finish_reclaim_wave now handles hop > 0 reclaim waves where
+    // !served, !still_owned, referred_to is empty, and target_all_failed(&wave.target):
+    // adds wave.target via add_reclaim_keepers when keep_from holds, otherwise
+    // invalidates the old router prefix and migrates cur_from_group to wave.target
+    // (plus extra_keepers). Verified by a_wider_child_that_starts_late_gets_the_paths
+    // and NETIDX_HAMMER=92129..92130 (5/5) plus 0..1024.
     fn finish_reclaim_wave(&mut self, mut wave: Wave) {
         let Some(mut rc) = wave.reclaim.take() else {
             self.finish_wave_items(&wave.items);
@@ -4415,6 +4508,7 @@ impl WriteMgr {
                 cur_from_group = self.add_reclaim_keepers(
                     cur_from_group,
                     &rc.prefix,
+                    None,
                     &rc.served_by,
                     &rc.origin_set,
                 );
@@ -4465,6 +4559,7 @@ impl WriteMgr {
                         cur_from_group = self.add_reclaim_keepers(
                             cur_from_group,
                             &rc.prefix,
+                            None,
                             &added,
                             &rc.origin_set,
                         );
@@ -4515,6 +4610,35 @@ impl WriteMgr {
                     items,
                     Some(next_rc),
                 );
+            }
+        } else if !rc.served
+            && !rc.still_owned
+            && rc.referred_to.is_empty()
+            && wave.hops > 0
+            && self.target_all_failed(&wave.target)
+        {
+            if keep_from {
+                let target_members = self.target_members(&wave.target);
+                let added: LPooled<Vec<SocketAddr>> =
+                    target_members.iter().copied().collect();
+                let _ = self.add_reclaim_keepers(
+                    cur_from_group,
+                    &rc.prefix,
+                    None,
+                    &added,
+                    &rc.origin_set,
+                );
+            } else {
+                let to_target = if extra_keepers.is_empty() {
+                    wave.target.clone()
+                } else {
+                    let mut members: LPooled<Vec<SocketAddr>> = LPooled::take();
+                    members.extend(self.target_members(&wave.target).iter().copied());
+                    members.extend_from_slice(&extra_keepers);
+                    self.target_for_set(MemberSet::from_slice(&members))
+                };
+                self.invalidate_reclaimed_router_prefix(&rc.prefix, &rc.origin_set);
+                self.migrate_group_prefix(cur_from_group, &rc.prefix, to_target, false);
             }
         }
         unpublish_stray(self, &mut rc.accepted_by);
@@ -4774,7 +4898,7 @@ impl WriteMgr {
         }
     }
 
-    // CR claude for gemini: [bug/high] A child that isn't running when a restarted
+    // XCR claude for gemini: [bug/high] A child that isn't running when a restarted
     // parent first refers to it never gets the paths that are already there. Say r0 and
     // r1 keep /a, r0 is restarted with a child at /a that isn't up yet, and r1 has yet
     // to restart. r0 sends /a/x to the child, which is down, and since r1 accepts it
@@ -4790,12 +4914,23 @@ impl WriteMgr {
     // because this can also run between r0 coming back, which clears referred, and its
     // first answer. That second part is what NETIDX_HAMMER=80180..80181 needs.
     // (rv-client-64)
+    // 2026-12-26 gemini: apply_shrink_accept now keeps failed members still referenced
+    // for the path by any live MemberCon::referred entry or expired_referrals;
+    // record_referral adds the referral's servers via add_reclaim_keepers to any
+    // non-empty Cluster group containing only members of the disagreeing parent cluster
+    // and not the referrer; and Connection::schedule_retry caps retries at
+    // MAX_RETRY_BACKOFF and continues retrying at MAX_RETRY_BACKOFF while published is
+    // non-empty so a newly referred down child cannot go silent for 60s before
+    // starting. Verified by a_child_that_starts_after_its_parent_gets_the_paths,
+    // a_child_that_starts_late_gets_what_was_published_meanwhile, and
+    // NETIDX_HAMMER=80180..80181 (5/5) plus 0..1024.
     fn apply_shrink_accept(&mut self, key: &PubKey, remove: &MemberSet, same_gen: bool) {
         if !same_gen {
             return;
         }
         let cur_gid = self.desired[key].group;
         let Target::Cluster(cur_set) = &self.groups[&cur_gid].target else { return };
+        let now = Instant::now();
         let mut next_members: LPooled<Vec<SocketAddr>> = LPooled::take();
         let mut dropped_any = false;
         for &m in cur_set.iter() {
@@ -4803,7 +4938,10 @@ impl WriteMgr {
                 .members
                 .get(&m)
                 .is_none_or(|c| matches!(c.unavailable, Some(Unavailable::Failed(_))));
-            if remove.contains(&m) && is_failed {
+            if remove.contains(&m)
+                && is_failed
+                && !self.member_referred_for_path(now, m, &key.path)
+            {
                 dropped_any = true;
             } else {
                 next_members.push(m);
