@@ -1,8 +1,10 @@
 # Checking the resolver write client
 
 **Status:** phases 1 to 4 are built (88c08d10 to 38e1412a) and were reviewed on
-2026-12-27; [what they found](#what-phases-3-and-4-found) is below. Lean isn't
-started. Where the text describes the code before that, it refers to 59dd8792.
+2026-12-27; [what they found](#what-phases-3-and-4-found) is below. The functions that
+each decided which servers hold a path were then replaced by
+[one walk](#after-the-single-walk). Lean isn't started. Where the text describes the
+code before phase 1, it refers to 59dd8792.
 
 ## Why
 
@@ -330,8 +332,7 @@ on this 16 thread machine, each a random plan and a start in disagreement, so wh
 hammer did in a night takes minutes. It found real failures that 512 new plans on real
 sockets didn't: 12 of seeds 0 to 23999, and 106 of 320,000 runs before plans could
 swap one member of a cluster. Its default range was 0 to 127, where nothing fails. It
-is now 0 to 23999, which takes 18 s and fails until rv-client-66, 67, 69 and 70 are
-fixed.
+is now 0 to 23999, which took 18 s.
 
 | Property | Failures in 320,000 runs | |
 |---|---|---|
@@ -357,12 +358,55 @@ little about clusters below the root (rv-client-72).
 **What the simulator can't see:** anything that depends on the driver and `Core`
 running at the same time. The driver reads the list to republish while `Core` changes
 it, and paths are lost (rv-client-68). The simulator reads it in one step. An `Output`
-that holds a shared map is outside the model, so either it holds the data itself, or
-the driver has to take it under one lock.
+that holds a shared map is outside the model, so since c09b0534 `Output::Republish`
+holds the data itself.
 
 **Settles and long referrals.** With referrals that last an hour, some scenarios reach
 the limit of 2,000 steps only because heartbeats fill the time until they expire. That
 is the limit and not the client.
+
+### After the single walk
+
+Checked on 2026-12-27, on 0df16488. `walk_path` follows each server's own last answer
+from the default set, and every decision about who holds a path uses the result
+(rv-client-70).
+
+**It is much better.** The default range passes. Of 525,000 plans outside it, 12 fail,
+and two of those lose a path:
+
+| Property | Plans | |
+|---|---|---|
+| Found | 2 | rv-client-74 |
+| Quiet | 8 | rv-client-77 |
+| Answered | 1 | rv-client-77 |
+| Told | 1 | rv-client-77 |
+
+So the default range is enough to check a change while working on it, and not enough
+to call one finished: the first lost path is seed 419972. A million plans take
+between five and ten minutes in a release build.
+
+**The code's parts, turned off.** 47 pieces of the new code, one at a time:
+
+| noticed by | pieces |
+|---|---|
+| seeds 0 to 2499 | 13 |
+| seeds 2500 to 23999 | 6 more |
+| only the unit tests | 9 more |
+| none of these | 19 (rv-client-78) |
+
+Two of the 19 leave a path where it was while a cluster on the way to it is down. That
+is what [cut off](#words) asks for, and no property checks it.
+
+**Speed.** Two things take much longer than they have to with many paths:
+
+| release build | 0df16488 | with the fixes tried |
+|---|---|---|
+| two batches of 40,000 paths, half under a child | 9.0 s | 0.2 to 0.4 s (rv-client-75) |
+| 100 children with 40,000 paths restart, then a publish in each | 3.0 s | 0.09 s (rv-client-76) |
+
+`bench_write_client_two_clusters` and `bench_write_client_children_restart` measure
+them. 5db843b3 took 0.03 s for the second. The numbers under [Phases](#phases) haven't
+changed.
 
 ### Why Stateright
 

@@ -196,6 +196,12 @@ impl MemberReferrals {
         None
     }
 
+    // CR claude for gemini: [structure/low] This is lookup with a check for stale,
+    // and clear_stale_for_path is clear_for_path with one; share the body. Left
+    // over elsewhere: ReclaimState::any_reply is only ever set,
+    // handle_member_referred builds a _r that nothing reads, and target_matches in
+    // handle_published_reply has a same_gen clause that the next one covers.
+    // (rv-client-79)
     fn lookup_confirmed(
         &self,
         now: Instant,

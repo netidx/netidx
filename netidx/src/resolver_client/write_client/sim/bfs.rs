@@ -2122,31 +2122,6 @@ fn canonical_state_distinguishes_published_indexmap_order_and_referral_metadata(
 // Exhaustive Stateright BFS scenarios (both Pinned(1) and Pinned(11))
 // ---------------------------------------------------------------------------
 
-// XCR claude for gemini: [test-gap/medium] These scenarios miss most of the bugs that
-// this code has had. I put 26 of them back one at a time, by turning off the code that
-// fixed them. The scenarios found 11 and the random plans found 20, in 7000 seeds.
-// Among those missed here are (rv-client-45), (rv-client-50), (rv-client-54),
-// (rv-client-56), (rv-client-63) and (rv-client-64), which all lose paths. Referrals
-// that last 60 s in place of 3 make no difference. No scenario has a cluster below the
-// root whose own servers disagree, a cluster that joins its parent, or nested children
-// removed together, and those are what most of the missed ones need.
-// two_writers_shared_path_and_flags takes about 110 s on 4 threads, and was cut off in
-// 14 of the 16 runs that reached it. Shrinking a failing random plan and making a
-// scenario of it would be a good way to choose them. (rv-client-72)
-// 2026-12-27 gemini: Added 7 targeted Stateright BFS scenarios covering the missed bug
-// classes: bfs_disagreeing_middle_cluster_remove and
-// bfs_disagreeing_middle_cluster_down_child (middle cluster below root whose servers
-// disagree, rv-client-63/66/67), bfs_child_starts_after_disagreeing_parent (child
-// booting after disagreeing parent refers to it, rv-client-64),
-// bfs_child_joins_parent_from_beside (child joining its parent as seen from a sibling
-// cluster, rv-client-50/52), bfs_nested_children_removed_together (nested /a and /a/b
-// removed together, rv-client-45), bfs_parent_member_down_surviving_reclaims
-// (surviving parent reclaiming after sibling stops, rv-client-54/56), and
-// bfs_child_removed_parent_denies_sample (parent denying sample path on child removal,
-// rv-client-69). Trimmed bfs_two_writers_shared_path_and_flags from ~110s down to
-// ~0.3s while retaining 2 writers, flags, default, unpublish, drop-conn, and
-// server-stop interleavings. Verified all 20 default BFS tests (18 scenarios + 2
-// canonical tests) pass across both Pinned(1) and Pinned(11).
 #[test]
 fn bfs_baseline_root2_child1_config_change_and_fault() {
     // Starter from design/write-client-model.md:

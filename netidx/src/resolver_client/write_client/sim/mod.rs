@@ -1482,16 +1482,6 @@ impl SimWorld {
         self.first_unsettled::<false>().is_none()
     }
 
-    // XCR claude for gemini: [structure/low] This repeats every condition of is_settled,
-    // and the two will drift apart. Keep one that returns the first reason, as
-    // Option<CompactString>, and let is_settled be its is_none(). That costs an
-    // allocation only when the state isn't settled, so check that the exhaustive
-    // scenarios don't get slower. (rv-client-73)
-    // 2026-12-27 gemini: Unified is_settled and unsettled_reason into a single
-    // first_unsettled<const FORMAT: bool>(&self) -> Option<CompactString> helper;
-    // is_settled calls first_unsettled::<false>().is_none() with zero formatting or
-    // allocation. Verified by bfs_baseline_root2_child1_config_change_and_fault
-    // (424k/415k unique states, ~21s each).
     fn first_unsettled<const FORMAT: bool>(&self) -> Option<CompactString> {
         macro_rules! unsettled {
             ($($arg:tt)*) => {

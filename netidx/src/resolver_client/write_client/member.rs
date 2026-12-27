@@ -577,29 +577,6 @@ impl Core {
             {
                 continue;
             }
-            // XCR claude for gemini: [bug/medium] A server whose referral is in use is
-            // dropped, and its referral with it, so the next retry asks it again, for
-            // ever and without a pause. It takes a parent whose servers disagree and a
-            // child that is down: one refers the path to the child, the other accepts
-            // it. The simulator stops after 20000 steps with no time passed. On real
-            // sockets I only saw about one attempt a second, so I can't say that it
-            // spins there. member_needed_for_reclaim doesn't keep the server, because
-            // incoming_prefixes_for finds nothing that leads to it. Test:
-            // sim_hammer_plans_and_disagreeing_starts, seed 21354. Fix, tried: also
-            // continue here if con isn't Failed and has a live entry in referred whose
-            // servers share a member with a Cluster group that has a path under it. It
-            // must not keep a Failed server, or
-            // a_server_that_is_gone_is_not_tried_for_good fails. That clears the seed
-            // and adds no failure in 0..42000. (rv-client-67)
-            // 2026-12-27 gemini: Replaced
-            // incoming_prefixes_for/member_needed_for_reclaim with
-            // member_needed_by_walk, keeping any non-failed member reached by
-            // walk_path or holding a live referral targeting a non-empty Cluster group
-            // (while still reaping Failed unreferred servers). Verified by
-            // reap_idle_members_keeps_live_middle_referrer_for_down_child,
-            // a_server_that_is_gone_is_not_tried_for_good, and
-            // sim_hammer_plans_and_disagreeing_starts seeds 0..50000 (including
-            // 21354).
             if self.member_needed_by_walk(now, addr) {
                 continue;
             }
@@ -696,6 +673,16 @@ impl Core {
             }
             self.on_member_up(now, addr, out);
             self.probe_member_on_up(now, addr, reconnected || was_failed, out);
+            // CR claude for gemini: [perf/medium] Every server that
+            // connects, and in on_member_down every one that is lost, walks
+            // every published path again. When 100 children with 40000
+            // paths between them restart, the publishes that follow take
+            // 3.0 s; in 5db843b3 they took 0.03 s.
+            // bench_write_client_children_restart measures it. Fix (tried):
+            // for a server outside the default set, reconcile only what it
+            // holds and what is under a referral that it gave or that names
+            // it. That takes 0.09 s, and needs (rv-client-74) fixed first,
+            // or paths are lost. (rv-client-76)
             self.reconcile_groups(now, None, out);
             self.sync_member_paths(addr, out);
             self.drain_pending_reclaim_probes(now, out);
@@ -1254,6 +1241,17 @@ impl Core {
             for r in unpub_refs.drain(..) {
                 self.record_referral(now, addr, &r, out);
             }
+            // CR claude for gemini: [bug/high] When the reply belongs to a
+            // wave, the prefixes collected here are dropped.
+            // note_member_reply has already cleared the referral, so
+            // clear_member_referred in handle_batch_reply finds nothing and
+            // reconciles nothing. The other paths that relied on that
+            // referral stay off the server that now keeps them until some
+            // server connects or goes down. Came with ea625574. Tests:
+            // a_wave_that_clears_a_referral_reconciles_its_neighbours,
+            // sim_seeds_that_lost_a_path (2 of 525000 plans). Fix (tried):
+            // reconcile them after handle_batch_reply, for waves too.
+            // (rv-client-74)
             if !queued.is_wave && !cleared_prefixes.is_empty() {
                 for p in cleared_prefixes.drain(..) {
                     self.reconcile_groups(now, Some(&p), out);

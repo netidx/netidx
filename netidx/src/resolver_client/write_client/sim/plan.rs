@@ -608,6 +608,21 @@ fn core_fork_does_not_share_published_maps() {
     assert_eq!(forked.groups[&forked.members[&r0].groups[0]].published.len(), 2);
 }
 
+// CR claude for gemini: [test-gap/low] 19 of 47 pieces of the new code can be turned
+// off, one at a time, and neither seeds 0 to 23999 nor the unit tests notice. They are
+// in walk_from (behind_cut_off), desired_target_for_key (kept_behind),
+// route_publish_target (the clearing on a cycle), reconcile_key_list
+// (has_pending_wave_for_key), member_needed_by_walk (the referral it holds),
+// probe_member_on_up (sibling_refs), handle_default_changed (inherited, and the check
+// beside it), handle_reclaim_reply (clear_stale_for_path), finish_reclaim_wave
+// (narrowed_by_confirmed, and served), on_member_down (mark_all_stale, and live),
+// on_member_ready (marking stale), handle_lost (pub_empty), handle_batch_reply
+// (last_member in the Denied branch), probe_reaches_path (the default set) and
+// reap_idle_members (still_watched, and in_flight_wire_pubs). I didn't try the
+// exhaustive scenarios. The first two keep a path where it was while a cluster on the
+// way to it is down, as the design asks, so add a property for that. For the others
+// find a case that needs each, say that it only saves traffic, as sibling_refs does, or
+// remove it. (rv-client-78)
 fn run_seed(seed: u64, trace: bool) -> Result<()> {
     let max_queue = if seed % 8 == 0 { 4 } else { DEFAULT_MAX_QUEUE };
     let plan = Plan::new(seed);
@@ -658,6 +673,36 @@ fn sim_hammer_plans_and_disagreeing_starts() {
     failed.sort();
     let lines: Vec<_> = failed.iter().map(|(s, e)| format!("seed {s}: {e}")).collect();
     assert!(lines.is_empty(), "{} seeds failed:\n{}", lines.len(), lines.join("\n"));
+}
+
+fn assert_seeds_pass(seeds: &[u64]) {
+    let failed: Vec<_> = seeds
+        .iter()
+        .filter_map(|&seed| run_seed(seed, false).err().map(|e| (seed, e)))
+        .map(|(seed, e)| format!("seed {seed}: {:.300}", e.root_cause().to_string()))
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn sim_seeds_that_lost_a_path() {
+    assert_seeds_pass(&[419972, 558745]);
+}
+
+// CR claude for gemini: [bug/low] What else fails in 525000 plans, none of it losing a
+// path. 329215 (Answered): two clusters refer to each other for a moment, and a caller
+// is told "maximum referral depth reached" for a path that is published. 537794 (Told):
+// a path that a server denies is reported as not published while that server is down.
+// The other eight (Quiet): the client keeps trying to clear a server that it doesn't
+// need for a few seconds after that is done. Six of those, all but 315407 and 423328,
+// pass with two changes (tried): in handle_republish_replies, clear sent_keys when the
+// Clear was answered and the rest was cut off, and in handle_send_cmd, reap when
+// nothing is left to send. (rv-client-77)
+#[test]
+fn sim_seeds_with_smaller_failures() {
+    assert_seeds_pass(&[
+        114562, 119278, 165009, 271156, 276943, 315407, 329215, 423328, 537794, 587382,
+    ]);
 }
 
 #[test]

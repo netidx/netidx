@@ -1081,6 +1081,61 @@ async fn bench_write_client_200_children() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn bench_write_client_two_clusters() {
+    const N: usize = 40_000;
+    let (root, sub) = (free_port(), free_port());
+    let _r = start(cfg_with(&[root], 120, None, vec![child("/c", sub)]), 0).await;
+    let _c = start(cfg_with(&[sub], 120, Some(child("/c", root)), vec![]), 0).await;
+    let w = writer(&[addr(root)]);
+    let batch = |name: &str| -> Vec<Path> {
+        (0..N)
+            .map(|i| p(&format!("/{}/{name}/{i}", if i % 2 == 0 { "c" } else { "d" })))
+            .collect()
+    };
+    let start = time::Instant::now();
+    let (a, b) =
+        futures::future::join(w.publish(batch("a")), w.publish(batch("b"))).await;
+    a.unwrap();
+    b.unwrap();
+    eprintln!("BENCH 2 batches of {N} paths in two clusters: {:?}", start.elapsed());
+}
+
+/// Every child is lost and comes back, then something is published in each.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn bench_write_client_children_restart() {
+    const N: usize = 40_000;
+    const CHILDREN: usize = 100;
+    let root = free_port();
+    let ports: Vec<u16> = (0..CHILDREN).map(|_| free_port()).collect();
+    let children =
+        ports.iter().enumerate().map(|(i, c)| child(&format!("/c{i}"), *c)).collect();
+    let _root = start(cfg_with(&[root], 120, None, children), 0).await;
+    let start_children = async || {
+        let mut servers = Vec::with_capacity(CHILDREN);
+        for (i, &c) in ports.iter().enumerate() {
+            let parent = Some(child(&format!("/c{i}"), root));
+            servers.push(start(cfg_with(&[c], 120, parent, vec![]), 0).await);
+        }
+        servers
+    };
+    let in_each = |name: &str| -> Vec<Path> {
+        (0..CHILDREN).map(|i| p(&format!("/c{i}/{name}"))).collect()
+    };
+    let w = writer(&[addr(root)]);
+    let servers = start_children().await;
+    w.publish((0..N).map(|i| p(&format!("/c{}/{i}", i % CHILDREN)))).await.unwrap();
+    drop(servers);
+    let _ = time::timeout(Duration::from_secs(20), w.publish(in_each("down"))).await;
+    time::sleep(Duration::from_secs(1)).await;
+    let _servers = start_children().await;
+    let start = time::Instant::now();
+    while w.publish(in_each("back")).await.is_err() {}
+    eprintln!("BENCH {CHILDREN} children restart, {N} paths: {:?}", start.elapsed());
+}
+
 /// root, /a below it, and a server below /a that serves only /a/b/c, though
 /// /a sends all of /a/b to it. It refers the rest to its parent, as `/`.
 async fn a_server_that_refers_back_up() -> ([Server; 3], SocketAddr) {

@@ -606,6 +606,15 @@ impl Core {
         self.launch_waves_by_target(now, by_target, hop_num, excluded, out);
     }
 
+    // CR claude for gemini: [perf/medium] This looks at every item of every wave
+    // for one key, and so do has_pending_wave_for_key and, twice,
+    // handle_member_referred, so the time to publish n paths under a child grows
+    // with n squared. Two batches of 40000 paths, half of them under a child, take
+    // 9.0 s. In handle_replies, has_later_pub does the same for unpublishes.
+    // bench_write_client_two_clusters measures it. Mostly from 5d207bce. Fix
+    // (tried): keep in KeyFlight the waves that carry the key and its index in
+    // each, and call has_later_pub only for keys the server holds. That takes 0.2
+    // to 0.4 s. (rv-client-75)
     pub(super) fn settle_pending_publish_for_key(
         &mut self,
         key: &PubKey,

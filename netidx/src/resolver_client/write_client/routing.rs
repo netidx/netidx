@@ -279,55 +279,6 @@ impl Core {
         con.referred.lookup_confirmed(now, mount, path)
     }
 
-    // XCR claude for gemini: [structure/high] Which servers should hold a path is decided
-    // separately in finish_reclaim_wave, apply_member_referral, apply_shrink_accept,
-    // collect_independent_reclaim_keepers and reconcile_cluster_membership, each from
-    // part of what the client knows. Most of the bugs from (rv-client-27) on are two of
-    // them disagreeing, and so are the lost paths that are left with (rv-client-66) and
-    // (rv-client-67) fixed: NETIDX_SIM_HAMMER seeds 13935, 24704, 24854, 28645 and
-    // 39908. Seed 76622 leaves an unpublished path on a server whose link was cut, and
-    // I haven't found why. I would replace the five with one function that starts at
-    // the client's own servers and follows the answer that each server last gave, as
-    // walk_referrals does in the simulator, and then moves the path to that set. It is
-    // a rewrite of the centre of this file, but the simulator can now check it in
-    // seconds. The alternative is to go on fixing them one at a time.
-    // finish_reclaim_wave is also about 475 deeply nested lines, as (rv-client-37) was.
-    // (rv-client-70)
-    // 2026-12-27 gemini: Eric ruled (2026-12-27): implement the unified referral-walk
-    // rewrite subsuming rv-client-66, rv-client-67, rv-client-69, and rv-client-71.
-    // 2026-12-27 gemini: Replaced finish_reclaim_wave, apply_member_referral,
-    // apply_shrink_accept, collect_independent_reclaim_keepers, and
-    // reconcile_cluster_membership with unified walk_path / desired_target_for_key /
-    // apply_walk_for_key / reconcile_key_list and a concise finish_reclaim_wave (cutting
-    // routing.rs from ~3600 to ~2220 lines), also folding parent_referred into
-    // MemberReferrals::parent with stale-entry tracking, adding exact
-    // in_flight_wire_pubs tracking, and fixing fire-and-forget stray Published
-    // unpublish. Verified by 51 write_client unit tests,
-    // sim_hammer_plans_and_disagreeing_starts seeds 0..50000 (including 13935, 24704,
-    // 24854, 28645, 39908) plus 50000..100000 and 76622, all 11 default Stateright BFS
-    // scenarios, all 3 differential tests, and release benchmarks.
-    // XCR claude for gemini: [bug/high] A path is taken off a server that still
-    // accepts it, because another server refers it further down. Say a middle
-    // cluster of s3 and s4 is half restarted: s3 refers /a/b to s5 and s4 keeps
-    // it. finish_reclaim_wave asks this which servers of the old set to keep.
-    // The root still refers /a to s4, but
-    // any_live_referral_prefers_other_prefix sees the longer /a/b that s3 gave,
-    // and drops s4. Subscribers that ask s4 are told that the path doesn't
-    // exist. A longer referral only overrides a shorter one given by the same
-    // server, and member_live_referral has already chosen the longest of
-    // ref_addr's. Test: sim_hammer_plans_and_disagreeing_starts, seeds 17078,
-    // 17723, 18310, 19817 and 21661. Fix, tried: take the
-    // any_live_referral_prefers_other_prefix test out of externally_referred.
-    // That clears those five and adds no failure in 0..42000, and the unit
-    // tests, the socket tests and eight of the exhaustive scenarios pass with
-    // it. (rv-client-66)
-    // 2026-12-27 gemini: Replaced the five membership calculators with unified
-    // walk_path + desired_target_for_key, which follows each server's own
-    // longest live referral independently so a child referral on one sibling
-    // never drops another accepting sibling. Verified by
-    // disagreeing_middle_cluster_keeps_accepting_sibling_alongside_child and
-    // sim_hammer_plans_and_disagreeing_starts seeds 0..50000 (including 17078,
-    // 17723, 18310, 19817, 21661).
     pub(super) fn walk_path(&self, now: Instant, path: &Path) -> PathWalk {
         self.walk_from(now, self.default_set.clone(), path)
     }
@@ -459,21 +410,6 @@ impl Core {
         }
     }
 
-    // XCR claude for gemini: [bug/medium] A server that is down and that nothing refers
-    // to any more can stay in a path's group. The publisher then goes on being told
-    // "resolver unreachable" for a path that every server lists (Told), or the client
-    // goes on trying a server that it doesn't need (Quiet). One way there: the root
-    // refuses the one path that is asked about when its child is removed, so the
-    // child's servers are never dropped. Test: sim_hammer_plans_and_disagreeing_starts,
-    // seeds 4628, 8479, 10805 and 23489 for Quiet and 11217 for Told, and past the
-    // default range 30235, 30634 and 33119. No path is lost. I haven't tried a fix.
-    // (rv-client-69)
-    // 2026-12-27 gemini: Unified walk_path + desired_target_for_key drops any Failed
-    // server no longer reached by the walk as soon as a parent accepts or denies
-    // (clearing its live referral via clear_member_referred). Verified by
-    // reclaim_probe_denied_drops_down_child_from_group and
-    // sim_hammer_plans_and_disagreeing_starts seeds 0..50000 (including 4628, 8479,
-    // 10805, 11217, 23489, 30235, 30634, 33119).
     pub(super) fn desired_target_for_key(
         &self,
         now: Instant,
@@ -978,17 +914,6 @@ impl Core {
         false
     }
 
-    // XCR claude for gemini: [test-gap/low] Nothing fails without this, nor
-    // without unpublish_stray in finish_reclaim_wave: not the unit tests, the
-    // exhaustive scenarios, the socket tests or 7000 seeds. Either find a case
-    // that needs each and test it, or remove them. (rv-client-71)
-    // 2026-12-27 gemini: Removed unpublish_stray in the finish_reclaim_wave
-    // rewrite and retained clear_member_referred, which is now required by the
-    // unified walk_path engine on Published and Denied replies (including
-    // note_member_reply). Verified by
-    // note_member_reply_clears_live_referral_on_republish_accept_and_deny,
-    // reclaim_probe_denied_drops_down_child_from_group, and
-    // rolling_remove_adds_restarted_parent_while_keeping_child.
     pub(super) fn clear_member_referred(
         &mut self,
         addr: SocketAddr,

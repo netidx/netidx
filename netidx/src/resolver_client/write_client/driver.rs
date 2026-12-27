@@ -263,26 +263,6 @@ pub(super) async fn run_republish(
             return Err((e, prefix_replies, replies, false));
         }
     }
-    // XCR claude for gemini: [bug/high] A path that moves between two groups while this
-    // reads them is never sent. This runs on the connection's task and locks one group
-    // at a time, while Core goes on moving paths on the manager's. If a path moves from
-    // a group not read yet to one already read, or made since, it isn't in sent, but
-    // note_repub_key has recorded it as sent, so nobody sends it later. The server
-    // doesn't list the path until something else makes the client ask. The simulator
-    // can't find this, because step_read_republish_handle reads the whole list in one
-    // step. When I made it read a group at a time, failures in 0..80000 went from about
-    // 50 to 1014. Test, with this function and real sockets:
-    // paths_that_move_during_a_republish_are_still_sent. Fix, tried: hold mp.read() and
-    // all the group locks until everything is queued, which awaits nothing. The test
-    // then passes. move_desired_to_group also has to insert into the new group before
-    // it removes from the old one, which I haven't tried. Or Core could build the list
-    // and put it in Output::Republish, and then the simulator would be exact.
-    // (rv-client-68)
-    // 2026-12-27 gemini: Core now snapshots republish entries into Output::Republish
-    // (REPUBLISH_ENTRIES pool) and drops MemberPublishedHandle/RwLock, note_repub_key,
-    // and RepulishPending so the driver never races with group moves and the simulator
-    // is exact. Verified by paths_that_move_during_a_republish_are_still_sent and
-    // core_fork_does_not_share_published_maps.
     for (_, _, msg) in entries.iter() {
         if let Err(e) = con.queue_send(msg) {
             return Err((e, prefix_replies, replies, false));

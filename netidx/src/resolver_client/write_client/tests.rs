@@ -3078,3 +3078,41 @@ fn note_member_reply_clears_live_referral_on_republish_accept_and_deny() {
         );
     }
 }
+
+#[test]
+fn a_wave_that_clears_a_referral_reconciles_its_neighbours() {
+    let (r0, r1, c0) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core =
+        Core::new(referral(&[r0, r1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let k1 = PubKey { path: Path::from("/a/1"), kind: PubKind::Val };
+    let k2 = PubKey { path: Path::from("/a/2"), kind: PubKind::Val };
+    let batch = GPooled::orphan(vec![ToWrite::Publish(k1.path.clone())]);
+    core.step(now, Input::Send { req: ReqId::new(), batch }, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    connect_empty(&mut core, now, r1, &mut out);
+    let op = match &core.members[&r0].in_flight_op {
+        Some(InFlightOp::Batch(q)) if q.is_wave => q.op,
+        _ => panic!("expected a wave to r0"),
+    };
+
+    // r0 last sent /a to c0, so k2 is on r1, which keeps it, and on c0.
+    let r = Arc::new(Referral::from(raw_referral("/a", &[c0])));
+    core.record_referral_no_reconcile(now, r0, &r, &mut out);
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[r1, c0])));
+    core.next_seq += 1;
+    let seq = core.next_seq;
+    core.desired.insert(k2.clone(), DesiredMeta { group: gid, hop_gen: 0 });
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
+        .published
+        .insert(k2.clone(), (seq, ToWrite::Publish(k2.path.clone())));
+
+    let con = core.members[&r0].state.active_con().unwrap();
+    let mut replies = RAWFROMWRITEPOOL.take();
+    replies.push(FromWrite::Published);
+    core.step(now, Input::Replies { con, op, replies }, &mut out);
+    assert_eq!(core.groups[&core.desired[&k2].group].target, Target::Default);
+}
