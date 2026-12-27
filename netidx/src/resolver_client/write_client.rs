@@ -1306,6 +1306,7 @@ struct ReclaimState {
     from_group: GroupId,
     prefix: Path,
     origin_set: MemberSet,
+    any_reply: bool,
     still_owned: bool,
     keep_from: bool,
     served: bool,
@@ -2432,6 +2433,10 @@ impl WriteMgr {
                 continue;
             }
             if self.member_needed_for_reclaim(now, addr) {
+                continue;
+            }
+            if self.waves.values().any(|w| self.target_members(&w.target).contains(&addr))
+            {
                 continue;
             }
             if self
@@ -3579,6 +3584,7 @@ impl WriteMgr {
             from_group,
             prefix,
             origin_set,
+            any_reply: false,
             still_owned: false,
             keep_from: false,
             served: false,
@@ -4427,6 +4433,7 @@ impl WriteMgr {
         replies: &mut GPooled<Vec<FromWrite>>,
         out: &mut Vec<MgrOutput>,
     ) {
+        wave.reclaim.as_mut().unwrap().any_reply = true;
         let Some(reply) = replies.drain(..).next() else { return };
         let sample_key = wave.items.first().and_then(|it| it.key.clone());
         let wave_op = wave.wire_op;
@@ -4516,6 +4523,12 @@ impl WriteMgr {
     // invalidates the old router prefix and migrates cur_from_group to wave.target
     // (plus extra_keepers). Verified by a_wider_child_that_starts_late_gets_the_paths
     // and NETIDX_HAMMER=92129..92130 (5/5) plus 0..1024.
+    // 2026-12-26 gemini: Follow-up fix for multi-member down child clusters
+    // (NETIDX_HAMMER=2555..2556): reap_idle_members no longer reaps a member targeted
+    // by an active wave, and finish_reclaim_wave checks !rc.any_reply && wave.hops > 0
+    // so an all-failed hop > 0 reclaim wave still migrates even if a member failed
+    // without reporting Down first. Regression test:
+    // multi_member_down_child_reclaim_wave_still_migrates.
     fn finish_reclaim_wave(
         &mut self,
         now: Instant,
@@ -4696,6 +4709,7 @@ impl WriteMgr {
                     from_group: cur_from_group,
                     prefix: rc.prefix.clone(),
                     origin_set: rc.origin_set.clone(),
+                    any_reply: false,
                     still_owned: false,
                     keep_from: branch_keep,
                     served: false,
@@ -4714,12 +4728,7 @@ impl WriteMgr {
                     out,
                 );
             }
-        } else if !rc.served
-            && !rc.still_owned
-            && rc.referred_to.is_empty()
-            && wave.hops > 0
-            && self.target_all_failed(&wave.target)
-        {
+        } else if !rc.any_reply && wave.hops > 0 {
             if keep_from {
                 let target_members = self.target_members(&wave.target);
                 let added: LPooled<Vec<SocketAddr>> =
@@ -7079,5 +7088,147 @@ mod tests {
         for _ in 0..16 {
             assert_eq!(run_trace(t0), baseline);
         }
+    }
+
+    #[test]
+    fn multi_member_down_child_reclaim_wave_still_migrates() {
+        let root = addr(1);
+        let old1 = addr(2);
+        let old2 = addr(3);
+        let new1 = addr(4);
+        let new2 = addr(5);
+        let now = Instant::now();
+        let mut mgr = WriteMgr::new(referral(&[root]));
+        let mut out = Vec::new();
+        let path = Path::from("/a/b/v");
+        let key = PubKey { path: path.clone(), kind: PubKind::Val };
+
+        let old_ref = Arc::new(Referral {
+            path: Path::from("/a/b"),
+            ttl: Some(60),
+            addrs: GPooled::orphan(vec![
+                (old1, Auth::Anonymous),
+                (old2, Auth::Anonymous),
+            ]),
+        });
+        mgr.record_referral(now, root, &old_ref, &mut out);
+
+        let req = ReqId::new();
+        let mut batch = GPooled::orphan(vec![]);
+        batch.push(ToWrite::Publish(path.clone()));
+        mgr.step(now, MgrInput::Send { req, batch }, &mut out);
+        let id_old1 = mgr.members[&old1].id;
+        let id_old2 = mgr.members[&old2].id;
+        mgr.step(now, MgrInput::ConEvent(ConEvent::Up(id_old1, false)), &mut out);
+        mgr.step(
+            now,
+            MgrInput::ConEvent(ConEvent::Down(
+                id_old2,
+                PublishError::ResolverUnreachable,
+            )),
+            &mut out,
+        );
+        let pub_wave = *mgr.waves.keys().next().unwrap();
+        let mut rep = RAWFROMWRITEPOOL.take();
+        rep.push(FromWrite::Published);
+        mgr.step(
+            now,
+            MgrInput::ConEvent(ConEvent::BatchReply {
+                id: id_old1,
+                op_id: pub_wave,
+                res: Ok(rep),
+            }),
+            &mut out,
+        );
+        mgr.step(
+            now,
+            MgrInput::ConEvent(ConEvent::BatchReply {
+                id: id_old2,
+                op_id: pub_wave,
+                res: Err(()),
+            }),
+            &mut out,
+        );
+
+        // Root restarts and now refers /a/b to [new1, new2], both down.
+        let id_root = mgr.ensure_member(root, false, &mut out).id;
+        mgr.step(now, MgrInput::ConEvent(ConEvent::Up(id_root, true)), &mut out);
+        let hop0 = *mgr
+            .waves
+            .keys()
+            .find(|wid| mgr.waves[wid].reclaim.is_some())
+            .expect("hop 0 reclaim probe launched");
+        let new_ref = Referral {
+            path: Path::from("/a/b"),
+            ttl: Some(1),
+            addrs: GPooled::orphan(vec![
+                (new1, Auth::Anonymous),
+                (new2, Auth::Anonymous),
+            ]),
+        };
+        let mut ref_rep = RAWFROMWRITEPOOL.take();
+        ref_rep.push(FromWrite::Referral(new_ref));
+        mgr.step(
+            now,
+            MgrInput::ConEvent(ConEvent::BatchReply {
+                id: id_root,
+                op_id: hop0,
+                res: Ok(ref_rep),
+            }),
+            &mut out,
+        );
+
+        let hop1 = *mgr
+            .waves
+            .keys()
+            .find(|wid| mgr.waves[wid].reclaim.is_some())
+            .expect("hop 1 reclaim probe launched");
+        let id_new1 = mgr.members[&new1].id;
+        let id_new2 = mgr.members[&new2].id;
+
+        // new1 fails and completes its wave slot, then new2 reports Down before its
+        // BatchReply(Err). new1 must not be reaped mid-wave and the group must migrate
+        // to [new1, new2] when hop1 ends.
+        mgr.step(
+            now,
+            MgrInput::ConEvent(ConEvent::Down(
+                id_new1,
+                PublishError::ResolverUnreachable,
+            )),
+            &mut out,
+        );
+        mgr.step(
+            now,
+            MgrInput::ConEvent(ConEvent::BatchReply {
+                id: id_new1,
+                op_id: hop1,
+                res: Err(()),
+            }),
+            &mut out,
+        );
+        mgr.step(
+            now,
+            MgrInput::ConEvent(ConEvent::Down(
+                id_new2,
+                PublishError::ResolverUnreachable,
+            )),
+            &mut out,
+        );
+        assert!(mgr.members.contains_key(&new1));
+        mgr.step(
+            now,
+            MgrInput::ConEvent(ConEvent::BatchReply {
+                id: id_new2,
+                op_id: hop1,
+                res: Err(()),
+            }),
+            &mut out,
+        );
+
+        let gid = mgr.desired[&key].group;
+        assert_eq!(
+            mgr.groups[&gid].target,
+            Target::Cluster(MemberSet::from_slice(&[new1, new2]))
+        );
     }
 }
