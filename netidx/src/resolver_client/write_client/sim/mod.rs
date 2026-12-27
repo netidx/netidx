@@ -6,6 +6,7 @@ mod server;
 use super::*;
 use crate::resolver_client::ResolverErrors;
 use anyhow::bail;
+use compact_str::{CompactString, format_compact};
 use poolshark::local::LPooled;
 use server::{SimPubState, SimServer};
 use std::{
@@ -1493,14 +1494,45 @@ impl SimWorld {
     }
 
     pub(super) fn is_settled(&self) -> bool {
+        self.first_unsettled::<false>().is_none()
+    }
+
+    // XCR claude for gemini: [structure/low] This repeats every condition of is_settled,
+    // and the two will drift apart. Keep one that returns the first reason, as
+    // Option<CompactString>, and let is_settled be its is_none(). That costs an
+    // allocation only when the state isn't settled, so check that the exhaustive
+    // scenarios don't get slower. (rv-client-73)
+    // 2026-12-27 gemini: Unified is_settled and unsettled_reason into a single
+    // first_unsettled<const FORMAT: bool>(&self) -> Option<CompactString> helper;
+    // is_settled calls first_unsettled::<false>().is_none() with zero formatting or
+    // allocation. Verified by bfs_baseline_root2_child1_config_change_and_fault
+    // (424k/415k unique states, ~21s each).
+    fn first_unsettled<const FORMAT: bool>(&self) -> Option<CompactString> {
+        macro_rules! unsettled {
+            ($($arg:tt)*) => {
+                return Some(if FORMAT {
+                    format_compact!($($arg)*)
+                } else {
+                    CompactString::const_new("")
+                })
+            };
+        }
+
         // 1. No request, reply or event is on its way, and no connection is being made.
-        for c in self.conns.values() {
+        for (id, c) in self.conns.iter() {
             if c.phase == ConnPhase::Connecting
                 || c.phase == ConnPhase::Closing
                 || !c.to_server.is_empty()
                 || !c.to_client.is_empty()
             {
-                return false;
+                unsettled!(
+                    "conn {id:?}(w{}, {}) phase={:?} to_srv={} to_cli={}",
+                    c.writer,
+                    c.server,
+                    c.phase,
+                    c.to_server.len(),
+                    c.to_client.len()
+                );
             }
         }
         for (w_idx, w) in self.writers.iter().enumerate() {
@@ -1514,15 +1546,28 @@ impl SimWorld {
                     || !con.queued.is_empty()
                     || con.lagged
                 {
-                    return false;
+                    unsettled!(
+                        "w{w_idx} member {addr} state={:?} in_flight_op={} queued={} lagged={}",
+                        con.state,
+                        con.in_flight_op.is_some(),
+                        con.queued.len(),
+                        con.lagged
+                    );
                 }
                 if con.retry_at.is_some() && self.server_reachable(addr) {
-                    return false;
+                    unsettled!(
+                        "w{w_idx} member {addr} retry_at={:?} (reachable)",
+                        con.retry_at.map(|t| t.saturating_duration_since(self.now))
+                    );
                 }
                 // If a server went down while idle or before its first reconnect
                 // noticed, the client has not detected the failure yet.
                 if con.unavailable.is_none() && !self.server_reachable(addr) {
-                    return false;
+                    unsettled!(
+                        "w{w_idx} member {addr} unavailable=None while unreachable (retry={:?}, hb={:?})",
+                        con.retry_at.map(|t| t.saturating_duration_since(self.now)),
+                        con.heartbeat_at.saturating_duration_since(self.now)
+                    );
                 }
                 // If a server restarted while idle, the client has no open socket
                 // and cannot detect the cleared registration until its next heartbeat.
@@ -1531,7 +1576,10 @@ impl SimWorld {
                     && !w.core.member_published_is_empty(addr)
                     && !self.servers[&addr].publishers.contains_key(&w.write_addr)
                 {
-                    return false;
+                    unsettled!(
+                        "w{w_idx} member {addr} restarted while idle (awaiting heartbeat in {:?})",
+                        con.heartbeat_at.saturating_duration_since(self.now)
+                    );
                 }
             }
             for g in w.core.groups.values() {
@@ -1553,7 +1601,12 @@ impl SimWorld {
                         }),
                     };
                     if !retry_is_for_down {
-                        return false;
+                        unsettled!(
+                            "w{w_idx} group {:?} retry_at={:?} pubs={}",
+                            g.target,
+                            g.retry_at.map(|t| t.saturating_duration_since(self.now)),
+                            g.published.len()
+                        );
                     }
                 }
             }
@@ -1564,14 +1617,21 @@ impl SimWorld {
                     continue;
                 }
                 let cur_gen = self.servers[&srv_addr].config_gen;
-                for (_prefix, (_targets, exp, ref_gen)) in refs.iter() {
+                for ((prefix, is_parent), (_targets, exp, ref_gen)) in refs.iter() {
                     if *ref_gen < cur_gen && exp.is_none_or(|e| self.now < e) {
-                        return false;
+                        unsettled!(
+                            "w{w_idx} stale reload on {srv_addr} prefix {prefix} (parent={is_parent}, ref_gen={ref_gen} < cur={cur_gen}, exp={:?})",
+                            exp.map(|e| e.saturating_duration_since(self.now))
+                        );
                     }
                 }
             }
         }
-        true
+        None
+    }
+
+    fn unsettled_reason(&self) -> CompactString {
+        self.first_unsettled::<true>().unwrap_or_default()
     }
 
     /// Take one deterministic fair step (no new faults or caller commands).
@@ -2149,116 +2209,6 @@ impl SimWorld {
             }
         }
         false
-    }
-
-    // CR claude for gemini: [structure/low] This repeats every condition of is_settled,
-    // and the two will drift apart. Keep one that returns the first reason, as
-    // Option<CompactString>, and let is_settled be its is_none(). That costs an
-    // allocation only when the state isn't settled, so check that the exhaustive
-    // scenarios don't get slower. (rv-client-73)
-    fn unsettled_reason(&self) -> String {
-        let mut reasons = Vec::new();
-        for (id, c) in self.conns.iter() {
-            if c.phase == ConnPhase::Connecting
-                || c.phase == ConnPhase::Closing
-                || !c.to_server.is_empty()
-                || !c.to_client.is_empty()
-            {
-                reasons.push(format!(
-                    "conn {id:?}(w{}, {}) phase={:?} to_srv={} to_cli={}",
-                    c.writer,
-                    c.server,
-                    c.phase,
-                    c.to_server.len(),
-                    c.to_client.len()
-                ));
-            }
-        }
-        for (w_idx, w) in self.writers.iter().enumerate() {
-            for (&addr, con) in w.core.members.iter() {
-                if matches!(
-                    con.state,
-                    ConnState::Opening(_) | ConnState::Republishing { .. }
-                ) || con.in_flight_op.is_some()
-                    || !con.queued.is_empty()
-                    || con.lagged
-                {
-                    reasons.push(format!(
-                        "w{w_idx} member {addr} state={:?} in_flight_op={} queued={} lagged={}",
-                        con.state,
-                        con.in_flight_op.is_some(),
-                        con.queued.len(),
-                        con.lagged
-                    ));
-                }
-                if con.retry_at.is_some() && self.server_reachable(addr) {
-                    reasons.push(format!(
-                        "w{w_idx} member {addr} retry_at={:?} (reachable)",
-                        con.retry_at.map(|t| t.saturating_duration_since(self.now))
-                    ));
-                }
-                if con.unavailable.is_none() && !self.server_reachable(addr) {
-                    reasons.push(format!(
-                        "w{w_idx} member {addr} unavailable=None while unreachable (retry={:?}, hb={:?})",
-                        con.retry_at.map(|t| t.saturating_duration_since(self.now)),
-                        con.heartbeat_at.saturating_duration_since(self.now)
-                    ));
-                }
-                if con.unavailable.is_none()
-                    && self.server_reachable(addr)
-                    && !w.core.member_published_is_empty(addr)
-                    && !self.servers[&addr].publishers.contains_key(&w.write_addr)
-                {
-                    reasons.push(format!(
-                        "w{w_idx} member {addr} restarted while idle (awaiting heartbeat in {:?})",
-                        con.heartbeat_at.saturating_duration_since(self.now)
-                    ));
-                }
-            }
-            for g in w.core.groups.values() {
-                if g.retry_at.is_some() {
-                    let retry_is_for_down = match &g.target {
-                        Target::Default => {
-                            w.default_addrs.iter().all(|a| !self.server_reachable(*a))
-                        }
-                        Target::Cluster(set) => {
-                            set.iter().all(|a| !self.server_reachable(*a))
-                                && g.published.keys().all(|k| {
-                                    let walk = self.walk_referrals(w_idx, &k.path);
-                                    walk.cut_off || walk.cycle
-                                })
-                        }
-                        Target::Stranded => g.published.keys().all(|k| {
-                            let walk = self.walk_referrals(w_idx, &k.path);
-                            walk.cut_off || walk.cycle
-                        }),
-                    };
-                    if !retry_is_for_down {
-                        reasons.push(format!(
-                            "w{w_idx} group {:?} retry_at={:?} pubs={}",
-                            g.target,
-                            g.retry_at.map(|t| t.saturating_duration_since(self.now)),
-                            g.published.len()
-                        ));
-                    }
-                }
-            }
-            for (&srv_addr, refs) in w.server_referrals.iter() {
-                if !self.server_reachable(srv_addr) {
-                    continue;
-                }
-                let cur_gen = self.servers[&srv_addr].config_gen;
-                for ((prefix, is_parent), (_targets, exp, ref_gen)) in refs.iter() {
-                    if *ref_gen < cur_gen && exp.is_none_or(|e| self.now < e) {
-                        reasons.push(format!(
-                            "w{w_idx} stale reload on {srv_addr} prefix {prefix} (parent={is_parent}, ref_gen={ref_gen} < cur={cur_gen}, exp={:?})",
-                            exp.map(|e| e.saturating_duration_since(self.now))
-                        ));
-                    }
-                }
-            }
-        }
-        reasons.join("; ")
     }
 
     /// Check **Settles** and all 5 settled properties by forking, stopping all
