@@ -67,15 +67,10 @@ fn clone_reclaim_state(src: &ReclaimState) -> ReclaimState {
     ReclaimState {
         from_group: src.from_group,
         prefix: src.prefix.clone(),
-        origin_set: src.origin_set.clone(),
         any_reply: src.any_reply,
-        still_owned: src.still_owned,
-        keep_from: src.keep_from,
         served: src.served,
-        served_by: clone_lpooled_vec(&src.served_by),
+        replied_members: clone_lpooled_vec(&src.replied_members),
         accepted_by: clone_lpooled_vec(&src.accepted_by),
-        kept_in_from: clone_lpooled_vec(&src.kept_in_from),
-        extra_keepers: clone_lpooled_vec(&src.extra_keepers),
         referred_to: clone_lpooled_vec(&src.referred_to),
     }
 }
@@ -88,7 +83,6 @@ fn clone_wave_item(src: &WaveItem) -> WaveItem {
         key: src.key.clone(),
         hop_gen: src.hop_gen,
         settled_for_caller: src.settled_for_caller,
-        probe: src.probe.clone(),
     }
 }
 
@@ -141,7 +135,6 @@ impl Core {
                     unavailable: con.unavailable,
                     refused: con.refused.clone(),
                     referred: clone_member_referrals(&con.referred),
-                    parent_referred: con.parent_referred.clone(),
                     in_flight: con.in_flight,
                     sent_keys: con.sent_keys.clone(),
                     repub_sent_keys: con.repub_sent_keys.clone(),
@@ -161,11 +154,6 @@ impl Core {
             .collect();
         let referred_by =
             self.referred_by.iter().map(|(&a, v)| (a, clone_lpooled_vec(v))).collect();
-        let pending_shrinks = self
-            .pending_shrinks
-            .iter()
-            .map(|(&a, v)| (a, clone_lpooled_vec(v)))
-            .collect();
         let send_reqs = self
             .send_reqs
             .iter()
@@ -223,10 +211,8 @@ impl Core {
             .map(|p| PendingReclaimProbe {
                 from_group: p.from_group,
                 sample_key: p.sample_key.clone(),
-                origin_set: p.origin_set.clone(),
                 prefix: p.prefix.clone(),
                 probe_target: p.probe_target.clone(),
-                full_target: p.full_target.clone(),
                 trigger: p.trigger,
             })
             .collect();
@@ -248,12 +234,11 @@ impl Core {
             desired: self.desired.clone(),
             migrating,
             in_flight_keys,
+            in_flight_wire_pubs: self.in_flight_wire_pubs.clone(),
             members,
             con_to_member: self.con_to_member.clone(),
             last_reported: self.last_reported.clone(),
-            expired_referrals: clone_lpooled_vec(&self.expired_referrals),
             referred_by,
-            pending_shrinks,
             send_reqs,
             split_slots: self.split_slots.clone(),
             clear_reqs,
@@ -2043,12 +2028,11 @@ impl SimWorld {
                                 .filter(|(_, v)| !v.is_empty())
                                 .collect();
                             errs.push(format!(
-                                "Told: writer {w_idx} path {path} reports unjustified error {err:?} (told={told}, keepers={:?}, down={}, cycle={}, grp={grp:?}, members={members_st:?}, default={:?}, router={router_dump:?}, mem_refs={ref_dump:?}, pending_shrinks={:?}, servers={srv_dump:?})",
+                                "Told: writer {w_idx} path {path} reports unjustified error {err:?} (told={told}, keepers={:?}, down={}, cycle={}, grp={grp:?}, members={members_st:?}, default={:?}, router={router_dump:?}, mem_refs={ref_dump:?}, servers={srv_dump:?})",
                                 walk.keepers,
                                 walk.leads_to_down,
                                 walk.cycle,
                                 w.default_addrs,
-                                w.core.pending_shrinks,
                             ));
                         }
                     }
@@ -2233,21 +2217,17 @@ impl SimWorld {
                             )
                         })
                         .collect();
-                    let wvs: Vec<(Target, Vec<(Option<Path>, ProbeKind)>)> = wr
+                    let wvs: Vec<(Target, bool, Vec<Option<Path>>)> = wr
                         .core
                         .waves
                         .values()
                         .map(|wv| {
                             (
                                 wv.target.clone(),
+                                wv.reclaim.is_some(),
                                 wv.items
                                     .iter()
-                                    .map(|it| {
-                                        (
-                                            it.key.as_ref().map(|k| k.path.clone()),
-                                            it.probe.clone(),
-                                        )
-                                    })
+                                    .map(|it| it.key.as_ref().map(|k| k.path.clone()))
                                     .collect(),
                             )
                         })
@@ -2256,14 +2236,10 @@ impl SimWorld {
                         .core
                         .pending_reclaim_probes
                         .iter()
-                        .map(|p| {
-                            (&p.from_group, &p.prefix, &p.probe_target, &p.full_target)
-                        })
+                        .map(|p| (&p.from_group, &p.prefix, &p.probe_target))
                         .collect();
                     detail.push_str(&format!(
-                        "\nw{wi} groups={grps:?}\nw{wi} waves={wvs:?}\nw{wi} pending_reclaim={prp:?}\nw{wi} expired_ref={:?}\nw{wi} pending_shrinks={:?}",
-                        wr.core.expired_referrals,
-                        wr.core.pending_shrinks
+                        "\nw{wi} groups={grps:?}\nw{wi} waves={wvs:?}\nw{wi} pending_reclaim={prp:?}"
                     ));
                 }
                 let tail = if w.record_trace {

@@ -125,14 +125,6 @@ enum CanonicalReqSlot {
     Clear(usize),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum CanonicalProbeKind {
-    None,
-    Shrink { old_set: MemberSet, remove: MemberSet },
-    Grow { old_set: MemberSet },
-    Reclaim { from_group: usize, prefix: Path },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CanonicalQueuedOp {
     op: usize,
@@ -149,9 +141,16 @@ enum CanonicalInFlightOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CanonicalRefEntry {
+    target: MemberSet,
+    exp: Option<Duration>,
+    stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CanonicalMemberReferrals {
-    children: BTreeMap<Path, (MemberSet, Option<Duration>)>,
-    parent: Option<(MemberSet, Option<Duration>)>,
+    children: BTreeMap<Path, CanonicalRefEntry>,
+    parent: Option<CanonicalRefEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -178,7 +177,6 @@ struct CanonicalMemberCon {
     unavailable: Option<CanonicalUnavailable>,
     refused: BTreeMap<PubKey, u64>,
     referred: CanonicalMemberReferrals,
-    parent_referred: Option<(MemberSet, Option<Duration>)>,
     in_flight: usize,
     sent_keys: SentKeys,
     repub_sent_keys: SentKeys,
@@ -199,15 +197,10 @@ struct CanonicalTargetGroup {
 struct CanonicalReclaimState {
     from_group: usize,
     prefix: Path,
-    origin_set: MemberSet,
     any_reply: bool,
-    still_owned: bool,
-    keep_from: bool,
     served: bool,
-    served_by: Vec<SocketAddr>,
+    replied_members: Vec<SocketAddr>,
     accepted_by: Vec<SocketAddr>,
-    kept_in_from: Vec<SocketAddr>,
-    extra_keepers: Vec<SocketAddr>,
     referred_to: Vec<CanonicalReferral>,
 }
 
@@ -215,10 +208,8 @@ struct CanonicalReclaimState {
 struct CanonicalPendingReclaimProbe {
     from_group: usize,
     sample_key: PubKey,
-    origin_set: MemberSet,
     prefix: Path,
     probe_target: Target,
-    full_target: Option<Target>,
     trigger: Option<SocketAddr>,
 }
 
@@ -230,7 +221,6 @@ struct CanonicalWaveItem {
     key: Option<PubKey>,
     hop_gen: u64,
     settled_for_caller: bool,
-    probe: CanonicalProbeKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,9 +265,7 @@ struct CanonicalCore {
     members: BTreeMap<SocketAddr, CanonicalMemberCon>,
     con_to_member: BTreeMap<usize, SocketAddr>,
     last_reported: BTreeMap<Path, u64>,
-    expired_referrals: Vec<(Path, MemberSet)>,
     referred_by: BTreeMap<SocketAddr, Vec<Path>>,
-    pending_shrinks: BTreeMap<SocketAddr, Vec<(Path, MemberSet)>>,
     send_reqs: BTreeMap<
         usize,
         (
@@ -541,12 +529,11 @@ impl SimWorld {
                 desired,
                 migrating,
                 in_flight_keys,
+                in_flight_wire_pubs: _,
                 members,
                 con_to_member,
                 last_reported,
-                expired_referrals,
                 referred_by,
-                pending_shrinks,
                 send_reqs,
                 split_slots,
                 clear_reqs,
@@ -764,12 +751,6 @@ impl SimWorld {
                     let next = group_ranks.len();
                     group_ranks.entry(rc.from_group).or_insert(next);
                 }
-                for it in wv.items.iter() {
-                    if let ProbeKind::Reclaim { from_group, .. } = &it.probe {
-                        let next = group_ranks.len();
-                        group_ranks.entry(*from_group).or_insert(next);
-                    }
-                }
             }
             for p in pending_reclaim_probes.iter() {
                 let next = group_ranks.len();
@@ -906,7 +887,6 @@ impl SimWorld {
                         unavailable,
                         refused,
                         referred,
-                        parent_referred,
                         in_flight,
                         sent_keys,
                         repub_sent_keys,
@@ -941,16 +921,17 @@ impl SimWorld {
                         ConnState::Ready(c) => CanonicalConnState::Ready(con_ranks[&c]),
                     };
                     let MemberReferrals { children, parent } = referred;
+                    let norm_ref_entry = |e: &RefEntry| CanonicalRefEntry {
+                        target: e.target.clone(),
+                        exp: e.exp.map(|t| deadline_rem(now, t)),
+                        stale: e.stale,
+                    };
                     let canon_referred = CanonicalMemberReferrals {
                         children: children
                             .iter()
-                            .map(|(p, (s, e))| {
-                                (p.clone(), (s.clone(), e.map(|t| deadline_rem(now, t))))
-                            })
+                            .map(|(p, e)| (p.clone(), norm_ref_entry(e)))
                             .collect(),
-                        parent: parent
-                            .as_ref()
-                            .map(|(s, e)| (s.clone(), e.map(|t| deadline_rem(now, t)))),
+                        parent: parent.as_ref().map(norm_ref_entry),
                     };
                     (
                         addr,
@@ -986,9 +967,6 @@ impl SimWorld {
                                 .map(|(k, &e)| (k.clone(), e as u64))
                                 .collect(),
                             referred: canon_referred,
-                            parent_referred: parent_referred.as_ref().map(|(s, e)| {
-                                (s.clone(), e.map(|t| deadline_rem(now, t)))
-                            }),
                             in_flight: *in_flight,
                             sent_keys: sent_keys.clone(),
                             repub_sent_keys: repub_sent_keys.clone(),
@@ -1001,22 +979,6 @@ impl SimWorld {
 
             let canon_con_to_member: BTreeMap<usize, SocketAddr> =
                 con_to_member.iter().map(|(cid, &a)| (con_ranks[cid], a)).collect();
-
-            let canon_expired_referrals: Vec<(Path, MemberSet)> = {
-                let mut v: Vec<_> = expired_referrals.iter().cloned().collect();
-                v.sort();
-                v
-            };
-
-            let canon_pending_shrinks: BTreeMap<SocketAddr, Vec<(Path, MemberSet)>> =
-                pending_shrinks
-                    .iter()
-                    .map(|(&a, v)| {
-                        let mut sorted: Vec<_> = v.iter().cloned().collect();
-                        sorted.sort();
-                        (a, sorted)
-                    })
-                    .collect();
 
             let canon_send_reqs = send_reqs
                 .iter()
@@ -1089,7 +1051,6 @@ impl SimWorld {
                                 key,
                                 hop_gen,
                                 settled_for_caller,
-                                probe,
                             } = it;
                             CanonicalWaveItem {
                                 req: req.map(|s| match s {
@@ -1105,26 +1066,6 @@ impl SimWorld {
                                 key: key.clone(),
                                 hop_gen: norm_u64(&hop_ranks, *hop_gen),
                                 settled_for_caller: *settled_for_caller,
-                                probe: match probe {
-                                    ProbeKind::None => CanonicalProbeKind::None,
-                                    ProbeKind::Shrink { old_set, remove } => {
-                                        CanonicalProbeKind::Shrink {
-                                            old_set: old_set.clone(),
-                                            remove: remove.clone(),
-                                        }
-                                    }
-                                    ProbeKind::Grow { old_set } => {
-                                        CanonicalProbeKind::Grow {
-                                            old_set: old_set.clone(),
-                                        }
-                                    }
-                                    ProbeKind::Reclaim { from_group, prefix } => {
-                                        CanonicalProbeKind::Reclaim {
-                                            from_group: group_ranks[from_group],
-                                            prefix: prefix.clone(),
-                                        }
-                                    }
-                                },
                             }
                         })
                         .collect();
@@ -1132,29 +1073,19 @@ impl SimWorld {
                         let ReclaimState {
                             from_group,
                             prefix,
-                            origin_set,
                             any_reply,
-                            still_owned,
-                            keep_from,
                             served,
-                            served_by,
+                            replied_members,
                             accepted_by,
-                            kept_in_from,
-                            extra_keepers,
                             referred_to,
                         } = rc;
                         CanonicalReclaimState {
                             from_group: group_ranks[from_group],
                             prefix: prefix.clone(),
-                            origin_set: origin_set.clone(),
                             any_reply: *any_reply,
-                            still_owned: *still_owned,
-                            keep_from: *keep_from,
                             served: *served,
-                            served_by: served_by.iter().copied().collect(),
+                            replied_members: replied_members.iter().copied().collect(),
                             accepted_by: accepted_by.iter().copied().collect(),
-                            kept_in_from: kept_in_from.iter().copied().collect(),
-                            extra_keepers: extra_keepers.iter().copied().collect(),
                             referred_to: referred_to
                                 .iter()
                                 .map(|r| CanonicalReferral::from(&**r))
@@ -1182,19 +1113,15 @@ impl SimWorld {
                     let PendingReclaimProbe {
                         from_group,
                         sample_key,
-                        origin_set,
                         prefix,
                         probe_target,
-                        full_target,
                         trigger,
                     } = p;
                     CanonicalPendingReclaimProbe {
                         from_group: group_ranks[from_group],
                         sample_key: sample_key.clone(),
-                        origin_set: origin_set.clone(),
                         prefix: prefix.clone(),
                         probe_target: probe_target.clone(),
-                        full_target: full_target.clone(),
                         trigger: *trigger,
                     }
                 })
@@ -1222,12 +1149,10 @@ impl SimWorld {
                     .iter()
                     .map(|(p, e)| (p.clone(), e.0.bits()))
                     .collect(),
-                expired_referrals: canon_expired_referrals,
                 referred_by: referred_by
                     .iter()
                     .map(|(&a, ps)| (a, ps.iter().cloned().collect()))
                     .collect(),
-                pending_shrinks: canon_pending_shrinks,
                 send_reqs: canon_send_reqs,
                 split_slots: canon_split_slots,
                 clear_reqs: canon_clear_reqs,

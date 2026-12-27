@@ -77,18 +77,51 @@ fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
     iter::successors((path != "/").then_some(path), |p| Path::dirname(*p))
 }
 
+#[derive(Clone, Debug)]
+struct RefEntry {
+    target: MemberSet,
+    exp: Option<Instant>,
+    stale: bool,
+}
+
 /// Referrals reported by one member since its last (re)connect, ordered by path.
-/// A `"/"` entry is a parent referral and applies only to paths outside `default_path`.
-#[derive(Default)]
+/// A `"/"` entry is a parent referral and applies only to paths outside `mount`.
+#[derive(Default, Clone)]
 struct MemberReferrals {
-    children: BTreeMap<Path, (MemberSet, Option<Instant>)>,
-    parent: Option<(MemberSet, Option<Instant>)>,
+    children: BTreeMap<Path, RefEntry>,
+    parent: Option<RefEntry>,
 }
 
 impl MemberReferrals {
+    fn is_empty(&self) -> bool {
+        self.children.is_empty() && self.parent.is_none()
+    }
+
     fn clear(&mut self) {
         self.children.clear();
         self.parent = None;
+    }
+
+    fn clear_parent(&mut self) {
+        self.parent = None;
+    }
+
+    fn mark_all_stale(&mut self) {
+        if let Some(e) = &mut self.parent {
+            e.stale = true;
+            e.exp = None;
+        }
+        for e in self.children.values_mut() {
+            e.stale = true;
+            e.exp = None;
+        }
+    }
+
+    fn clear_all_stale(&mut self) {
+        if self.parent.as_ref().is_some_and(|e| e.stale) {
+            self.parent = None;
+        }
+        self.children.retain(|_, e| !e.stale);
     }
 
     fn insert(
@@ -97,10 +130,45 @@ impl MemberReferrals {
         target: MemberSet,
         exp: Option<Instant>,
     ) -> Option<MemberSet> {
+        let entry = RefEntry { target, exp, stale: false };
         if &*prefix == "/" {
-            self.parent.replace((target, exp)).map(|(s, _)| s)
+            self.parent.replace(entry).map(|e| e.target)
         } else {
-            self.children.insert(prefix, (target, exp)).map(|(s, _)| s)
+            self.children.insert(prefix, entry).map(|e| e.target)
+        }
+    }
+
+    fn insert_stale_if_absent(&mut self, prefix: Path, target: MemberSet) {
+        let entry = RefEntry { target, exp: None, stale: true };
+        if &*prefix == "/" {
+            if self.parent.is_none() {
+                self.parent = Some(entry);
+            }
+        } else {
+            self.children.entry(prefix).or_insert(entry);
+        }
+    }
+
+    fn remove_if_stale(&mut self, prefix: &Path) -> bool {
+        if &**prefix == "/" {
+            if self.parent.as_ref().is_some_and(|e| e.stale) {
+                self.parent = None;
+                return true;
+            }
+            false
+        } else if self.children.get(prefix).is_some_and(|e| e.stale) {
+            self.children.remove(prefix);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn has_stale(&self, prefix: &Path) -> bool {
+        if &**prefix == "/" {
+            self.parent.as_ref().is_some_and(|e| e.stale)
+        } else {
+            self.children.get(prefix).is_some_and(|e| e.stale)
         }
     }
 
@@ -112,73 +180,167 @@ impl MemberReferrals {
     ) -> Option<(&str, &MemberSet)> {
         if !self.children.is_empty() {
             for anc in path_ancestors(path) {
-                if let Some((k, (set, exp))) = self.children.get_key_value(anc)
-                    && exp.is_none_or(|t| t > now)
+                if let Some((k, e)) = self.children.get_key_value(anc)
+                    && e.exp.is_none_or(|t| t > now)
                 {
-                    return Some((&**k, set));
+                    return Some((&**k, &e.target));
                 }
             }
         }
-        if let Some((set, exp)) = &self.parent
-            && exp.is_none_or(|t| t > now)
-            && !Path::is_parent(mount, path)
+        if let Some(e) = &self.parent
+            && e.exp.is_none_or(|t| t > now)
+            && (&**mount == "/" || !Path::is_parent(mount, path))
         {
-            return Some(("/", set));
+            return Some(("/", &e.target));
         }
         None
     }
 
-    fn matches_exact(&self, now: Instant, prefix: &Path, target: &MemberSet) -> bool {
-        if &**prefix == "/" {
-            self.parent
-                .as_ref()
-                .is_some_and(|(s, e)| s == target && e.is_none_or(|t| t > now))
-        } else {
-            self.children
-                .get(prefix)
-                .is_some_and(|(s, e)| s == target && e.is_none_or(|t| t > now))
-        }
-    }
-
-    fn clear_for_path(&mut self, mount: &Path, path: &Path) {
+    fn lookup_confirmed(
+        &self,
+        now: Instant,
+        mount: &Path,
+        path: &Path,
+    ) -> Option<(&str, &MemberSet)> {
         if !self.children.is_empty() {
             for anc in path_ancestors(path) {
-                if self.children.contains_key(anc) {
-                    self.children.remove(anc);
+                if let Some((k, e)) = self.children.get_key_value(anc)
+                    && !e.stale
+                    && e.exp.is_none_or(|t| t > now)
+                {
+                    return Some((&**k, &e.target));
                 }
             }
         }
-        if self.parent.is_some() && !Path::is_parent(mount, path) {
+        if let Some(e) = &self.parent
+            && !e.stale
+            && e.exp.is_none_or(|t| t > now)
+            && (&**mount == "/" || !Path::is_parent(mount, path))
+        {
+            return Some(("/", &e.target));
+        }
+        None
+    }
+
+    fn matches_exact_confirmed(
+        &self,
+        now: Instant,
+        prefix: &Path,
+        target: &MemberSet,
+    ) -> bool {
+        if &**prefix == "/" {
+            self.parent.as_ref().is_some_and(|e| {
+                !e.stale && e.target == *target && e.exp.is_none_or(|t| t > now)
+            })
+        } else {
+            self.children.get(prefix).is_some_and(|e| {
+                !e.stale && e.target == *target && e.exp.is_none_or(|t| t > now)
+            })
+        }
+    }
+
+    fn clear_for_path(
+        &mut self,
+        mount: &Path,
+        path: &Path,
+        cleared: &mut LPooled<Vec<Path>>,
+    ) {
+        if !self.children.is_empty() {
+            let mut to_rm: LPooled<Vec<Path>> = LPooled::take();
+            for anc in path_ancestors(path) {
+                if let Some((k, _)) = self.children.get_key_value(anc) {
+                    to_rm.push(k.clone());
+                }
+            }
+            for k in to_rm.drain(..) {
+                self.children.remove(&k);
+                if !cleared.contains(&k) {
+                    cleared.push(k);
+                }
+            }
+        }
+        if self.parent.is_some() && (&**mount == "/" || !Path::is_parent(mount, path)) {
             self.parent = None;
+            let root = Path::from(literal!("/"));
+            if !cleared.contains(&root) {
+                cleared.push(root);
+            }
+        }
+    }
+
+    fn clear_stale_for_path(
+        &mut self,
+        mount: &Path,
+        path: &Path,
+        cleared: &mut LPooled<Vec<Path>>,
+    ) {
+        if !self.children.is_empty() {
+            let mut to_rm: LPooled<Vec<Path>> = LPooled::take();
+            for anc in path_ancestors(path) {
+                if let Some((k, e)) = self.children.get_key_value(anc)
+                    && e.stale
+                {
+                    to_rm.push(k.clone());
+                }
+            }
+            for k in to_rm.drain(..) {
+                self.children.remove(&k);
+                if !cleared.contains(&k) {
+                    cleared.push(k);
+                }
+            }
+        }
+        if self.parent.as_ref().is_some_and(|e| e.stale)
+            && (&**mount == "/" || !Path::is_parent(mount, path))
+        {
+            self.parent = None;
+            let root = Path::from(literal!("/"));
+            if !cleared.contains(&root) {
+                cleared.push(root);
+            }
         }
     }
 
     fn next_expiry(&self) -> Option<Instant> {
-        let parent_exp = self.parent.as_ref().and_then(|(_, e)| *e);
-        let child_exp = self.children.values().filter_map(|(_, e)| *e).min();
+        let parent_exp = self.parent.as_ref().and_then(|e| e.exp);
+        let child_exp = self.children.values().filter_map(|e| e.exp).min();
         match (parent_exp, child_exp) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
     }
 
-    fn take_expired(&mut self, now: Instant, out: &mut LPooled<Vec<(Path, MemberSet)>>) {
-        if self.parent.as_ref().is_some_and(|(_, e)| e.is_some_and(|t| t <= now))
-            && let Some((set, _)) = self.parent.take()
+    fn mark_expired_stale(
+        &mut self,
+        now: Instant,
+        out: &mut LPooled<Vec<(Path, MemberSet)>>,
+    ) {
+        if let Some(e) = &mut self.parent
+            && e.exp.is_some_and(|t| t <= now)
         {
-            out.push((Path::from(literal!("/")), set));
+            e.stale = true;
+            e.exp = None;
+            out.push((Path::from(literal!("/")), e.target.clone()));
         }
-        if !self.children.is_empty() {
-            let mut expired_keys: LPooled<Vec<Path>> = LPooled::take();
-            for (p, (_, exp)) in self.children.iter() {
-                if exp.is_some_and(|t| t <= now) {
-                    expired_keys.push(p.clone());
-                }
+        for (p, e) in self.children.iter_mut() {
+            if e.exp.is_some_and(|t| t <= now) {
+                e.stale = true;
+                e.exp = None;
+                out.push((p.clone(), e.target.clone()));
             }
-            for p in expired_keys.drain(..) {
-                if let Some((set, _)) = self.children.remove(&p) {
-                    out.push((p, set));
-                }
+        }
+    }
+
+    fn stale_prefixes(&self, out: &mut LPooled<Vec<Path>>) {
+        if self.parent.as_ref().is_some_and(|e| e.stale) {
+            let root = Path::from(literal!("/"));
+            if !out.contains(&root) {
+                out.push(root);
+            }
+        }
+        for (p, e) in self.children.iter() {
+            if e.stale && !out.contains(p) {
+                out.push(p.clone());
             }
         }
     }
@@ -187,13 +349,13 @@ impl MemberReferrals {
         let parent = self
             .parent
             .as_ref()
-            .filter(|(_, e)| e.is_none_or(|t| t > now))
-            .map(|(s, _)| (Path::from(literal!("/")), s));
+            .filter(|e| e.exp.is_none_or(|t| t > now))
+            .map(|e| (Path::from(literal!("/")), &e.target));
         let children = self
             .children
             .iter()
-            .filter(move |(_, (_, e))| e.is_none_or(|t| t > now))
-            .map(|(p, (s, _))| (p.clone(), s));
+            .filter(move |(_, e)| e.exp.is_none_or(|t| t > now))
+            .map(|(p, e)| (p.clone(), &e.target));
         parent.into_iter().chain(children)
     }
 }
@@ -594,7 +756,6 @@ struct MemberCon {
     unavailable: Option<Unavailable>,
     refused: BTreeMap<PubKey, PublishError>,
     referred: MemberReferrals,
-    parent_referred: Option<(MemberSet, Option<Instant>)>,
     in_flight: usize,
     sent_keys: SentKeys,
     repub_sent_keys: SentKeys,
@@ -678,36 +839,21 @@ enum ReqSlot {
     Clear(ReqId),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProbeKind {
-    None,
-    Shrink { old_set: MemberSet, remove: MemberSet },
-    Grow { old_set: MemberSet },
-    Reclaim { from_group: GroupId, prefix: Path },
-}
-
 struct ReclaimState {
     from_group: GroupId,
     prefix: Path,
-    origin_set: MemberSet,
     any_reply: bool,
-    still_owned: bool,
-    keep_from: bool,
     served: bool,
-    served_by: LPooled<Vec<SocketAddr>>,
+    replied_members: LPooled<Vec<SocketAddr>>,
     accepted_by: LPooled<Vec<SocketAddr>>,
-    kept_in_from: LPooled<Vec<SocketAddr>>,
-    extra_keepers: LPooled<Vec<SocketAddr>>,
     referred_to: LPooled<Vec<Arc<Referral>>>,
 }
 
 struct PendingReclaimProbe {
     from_group: GroupId,
     sample_key: PubKey,
-    origin_set: MemberSet,
     prefix: Path,
     probe_target: Target,
-    full_target: Option<Target>,
     trigger: Option<SocketAddr>,
 }
 
@@ -718,7 +864,6 @@ struct WaveItem {
     key: Option<PubKey>,
     hop_gen: u64,
     settled_for_caller: bool,
-    probe: ProbeKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -763,14 +908,13 @@ pub(super) struct Core {
     migrating: AHashMap<PubKey, LPooled<Vec<SocketAddr>>>,
     /// Sparse per-key wire tracking while waves are in flight; empty in steady state.
     in_flight_keys: AHashMap<PubKey, KeyFlight>,
+    /// Per-member count of `WireState::Published` entries in `in_flight_keys`.
+    in_flight_wire_pubs: AHashMap<SocketAddr, usize>,
     members: BTreeMap<SocketAddr, MemberCon>,
     con_to_member: AHashMap<ConId, SocketAddr>,
     last_reported: AHashMap<Path, PublishErrors>,
-    expired_referrals: LPooled<Vec<(Path, MemberSet)>>,
     /// Prefixes each member has referred away (excluding `default_ref.path`).
     referred_by: BTreeMap<SocketAddr, LPooled<Vec<Path>>>,
-    /// Cluster sets that left a member out while it was still up, for `check_shrink_on_down`.
-    pending_shrinks: AHashMap<SocketAddr, LPooled<Vec<(Path, MemberSet)>>>,
     send_reqs: AHashMap<ReqId, ClientReq>,
     /// Tracks a `ReqSlot::Send` cloned across a split wave (e.g. a sibling stays
     /// pending while another sibling's referral launches a hop wave): `(live_refs, settled)`.
@@ -841,12 +985,11 @@ impl Core {
             desired: AHashMap::default(),
             migrating: AHashMap::default(),
             in_flight_keys: AHashMap::default(),
+            in_flight_wire_pubs: AHashMap::default(),
             members: BTreeMap::new(),
             con_to_member: AHashMap::default(),
             last_reported: AHashMap::default(),
-            expired_referrals: LPooled::take(),
             referred_by: BTreeMap::new(),
-            pending_shrinks: AHashMap::default(),
             send_reqs: AHashMap::default(),
             split_slots: AHashMap::default(),
             clear_reqs: AHashMap::default(),
