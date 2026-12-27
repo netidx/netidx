@@ -35,10 +35,10 @@ use std::{
 };
 use tokio::task::JoinSet;
 
-const MOUNTS: [&str; 5] = ["/", "/a", "/a/b", "/a/b/c", "/d"];
-const DIRS: [&str; 5] = ["/t", "/a", "/a/b", "/a/b/c", "/d"];
-const MAX_HOSTS: usize = 8;
-const WRITERS: usize = 3;
+pub(crate) const MOUNTS: [&str; 5] = ["/", "/a", "/a/b", "/a/b/c", "/d"];
+pub(crate) const DIRS: [&str; 5] = ["/t", "/a", "/a/b", "/a/b/c", "/d"];
+pub(crate) const MAX_HOSTS: usize = 8;
+pub(crate) const WRITERS: usize = 3;
 const READERS: usize = 4;
 const STEPS: usize = 40;
 
@@ -57,15 +57,15 @@ static ALLOW: LazyLock<Allow> = LazyLock::new(|| {
     Allow { list_under: on("list_under"), hang: on("hang") }
 });
 
-struct Name {
-    path: Path,
+pub(crate) struct Name {
+    pub(crate) path: Path,
     /// the only writer that publishes it, which may then change its flags
-    only: Option<usize>,
-    flags: u32,
+    pub(crate) only: Option<usize>,
+    pub(crate) flags: u32,
     /// it may be a default publisher's base
-    base: bool,
+    pub(crate) base: bool,
     /// the default base it is, or is under
-    under: Option<usize>,
+    pub(crate) under: Option<usize>,
 }
 
 impl Name {
@@ -74,7 +74,7 @@ impl Name {
     }
 }
 
-static NAMES: LazyLock<Vec<Name>> = LazyLock::new(|| {
+pub(crate) static NAMES: LazyLock<Vec<Name>> = LazyLock::new(|| {
     let mut names = vec![];
     for (i, dir) in DIRS.iter().enumerate() {
         let base = names.len() + 3;
@@ -92,17 +92,17 @@ static NAMES: LazyLock<Vec<Name>> = LazyLock::new(|| {
 });
 
 #[derive(Debug, Clone, PartialEq)]
-struct Cluster {
-    mount: &'static str,
-    hosts: Vec<usize>,
+pub(crate) struct Cluster {
+    pub(crate) mount: &'static str,
+    pub(crate) hosts: Vec<usize>,
 }
 
 /// A tree of clusters. A cluster's parent is the nearest one mounted above it.
 #[derive(Debug, Clone)]
-struct Layout(Vec<Cluster>);
+pub(crate) struct Layout(pub(crate) Vec<Cluster>);
 
 impl Layout {
-    fn random(rng: &mut StdRng, hosts: &mut Range<usize>) -> Layout {
+    pub(crate) fn random(rng: &mut StdRng, hosts: &mut Range<usize>) -> Layout {
         let mut l = Layout(vec![]);
         l.mount(rng, "/", hosts);
         for _ in 0..rng.random_range(0..3) {
@@ -127,7 +127,7 @@ impl Layout {
 
     /// A client goes on using a referral for as long as it lives. Writers find out
     /// from the parent that it has changed, and readers are left out ([`Plan::blind`]).
-    fn changed(&self, rng: &mut StdRng, new: &mut Range<usize>) -> Layout {
+    pub(crate) fn changed(&self, rng: &mut StdRng, new: &mut Range<usize>) -> Layout {
         let mut l = self.clone();
         let i = rng.random_range(0..l.0.len());
         match rng.random_range(0..8) {
@@ -167,18 +167,18 @@ impl Layout {
         l
     }
 
-    fn above(&self, path: &str) -> Option<&Cluster> {
+    pub(crate) fn above(&self, path: &str) -> Option<&Cluster> {
         self.0
             .iter()
             .filter(|c| c.mount != path && Path::is_parent(c.mount, path))
             .max_by_key(|c| Path::levels(c.mount))
     }
 
-    fn of_host(&self, host: usize) -> Option<&Cluster> {
+    pub(crate) fn of_host(&self, host: usize) -> Option<&Cluster> {
         self.0.iter().find(|c| c.hosts.contains(&host))
     }
 
-    fn view(&self, host: usize) -> Option<View> {
+    pub(crate) fn view(&self, host: usize) -> Option<View> {
         let c = self.of_host(host)?;
         let below = self.0.iter().filter(|b| self.above(b.mount) == Some(c));
         Some(View {
@@ -191,10 +191,10 @@ impl Layout {
 
 /// What a running resolver was told about the tree.
 #[derive(Debug, Clone, PartialEq)]
-struct View {
-    cluster: Cluster,
-    parent: Option<Vec<usize>>,
-    children: BTreeMap<&'static str, Vec<usize>>,
+pub(crate) struct View {
+    pub(crate) cluster: Cluster,
+    pub(crate) parent: Option<Vec<usize>>,
+    pub(crate) children: BTreeMap<&'static str, Vec<usize>>,
 }
 
 impl View {
@@ -208,7 +208,7 @@ impl View {
     }
 
     /// Take from `new` what a resolver takes without a restart.
-    fn reload(&mut self, new: View) {
+    pub(crate) fn reload(&mut self, new: View) {
         self.parent = new.parent;
         for (mount, hosts) in new.children {
             self.children.entry(mount).and_modify(|h| *h = hosts);
@@ -217,7 +217,7 @@ impl View {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum What {
+pub(crate) enum What {
     Publish(Option<u32>),
     PublishDefault,
     Unpublish,
@@ -225,7 +225,7 @@ enum What {
 }
 
 #[derive(Clone, Copy)]
-struct Item(What, usize);
+pub(crate) struct Item(pub(crate) What, pub(crate) usize);
 
 impl fmt::Debug for Item {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -234,7 +234,7 @@ impl fmt::Debug for Item {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Wait {
+pub(crate) enum Wait {
     Reply,
     /// drop the call after this many milliseconds
     GiveUp(u64),
@@ -243,7 +243,7 @@ enum Wait {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Write(usize, Vec<Item>, Wait),
     Clear(usize),
     /// Look everything up, so the reader has referrals from this moment.
@@ -265,22 +265,22 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-struct Plan {
-    seed: u64,
-    referral_ttl: Option<u16>,
-    layouts: Vec<Layout>,
+pub(crate) struct Plan {
+    pub(crate) seed: u64,
+    pub(crate) referral_ttl: Option<u16>,
+    pub(crate) layouts: Vec<Layout>,
     /// which cluster each client is configured for, of those there are when it
     /// first does something
-    writers: [usize; WRITERS],
+    pub(crate) writers: [usize; WRITERS],
     /// the same for readers, and how many layouts their config is behind
-    readers: [(usize, usize); READERS],
-    ops: Vec<Op>,
+    pub(crate) readers: [(usize, usize); READERS],
+    pub(crate) ops: Vec<Op>,
     /// a resolver that doesn't come back once the others have the last layout
-    lost: Option<usize>,
+    pub(crate) lost: Option<usize>,
     /// the resolvers of a cluster that is removed go on running
-    kept: bool,
+    pub(crate) kept: bool,
     /// newly started resolvers refuse reads for one writer ttl
-    delay_reads: bool,
+    pub(crate) delay_reads: bool,
 }
 
 impl Plan {
@@ -295,7 +295,7 @@ impl Plan {
             && self.layouts.windows(2).any(|w| w[0].0.iter().any(|c| !w[1].0.contains(c)))
     }
 
-    fn new(seed: u64) -> Plan {
+    pub(crate) fn new(seed: u64) -> Plan {
         let mut rng = StdRng::seed_from_u64(seed);
         let rng = &mut rng;
         let mut hosts = 0..MAX_HOSTS;

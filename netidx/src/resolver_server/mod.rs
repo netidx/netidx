@@ -55,6 +55,8 @@ pub(crate) mod secctx;
 mod shard_store;
 mod store;
 #[cfg(test)]
+pub(crate) use store::check_referral;
+#[cfg(test)]
 mod test;
 
 static WRITE_BATCHES: LazyLock<Pool<Vec<ToWrite>>> =
@@ -287,12 +289,24 @@ struct Ctx {
     secctx: SecCtx,
     cfg: MemberServer,
     id: SocketAddr,
+    mount: Path,
     store: Store,
     delay_reads: Option<Instant>,
     read_gate: Arc<Gate>,
 }
 
 impl Ctx {
+    fn hello_write(&self, ttl_expired: bool, auth: AuthWrite) -> ServerHelloWrite {
+        ServerHelloWrite {
+            ttl: self.cfg.writer_ttl.as_secs(),
+            ttl_expired,
+            resolver_id: self.id,
+            auth,
+            refused: None,
+            mount: Some(self.mount.clone()),
+        }
+    }
+
     /// Reads are refused while the startup delay is still running, or while
     /// the config gate is shut. Writes are never gated either way: a
     /// publisher has to be able to fill a replica that subscribers are being
@@ -519,6 +533,7 @@ fn refusal_hello(ctx: &Ctx, auth: AuthWrite, refused: WriteRefusal) -> ServerHel
         resolver_id: ctx.id,
         auth,
         refused: Some(refused),
+        mount: None,
     }
 }
 
@@ -576,13 +591,7 @@ async fn write_client_anonymous_auth(
     let uifo = &*ANONYMOUS;
     let (publisher, ttl_expired, rx_stop) =
         ctx.clinfos.lock().await.insert(&ctx, uifo, &hello).await?;
-    let h = ServerHelloWrite {
-        ttl: ctx.cfg.writer_ttl.as_secs(),
-        ttl_expired,
-        resolver_id: ctx.id,
-        auth: AuthWrite::Anonymous,
-        refused: None,
-    };
+    let h = ctx.hello_write(ttl_expired, AuthWrite::Anonymous);
     info!("hello_write accepting Anonymous authentication");
     debug!("hello_write sending hello {:?}", h);
     if let Err(e) = send(ctx.cfg.hello_timeout, &mut con, &h).await {
@@ -617,13 +626,7 @@ async fn write_client_local_auth(
         return Err(refuse_write(ctx, &mut con, AuthWrite::Local, r).await);
     }
     info!("hello_write local auth succeeded");
-    let h = ServerHelloWrite {
-        ttl: ctx.cfg.writer_ttl.as_secs(),
-        ttl_expired: true, // re auth always clears
-        resolver_id: ctx.id,
-        auth: AuthWrite::Local,
-        refused: None,
-    };
+    let h = ctx.hello_write(true, AuthWrite::Local); // re auth always clears
     debug!("hello_write sending {:?}", h);
     time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await??;
     let secret = ownership_check(&ctx, &mut con, hello.write_addr).await?;
@@ -654,13 +657,7 @@ async fn write_client_reuse_local(
     }
     let (publisher, ttl_expired, rx_stop) =
         ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
-    let h = ServerHelloWrite {
-        ttl: ctx.cfg.writer_ttl.as_secs(),
-        ttl_expired,
-        resolver_id: ctx.id,
-        auth: AuthWrite::Reuse,
-        refused: None,
-    };
+    let h = ctx.hello_write(ttl_expired, AuthWrite::Reuse);
     match time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await {
         Ok(Ok(())) => (),
         Err(e) => {
@@ -695,13 +692,7 @@ async fn write_client_krb5_auth(
     if let Some(r) = refused {
         return Err(refuse_write(ctx, &mut con, auth, r).await);
     }
-    let h = ServerHelloWrite {
-        ttl: ctx.cfg.writer_ttl.as_secs(),
-        ttl_expired: true, // re auth always clears
-        resolver_id: ctx.id,
-        auth,
-        refused: None,
-    };
+    let h = ctx.hello_write(true, auth); // re auth always clears
     debug!("hello_write sending {:?}", h);
     time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await??;
     let secret = ownership_check(&ctx, &mut con, hello.write_addr).await?;
@@ -745,13 +736,7 @@ async fn write_client_reuse_krb5(
     }
     let (publisher, ttl_expired, rx_stop) =
         ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
-    let h = ServerHelloWrite {
-        ttl: ctx.cfg.writer_ttl.as_secs(),
-        ttl_expired,
-        resolver_id: ctx.id,
-        auth: AuthWrite::Reuse,
-        refused: None,
-    };
+    let h = ctx.hello_write(ttl_expired, AuthWrite::Reuse);
     info!("hello_write reusing krb5 context");
     debug!("hello_write sending {:?}", h);
     match time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await {
@@ -814,13 +799,7 @@ async fn write_client_tls_auth(
     if let Some(r) = refused {
         return Err(refuse_write(ctx, &mut con, auth, r).await);
     }
-    let h = ServerHelloWrite {
-        ttl: ctx.cfg.writer_ttl.as_secs(),
-        ttl_expired: true,
-        resolver_id: ctx.id,
-        auth,
-        refused: None,
-    };
+    let h = ctx.hello_write(true, auth);
     debug!("hello_write sending {:?}", h);
     time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await??;
     let secret = ownership_check(&ctx, &mut con, hello.write_addr).await?;
@@ -855,13 +834,7 @@ async fn write_client_reuse_tls(
     }
     let (publisher, ttl_expired, rx_stop) =
         ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
-    let h = ServerHelloWrite {
-        ttl: ctx.cfg.writer_ttl.as_secs(),
-        ttl_expired,
-        resolver_id: ctx.id,
-        auth: AuthWrite::Reuse,
-        refused: None,
-    };
+    let h = ctx.hello_write(ttl_expired, AuthWrite::Reuse);
     info!("hello_write reusing tls context");
     debug!("hello_write sending {:?}", h);
     match time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await {
@@ -1094,6 +1067,8 @@ async fn server_loop(
     debug!("creating security context");
     let secctx = SecCtx::new(&cfg, &member).await?;
     debug!("creating resolver store");
+    let mount =
+        cfg.parent.as_ref().map(|r| r.path.clone()).unwrap_or_else(|| Path::from("/"));
     let store = Store::new(
         cfg.parent.clone().map(|s| s.into()),
         cfg.children.iter().map(|(p, s)| (p.clone(), s.clone().into())).collect(),
@@ -1107,6 +1082,7 @@ async fn server_loop(
         clinfos: Clinfos::new(),
         ctracker: CTracker::new(),
         id,
+        mount,
         delay_reads,
         store,
         read_gate: read_gate.clone(),

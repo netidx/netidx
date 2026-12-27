@@ -605,8 +605,8 @@ mod resolver {
 /// talking to it, and it is the *publisher* that knows the truth. So every
 /// write connection has to be able to reconstruct the whole picture on
 /// reconnect. These tests pin that contract.
-mod republish {
-    mod hammer;
+pub(crate) mod republish {
+    pub(crate) mod hammer;
 
     use crate::{
         config::{
@@ -803,7 +803,7 @@ mod republish {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Link {
+    pub(crate) enum Link {
         Up,
         /// New connections are refused and live ones are killed, but the
         /// resolver behind the proxy keeps everything it knows about us.
@@ -2711,6 +2711,7 @@ mod republish {
                         resolver_id: a,
                         auth: AuthWrite::Anonymous,
                         refused: None,
+                        mount: None,
                     };
                     channel::write_raw(&mut con, &h).await.unwrap();
                     time::sleep(Duration::from_secs(3600)).await;

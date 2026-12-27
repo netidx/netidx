@@ -73,6 +73,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

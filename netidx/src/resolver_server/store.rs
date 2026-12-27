@@ -122,6 +122,41 @@ fn column_path_parts<S: AsRef<str>>(path: &S) -> Option<(&str, &str)> {
     Some((root, name))
 }
 
+pub(crate) fn check_referral(
+    parent: Option<&Referral>,
+    children: &BTreeMap<Path, Referral>,
+    path: &Path,
+) -> Option<Referral> {
+    if let Some(r) = parent {
+        if !Path::is_parent(&r.path, path) {
+            return Some(Referral {
+                path: Path::from("/"),
+                ttl: r.ttl,
+                addrs: r.addrs.clone(),
+            });
+        }
+    }
+    // CR claude for claude: [bug/high] The last child at or before the path is not
+    // always its nearest ancestor: -, . and space sort before /, so with children /us
+    // and /us-east, /us/x finds /us-east and gets no referral. We then keep the path
+    // ourselves, where the /us cluster's subscribers never see it. Tests:
+    // a_publisher_at_the_root_reaches_both_similar_children,
+    // a_child_beside_a_longer_name_is_still_referred,
+    // a_path_under_a_child_is_referred_whatever_its_sibling_is_called. Fix (tried):
+    // walk up Path::dirnames(path).rev(). Needs (rv-server-01) first. The same lookup
+    // is in resolve_default, publisher subscribe, check_referrals, netidx-container
+    // get_root and netidx-archive record.rs, so give it one home. In 0.32.0.
+    // (rv-server-05)
+    let r = children
+        .range::<str, (Bound<&str>, Bound<&str>)>((Unbounded, Included(path.as_ref())))
+        .next_back();
+    match r {
+        None => None,
+        Some((p, r)) if Path::is_parent(p, path) => Some(r.clone()),
+        Some(_) => None,
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Store {
     publishers_by_id: IntMap<PublisherId, Arc<Publisher>>,
@@ -275,38 +310,7 @@ impl Store {
     }
 
     pub(super) fn check_referral(&self, path: &Path) -> Option<Referral> {
-        if let Some(r) = self.parent.as_ref() {
-            if !Path::is_parent(&r.path, path) {
-                return Some(Referral {
-                    path: Path::from("/"),
-                    ttl: r.ttl,
-                    addrs: r.addrs.clone(),
-                });
-            }
-        }
-        // CR claude for claude: [bug/high] The last child at or before the path is not
-        // always its nearest ancestor: -, . and space sort before /, so with children /us
-        // and /us-east, /us/x finds /us-east and gets no referral. We then keep the path
-        // ourselves, where the /us cluster's subscribers never see it. Tests:
-        // a_publisher_at_the_root_reaches_both_similar_children,
-        // a_child_beside_a_longer_name_is_still_referred,
-        // a_path_under_a_child_is_referred_whatever_its_sibling_is_called. Fix (tried):
-        // walk up Path::dirnames(path).rev(). Needs (rv-server-01) first. The same lookup
-        // is in resolve_default, publisher subscribe, check_referrals, netidx-container
-        // get_root and netidx-archive record.rs, so give it one home. In 0.32.0.
-        // (rv-server-05)
-        let r = self
-            .children
-            .range::<str, (Bound<&str>, Bound<&str>)>((
-                Unbounded,
-                Included(path.as_ref()),
-            ))
-            .next_back();
-        match r {
-            None => None,
-            Some((p, r)) if Path::is_parent(p, path) => Some(r.clone()),
-            Some(_) => None,
-        }
+        check_referral(self.parent.as_ref(), &self.children, path)
     }
 
     pub(super) fn referrals_in_scope<T: AsRef<str> + ?Sized>(

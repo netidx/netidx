@@ -514,6 +514,7 @@ mod review {
             secctx,
             cfg: member,
             id,
+            mount: Path::from("/"),
             delay_reads: None,
             read_gate: Arc::new(Gate::new(ReadGate::No)),
         })

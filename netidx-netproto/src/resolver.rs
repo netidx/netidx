@@ -153,6 +153,10 @@ pub struct ServerHelloWrite {
     /// Must stay trailing and defaulted.
     #[pack(default)]
     pub refused: Option<WriteRefusal>,
+    /// The prefix this resolver owns (`"/"` for a root, `parent.path` for a child).
+    /// Must stay trailing and defaulted.
+    #[pack(default)]
+    pub mount: Option<Path>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Pack)]

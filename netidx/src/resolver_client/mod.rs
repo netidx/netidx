@@ -201,7 +201,7 @@ fn read_path(msg: &ToRead) -> Option<&Path> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Router {
     cached: BTreeMap<Path, (Option<Instant>, Arc<Referral>)>,
 }
@@ -209,6 +209,12 @@ pub(super) struct Router {
 impl Router {
     pub(super) fn new() -> Self {
         Router { cached: BTreeMap::new() }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn entries(&self) -> &BTreeMap<Path, (Option<Instant>, Arc<Referral>)> {
+        &self.cached
     }
 
     pub(super) fn lookup_path(

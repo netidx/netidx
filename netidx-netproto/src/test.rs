@@ -170,10 +170,11 @@ mod resolver {
         let mut buf = pack(&before).unwrap();
         let after = <ServerHelloWrite as Pack>::decode(&mut buf).unwrap();
         assert_eq!(after.refused, None);
+        assert_eq!(after.mount, None);
         assert_eq!(after.ttl, before.ttl);
         assert_eq!(after.resolver_id, before.resolver_id);
         // a 0.32 publisher reading a 0.33 resolver that is refusing it: it
-        // skips the field it doesn't know and then sees the connection close,
+        // skips the fields it doesn't know and then sees the connection close,
         // which is what it sees today
         let refusing = ServerHelloWrite {
             ttl: 120,
@@ -181,9 +182,13 @@ mod resolver {
             auth: AuthWrite::Anonymous,
             resolver_id: addr,
             refused: Some(WriteRefusal::LoopbackAddr),
+            mount: Some(Path::from("/a/b")),
         };
         let mut buf = pack(&refusing).unwrap();
         assert_eq!(<ServerHelloWriteBefore as Pack>::decode(&mut buf).unwrap(), before);
+        let mut buf = pack(&refusing).unwrap();
+        let decoded = <ServerHelloWrite as Pack>::decode(&mut buf).unwrap();
+        assert_eq!(decoded, refusing);
     }
 
     /// A resolver from the future, refusing for a reason that does not exist
@@ -270,9 +275,10 @@ mod resolver {
             any::<SocketAddr>(),
             auth_write(),
             option(write_refusal()),
+            option(path()),
         )
-            .prop_map(|(ttl, ttl_expired, resolver_id, auth, refused)| {
-                ServerHelloWrite { ttl, ttl_expired, auth, resolver_id, refused }
+            .prop_map(|(ttl, ttl_expired, resolver_id, auth, refused, mount)| {
+                ServerHelloWrite { ttl, ttl_expired, auth, resolver_id, refused, mount }
             })
     }
 
