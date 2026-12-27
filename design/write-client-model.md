@@ -1,7 +1,7 @@
 # Checking the resolver write client
 
 **Status:** proposed 2026-12-26, nothing built. Function names refer to 59dd8792.
-Start only when rv-client-58 to rv-client-62 are closed, since every phase edits
+Start only when rv-client-63 to rv-client-65 are closed, since every phase edits
 `write_client.rs`.
 
 ## Why
@@ -9,7 +9,7 @@ Start only when rv-client-58 to rv-client-62 are closed, since every phase edits
 The write client decides which resolvers a publisher's paths are sent to while
 clusters are split, merged, grown, shrunk and restarted. When it is wrong, paths
 disappear and nobody is told. Since 23 December, reviewing one set of fixes after
-another has found over forty problems (rv-client-14 to rv-client-62), and about half
+another has found over fifty problems (rv-client-14 to rv-client-65), and about half
 of them lose paths.
 
 The hammer (`test/republish/hammer.rs`) found many of those, and has three limits:
@@ -97,7 +97,7 @@ run on 0338fb8b:
 
 | Property | Bugs it describes |
 |---|---|
-| Found | rv-client-15 to 17, 27 to 30, 36, 38 to 40, 42, 44 to 50, 52 to 54, 56, 57, 59, 60, rv-server-06 |
+| Found | rv-client-15 to 17, 27 to 30, 36, 38 to 40, 42, 44 to 50, 52 to 54, 56, 57, 59, 60, 63 to 65, rv-server-06 |
 | Gone | rv-client-07, 08, 14, 32, 33, 41 |
 | Told | rv-client-24, 43 |
 | Quiet | rv-client-51, and the first fix for 54, which undid it |
@@ -128,8 +128,8 @@ root of r0 and r1, a ttl of 4 s and `--delay-reads`:
 
 Nothing is hidden with a root of three either. While the servers disagree, a path's
 group holds servers of both clusters, and the referral isn't in the router, only in
-`MemberCon::referred`. That is a state the client didn't have before, and three of the
-five problems found in it since (rv-client-58, 59 and 62) are about it. The simulator
+`MemberCon::referred`. That is a state the client didn't have before, and five of the
+eight problems found since (rv-client-58, 59 and 62 to 64) are about it. The simulator
 should start plans in it, and not only pass through it.
 
 ## Making the client a state machine

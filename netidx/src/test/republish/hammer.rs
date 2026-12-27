@@ -149,6 +149,12 @@ impl Layout {
                     c.hosts.extend(gone.hosts)
                 }
             }
+            6 if i > 0 => {
+                let fresh: Vec<usize> = new.take(l.0[i].hosts.len()).collect();
+                if !fresh.is_empty() {
+                    l.0[i].hosts = fresh
+                }
+            }
             _ => {
                 let mount = l.free_mount(rng);
                 let from = l.0.iter_mut().find(|c| c.hosts.len() > 1);
@@ -386,6 +392,8 @@ struct Host {
     proxy: Proxy,
     link: Link,
     up: Option<(Server, View)>,
+    /// where a reload changed what it refers to since it started; "/" is its parent
+    reloaded: Vec<&'static str>,
 }
 
 struct Writer {
@@ -478,7 +486,7 @@ impl Domain {
         for _ in 0..MAX_HOSTS {
             let port = port();
             let proxy = Proxy::at(addr(self::port()), addr(port)).await;
-            hosts.push(Host { port, proxy, link: Link::Up, up: None })
+            hosts.push(Host { port, proxy, link: Link::Up, up: None, reloaded: vec![] })
         }
         Domain {
             plan,
@@ -533,16 +541,23 @@ impl Domain {
         let id = view.cluster.hosts.iter().position(|h| *h == host).unwrap();
         let server = start_with(self.server_cfg(&view), self.plan.delay_reads, id).await;
         self.views.push(view.clone());
+        self.hosts[host].reloaded.clear();
         self.hosts[host].up = Some((server, view))
     }
 
     async fn reload(&mut self, host: usize) {
         let Some(new) = self.layout().view(host) else { return };
         let cfg = self.server_cfg(&new);
-        if let Some((server, view)) = &mut self.hosts[host].up
+        let Host { up, reloaded, .. } = &mut self.hosts[host];
+        if let Some((server, view)) = up
             && view.cluster == new.cluster
         {
             server.reload(&cfg).await.unwrap();
+            if view.parent != new.parent {
+                reloaded.push("/")
+            }
+            let differs = |m: &&str| view.children.get(*m) != new.children.get(*m);
+            reloaded.extend(view.children.keys().copied().filter(differs));
             view.reload(new);
             self.views.push(view.clone())
         }
@@ -783,6 +798,20 @@ impl Domain {
                 .any(|set: BTreeSet<usize>| !set.is_disjoint(owners) && differs(&set))
     }
 
+    /// A resolver sends `path` elsewhere than when it started. A client with a referral
+    /// that outlives the plan doesn't hear of that, since a reload keeps connections.
+    fn unheard(&self, path: &Path) -> bool {
+        let changed = |h: &Host| {
+            h.up.as_ref().is_some_and(|(_, view)| {
+                h.reloaded.iter().any(|m| match *m {
+                    "/" => !Path::is_parent(view.cluster.mount, path),
+                    child => Path::is_parent(child, path),
+                })
+            })
+        };
+        self.plan.forever() && self.hosts.iter().any(changed)
+    }
+
     /// Every resolver that keeps `path` is one the writer is led to. While the
     /// tree is being changed it may not be, and then what is there is unknown. So
     /// it is while a cluster that `path` may have been handed to is down: it stays
@@ -808,7 +837,8 @@ impl Domain {
             let mut told = told.filter_map(|(_, v)| v.children.get(mount));
             told.any(|members| !members.contains(h))
         };
-        !owners.iter().any(leaving)
+        !self.unheard(path)
+            && !owners.iter().any(leaving)
             && !self.outdated(&owners, |set| {
                 !set.is_superset(&owners) && !set.is_subset(&owners)
             })
@@ -966,8 +996,12 @@ impl Domain {
     }
 
     /// Give every writer a reason to talk to every cluster. Nothing is left behind, so
-    /// that there can be clusters where a writer publishes nothing.
+    /// that there can be clusters where a writer publishes nothing. With `delay_reads`
+    /// heartbeats are every 2 s, and they have to be enough.
     async fn nudge(&self) {
+        if self.plan.delay_reads {
+            return;
+        }
         let nudge = |w: &Writer, dir: &str| {
             let (path, w) = (p(&format!("{dir}/nudge")), w.w.clone());
             async move {

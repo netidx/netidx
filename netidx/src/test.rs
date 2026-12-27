@@ -2166,6 +2166,138 @@ mod republish {
         converges_to("r1 still keeps it", &reader(addr(r1)), &path, &path).await;
     }
 
+    /// The publisher's root refers /a to a0 and a1. a0 is restarted to add or remove a
+    /// child at /a/b, and then either a1 is too, or a0 is restarted as it was. The child
+    /// is gone from both at the end. Nothing is published after the first path.
+    async fn a_middle_cluster_loses_a_child(only_a0_had_it: bool) {
+        let _ = env_logger::try_init();
+        let (r, a0, a1, b) = (free_port(), free_port(), free_port(), free_port());
+        let mid = |child: bool| {
+            let up = cluster_at("/a", &[r], None);
+            let children = child.then(|| cluster_at("/a/b", &[b], Some(3600)));
+            cfg_with(&[a0, a1], 4, Some(up), children.into_iter().collect())
+        };
+        let below_root = vec![cluster_at("/a", &[a0, a1], Some(3600))];
+        let _root = start(cfg_with(&[r], 4, None, below_root), 0).await;
+        let up = cluster_at("/a/b", &[a0, a1], None);
+        let _b = start(cfg_with(&[b], 4, Some(up), vec![]), 0).await;
+        let mut first = Some(start(mid(!only_a0_had_it), 0).await);
+        let mut second = Some(start(mid(!only_a0_had_it), 1).await);
+        let w = writer(&[addr(r)]);
+        let path = [p("/a/b/x")];
+        w.publish(path.clone()).await.unwrap();
+        time::sleep(Duration::from_secs(3)).await;
+        first.take();
+        first = Some(start(mid(only_a0_had_it), 0).await);
+        converges_to("the child", &reader(addr(b)), &path, &path).await;
+        time::sleep(Duration::from_secs(8)).await;
+        if only_a0_had_it {
+            first.take();
+            first = Some(start(mid(false), 0).await);
+        } else {
+            second.take();
+            second = Some(start(mid(false), 1).await);
+        }
+        converges_to("a0", &reader(addr(a0)), &path, &path).await;
+        converges_to("a1", &reader(addr(a1)), &path, &path).await;
+        drop((first, second))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_of_a_middle_cluster_removed_one_server_at_a_time_goes_back() {
+        a_middle_cluster_loses_a_child(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_of_one_server_of_a_middle_cluster_goes_back() {
+        a_middle_cluster_loses_a_child(true).await
+    }
+
+    /// a0 has the child and a1 has yet to restart, and the child grows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_of_a_middle_cluster_that_grows_gets_the_paths() {
+        let _ = env_logger::try_init();
+        let (r, a0, a1) = (free_port(), free_port(), free_port());
+        let (b, c) = (free_port(), free_port());
+        let mid = |children| {
+            cfg_with(&[a0, a1], 120, Some(cluster_at("/a", &[r], None)), children)
+        };
+        let below = |port| {
+            let up = cluster_at("/a/b", &[a0, a1], None);
+            start(cfg_with(&[port], 120, Some(up), vec![]), 0)
+        };
+        let below_root = vec![cluster_at("/a", &[a0, a1], Some(3600))];
+        let _root = start(cfg_with(&[r], 120, None, below_root), 0).await;
+        let _child = (below(b).await, below(c).await);
+        let first = start(mid(vec![cluster_at("/a/b", &[b], Some(1))]), 0).await;
+        let _second = start(mid(vec![]), 1).await;
+        let w = writer(&[addr(r)]);
+        let path = [p("/a/b/x")];
+        w.publish(path.clone()).await.unwrap();
+        converges_to("the child", &reader(addr(b)), &path, &path).await;
+        first.reload(&mid(vec![cluster_at("/a/b", &[b, c], Some(1))])).await.unwrap();
+        converges_to("the new member", &reader(addr(c)), &path, &path).await;
+    }
+
+    /// r0 refers /a to a child that isn't running yet, and r1 has yet to restart.
+    async fn a_child_starts_late(published_while_r0_is_down: bool) {
+        let _ = env_logger::try_init();
+        let (r0, r1, a) = (free_port(), free_port(), free_port());
+        let root = |children| cfg_with(&[r0, r1], 4, None, children);
+        let first = start(root(vec![]), 0).await;
+        let _second = start(root(vec![]), 1).await;
+        let w = writer(&[addr(r0), addr(r1)]);
+        poke(&w).await;
+        let path = [p("/a/x")];
+        if published_while_r0_is_down {
+            drop(first);
+            w.publish(path.clone()).await.unwrap();
+        } else {
+            w.publish(path.clone()).await.unwrap();
+            drop(first);
+        }
+        let _first = start(root(vec![cluster_at("/a", &[a], Some(1))]), 0).await;
+        time::sleep(Duration::from_secs(5)).await;
+        let up = cluster_at("/a", &[r0, r1], None);
+        let _child = start(cfg_with(&[a], 4, Some(up), vec![]), 0).await;
+        converges_to("the child", &reader(addr(a)), &path, &path).await;
+        converges_to("r1", &reader(addr(r1)), &path, &path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_starts_after_its_parent_gets_the_paths() {
+        a_child_starts_late(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_starts_late_gets_what_was_published_meanwhile() {
+        a_child_starts_late(true).await
+    }
+
+    /// The root's child at /a/b is replaced with one at /a, which starts later. The old
+    /// child goes on running, and nothing else is published.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wider_child_that_starts_late_gets_the_paths() {
+        let _ = env_logger::try_init();
+        let (r, b, a) = (free_port(), free_port(), free_port());
+        let root = |child| cfg_with(&[r], 4, None, vec![child]);
+        let below = |path, port| {
+            let up = cluster_at(path, &[r], None);
+            start(cfg_with(&[port], 4, Some(up), vec![]), 0)
+        };
+        let first = start(root(cluster_at("/a/b", &[b], Some(3600))), 0).await;
+        let _old = below("/a/b", b).await;
+        let w = writer(&[addr(r)]);
+        let path = [p("/a/b/x")];
+        w.publish([p("/a/b/x"), p("/t/x")]).await.unwrap();
+        converges_to("the old child", &reader(addr(b)), &path, &path).await;
+        drop(first);
+        let _root = start(root(cluster_at("/a", &[a], Some(3600))), 0).await;
+        time::sleep(Duration::from_secs(5)).await;
+        let _new = below("/a", a).await;
+        converges_to("the new child", &reader(addr(a)), &path, &path).await;
+    }
+
     async fn a_child_removed_while_empty(both: bool) {
         let _ = env_logger::try_init();
         let (r0, r1, a) = (free_port(), free_port(), free_port());

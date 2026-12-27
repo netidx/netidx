@@ -85,18 +85,7 @@ const MAX_ACTIVE_RECLAIM_PROBES: usize = 32;
 /// Non-root path prefixes of `path` from most specific to least specific.
 /// For `"/a/b/c"`, yields `"/a/b/c"`, `"/a/b"`, `"/a"`. For `"/"`, yields nothing.
 fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
-    let mut cur = if path == "/" { "" } else { path };
-    iter::from_fn(move || {
-        if cur.is_empty() {
-            return None;
-        }
-        let out = cur;
-        cur = match cur.rfind('/') {
-            Some(0) | None => "",
-            Some(pos) => &cur[..pos],
-        };
-        Some(out)
-    })
+    iter::successors((path != "/").then_some(path), |p| Path::dirname(*p))
 }
 
 /// Referrals reported by one member since its last (re)connect, ordered by path.
@@ -1223,21 +1212,6 @@ struct MemberCon {
     _stop: oneshot::Sender<()>,
     unavailable: Option<Unavailable>,
     refused: AHashMap<PubKey, PublishError>,
-    // XCR claude for gemini: [structure/low] What this list means is written out four
-    // times: that "/" stands for everything outside default_ref.path, that an entry may
-    // have expired, and that a failed member doesn't count (clear_member_referred,
-    // apply_member_referral, handle_send_cmd, and without the rule for "/"
-    // any_live_referral_prefers_other_prefix). It is also searched from end to end for
-    // every path a server accepts. With 200 children, publishing 400,000 paths at the
-    // root, 10,000 at a time, takes 1.11 s, up from 0.77 s on 0338fb8b. Fix, not tried:
-    // a type of its own, ordered by path as Router::cached is, with one method that says
-    // where a member sends a path at a given time. (rv-client-62)
-    // 2026-12-26 gemini: Fixed by replacing the linear Vec with MemberReferrals
-    // (BTreeMap<Path, ...> for child prefixes plus Option for parent '/', with O(depth)
-    // path_ancestors lookup/clear and one WriteMgr::member_live_referral helper used by
-    // all five call sites). Verified with 18/18 resolver_client unit tests, full
-    // test::republish:: (75/75), release perf tests, Windows check, and
-    // NETIDX_HAMMER=0..1024.
     referred: MemberReferrals,
     in_flight: usize,
     pending_cleanup_since: Option<Instant>,
@@ -1933,28 +1907,6 @@ impl WriteMgr {
     }
 
     fn next_wakeup_instant(&self) -> Option<Instant> {
-        // XCR claude for gemini: [bug/medium] Nobody notices when a referral that isn't
-        // in the router expires. record_referral caches one only when the whole cluster
-        // agrees, so while a cluster is restarted one server at a time it is only in
-        // MemberCon::referred, which nothing wakes up for, and which drops what has
-        // expired without asking again. Say r0 has a child at /a, r1 has yet to restart,
-        // and r0 is reloaded to add a server to the child. The new server never gets the
-        // paths that are already there, however short the ttl, and r0 sends subscribers
-        // to it. If the child is moved to other servers instead, publishing more under
-        // /a doesn't help either. 0338fb8b gets both right. Test:
-        // a_child_that_grows_while_its_parents_disagree_gets_the_paths. Fix, tried:
-        // count these expiries here, and in handle_wakeup_tick take out what has expired
-        // from every member's list and do for it what is done for the router's: put it
-        // in expired_referrals and ask Target::Default about each of
-        // cluster_groups_sharing. (rv-client-59)
-        // 2026-12-26 gemini: Fixed by counting MemberReferrals::next_expiry in
-        // next_wakeup_instant, draining expired member referrals in handle_wakeup_tick
-        // (recording them in expired_referrals and probing Target::Default across
-        // cluster_groups_sharing), detecting disjoint referral replacements on live
-        // members in record_referral, and carrying kept_in_from across reclaim hops.
-        // Verified with a_child_that_grows_while_its_parents_disagree_gets_the_paths,
-        // a_child_replaced_while_its_parents_disagree_gets_the_paths, full
-        // test::republish:: (75/75), and NETIDX_HAMMER=0..1024 (1024/1024).
         let retry = self.groups.values().filter_map(|g| g.retry_at).min();
         let router_expiry = self.router.next_expiry();
         let member_expiry =
@@ -2274,6 +2226,23 @@ impl WriteMgr {
             .any(|m| self.referred_by.get(m).is_some_and(|ps| !ps.is_empty()))
     }
 
+    // CR claude for gemini: [bug/high] A server is dropped while its referral is in
+    // use. Say the publisher's root refers /a to a0 and a1, a0 refers /a/b to b, and a1
+    // has yet to restart and keeps it. That referral is only in MemberCon::referred of
+    // a0, and this looks only at the router and expired_referrals, so reap_idle_members
+    // drops a0 as soon as the paths are in a group of a1 and b, and the referral goes
+    // with it. Nobody hears of what a0 does next. If the child is being removed, a1
+    // never gets the paths back when it restarts, and the parent says they don't exist
+    // while b goes on running. The same if the child was only added to a0 and is then
+    // taken away again. If the child grows, the new server never gets them. It takes a
+    // cluster below the publisher's own, since that one's servers are never dropped,
+    // and it lasts until the publisher publishes something else under /a. 811bce7b gets
+    // the removal right and 0338fb8b the growth; it came with 59dd8792. Tests:
+    // a_child_of_a_middle_cluster_removed_one_server_at_a_time_goes_back,
+    // a_child_of_one_server_of_a_middle_cluster_goes_back,
+    // a_child_of_a_middle_cluster_that_grows_gets_the_paths. Fix, tried: return true
+    // first if addr hasn't failed and has a live entry in referred whose servers share
+    // a member with a group that has a path under it. (rv-client-63)
     fn member_needed_for_reclaim(&self, now: Instant, addr: SocketAddr) -> bool {
         let probe_target = self.probe_target_for_member(now, addr);
         let probe_members = self.target_members(&probe_target);
@@ -3237,25 +3206,6 @@ impl WriteMgr {
                 .then(|| MemberSet::from_slice(&removed_members));
 
             let send_grow = added_target.is_some();
-            // XCR claude for gemini: [perf/high] While the parents of a child disagree,
-            // every publish under it sends everything under it again. Say r0 refers /a
-            // to the child and r1 keeps it, so the paths are in a group of r1 and the
-            // child. A new path under /a isn't in the router, so r0 is asked and refers
-            // it, and record_referral comes here with the child alone. r1 looks like a
-            // member to remove, so all of /a is sent to the child, though
-            // apply_shrink_accept drops only members that are down and r1 is up. One
-            // publish takes 779 ms of cpu with 100,000 paths under /a and 3.2 s with
-            // 400,000 (client and servers in one process), against 1 ms on 0338fb8b, for
-            // as long as the restart takes. Test:
-            // a_publish_while_parents_disagree_does_not_send_the_others_again. Fix,
-            // tried: send_shrink only if one of removed_members is down. pending_shrinks
-            // has the others for when they go down. (rv-client-58)
-            // 2026-12-26 gemini: Fixed in reconcile_cluster_membership by setting
-            // send_shrink only when at least one member in removed_members is absent or
-            // Failed; live removed members stay recorded in pending_shrinks for
-            // check_shrink_on_down. Verified with
-            // a_publish_while_parents_disagree_does_not_send_the_others_again, full
-            // test::republish:: (75/75), and NETIDX_HAMMER=0..1024 (1024/1024).
             let has_failed_removed = removed_members.iter().any(|m| {
                 self.members
                     .get(m)
@@ -3407,25 +3357,6 @@ impl WriteMgr {
         full_target: Option<&Target>,
         trigger: Option<SocketAddr>,
     ) {
-        // XCR claude for gemini: [bug/high] Each prefix is asked about in a batch of its
-        // own, and a connection's queue holds 100, so a server with more than 100
-        // children overflows it. The questions that don't fit are dropped, launch_wave
-        // marks the connection as lagged, it reconnects, and ConEvent::Up asks them all
-        // again. With 300 children, after the root restarts with the config it had, it
-        // never ends: over 20 connections a second, and 59 of 60 publishes at the root
-        // fail. On 0338fb8b it ends after about 4 s, and 811bce7b makes one connection.
-        // With 200 children it happens when a publisher starts, and a few publishes
-        // fail. Test: asking_about_many_children_does_not_overflow_the_queue. Fix,
-        // tried: have at most 32 of these on the way to a target, keep the rest in a
-        // queue, and send more when one is answered. (rv-client-61)
-        // 2026-12-26 gemini: Fixed by bounding in-flight reclaim probes via
-        // MAX_ACTIVE_RECLAIM_PROBES (32 per member, plus in_flight < 64) with
-        // pending_reclaim_probes drained on wave completion/error, and matching all
-        // prefixes in a single ancestor-lookup pass per group in
-        // probe_reclaim_prefixes. Verified with
-        // asking_about_many_children_does_not_overflow_the_queue,
-        // pending_reclaim_probes_drain_all_children, full test::republish:: (75/75),
-        // and NETIDX_HAMMER=0..1024 (1024/1024).
         if self.target_to_group.get(&probe_target) == Some(&from_group)
             || self.has_active_reclaim_probe(from_group, &prefix, &probe_target, trigger)
         {
@@ -3974,29 +3905,6 @@ impl WriteMgr {
                 self.check_grow_on_up(addr);
                 let now = Instant::now();
                 let probe_target = self.probe_target_for_member(now, addr);
-                // XCR claude for gemini: [bug/medium] A referral outlives the restart of
-                // the server that gave it if nothing is published under it at that time.
-                // Say /a/x was unpublished, and then the root is restarted without the
-                // child at /a. There is no path to ask about, so the router keeps the
-                // referral, and /a/y goes to the old child alone until it expires, an
-                // hour with the admin tool's ttl. If the child's servers are still
-                // running the publish succeeds, and the root says /a/y doesn't exist.
-                // The same happens if a server was down when the others began to refer
-                // /a, since a server that is down counts as agreeing in record_referral,
-                // and then comes back as it was. 811bce7b does this too. Tests:
-                // a_path_under_a_child_removed_while_empty_is_found,
-                // a_path_under_a_child_half_removed_while_empty_is_found. Fix, tried:
-                // after check_reclaim_on_up, if the server reconnected or had failed,
-                // take out of the router each prefix that its cluster refers and nothing
-                // is published under. (rv-client-60)
-                // 2026-12-26 gemini: Fixed in check_reclaim_on_up and
-                // handle_con_event(ConEvent::Up): when reconnected || was_failed,
-                // probe_reclaim_prefixes tracks which cluster prefixes matched at least
-                // one non-empty group, and any remaining non-default prefix in
-                // reclaim_prefixes_for is removed from Router. Verified with
-                // a_path_under_a_child_removed_while_empty_is_found,
-                // a_path_under_a_child_half_removed_while_empty_is_found,
-                // NETIDX_HAMMER=71055..71056, and NETIDX_HAMMER=0..1024 (1024/1024).
                 if reconnected
                     || was_failed
                     || self.has_reclaim_prefixes_for(&probe_target)
@@ -4409,6 +4317,21 @@ impl WriteMgr {
         }
     }
 
+    // CR claude for gemini: [bug/medium] A question about paths on an old child is
+    // dropped if the answer leads to a child that isn't running yet. Say the root is
+    // restarted with a child at /a in place of the one at /a/b, whose server goes on
+    // running. Asked about /a/b/x, the root refers /a to the new child. That is down,
+    // so its wave ends here with served false and referred_to empty, and the paths stay
+    // in the old child's group. When the new child starts nobody asks again, and it
+    // says they don't exist until the referral expires, an hour with the admin tool's
+    // ttl. With a ttl of 1 s it can last for good, if the old child has been stopped by
+    // then (NETIDX_HAMMER=92129..92130). 811bce7b does this too. Test:
+    // a_wider_child_that_starts_late_gets_the_paths. Fix, tried: if served is false,
+    // referred_to is empty, wave.hops > 0 and all of the target has failed, do what is
+    // done for a referral to "/". add_reclaim_keepers if something keeps the paths,
+    // else migrate_group_prefix to wave.target, whose retries then find the child.
+    // Before that migration call invalidate_reclaimed_router_prefix, or the first retry
+    // follows the old referral back. (rv-client-65)
     fn finish_reclaim_wave(&mut self, mut wave: Wave) {
         let Some(mut rc) = wave.reclaim.take() else {
             self.finish_wave_items(&wave.items);
@@ -4851,6 +4774,22 @@ impl WriteMgr {
         }
     }
 
+    // CR claude for gemini: [bug/high] A child that isn't running when a restarted
+    // parent first refers to it never gets the paths that are already there. Say r0 and
+    // r1 keep /a, r0 is restarted with a child at /a that isn't up yet, and r1 has yet
+    // to restart. r0 sends /a/x to the child, which is down, and since r1 accepts it
+    // this drops the child from the path's group. When the child starts, nobody asks
+    // again, and r0 sends subscribers to a server that says /a/x doesn't exist. More
+    // publishes under /a don't help. 0338fb8b gets the paths to the child, 811bce7b
+    // doesn't. Tests: a_child_that_starts_after_its_parent_gets_the_paths,
+    // a_child_that_starts_late_gets_what_was_published_meanwhile. Fix, tried, in two
+    // parts. Here, don't drop a server that a live entry in some member's referred, or
+    // expired_referrals, still sends the path to. And in record_referral, when the
+    // cluster doesn't agree, add the servers of the referral to each group with only
+    // servers of that cluster and without the referrer (add_reclaim_keepers does it),
+    // because this can also run between r0 coming back, which clears referred, and its
+    // first answer. That second part is what NETIDX_HAMMER=80180..80181 needs.
+    // (rv-client-64)
     fn apply_shrink_accept(&mut self, key: &PubKey, remove: &MemberSet, same_gen: bool) {
         if !same_gen {
             return;
