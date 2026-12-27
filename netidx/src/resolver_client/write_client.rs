@@ -1,8 +1,8 @@
 use super::{
     MAX_REFERRALS, ResolverError, Router,
     common::{
-        DesiredAuth, FROMWRITEPOOL, HELLO_TO, RAWFROMWRITEPOOL, TOWRITEPOOL,
-        addrs_changed, krb5_authentication,
+        DesiredAuth, FROMWRITEPOOL, HELLO_TO, RAWFROMWRITEPOOL, RAWTOWRITEPOOL,
+        TOWRITEPOOL, addrs_changed, krb5_authentication,
     },
 };
 use crate::{
@@ -30,7 +30,7 @@ use futures::{
 use indexmap::IndexMap;
 use log::{debug, info, warn};
 use netidx_netproto::resolver::PublisherPriority;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use poolshark::{
     global::{GPooled, Pool},
     local::LPooled,
@@ -44,20 +44,18 @@ use std::{
     hash::BuildHasherDefault,
     iter, mem,
     net::SocketAddr,
-    sync::{
-        Arc, LazyLock,
-        atomic::{AtomicBool, Ordering as AtomicOrdering},
-    },
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::{
     net::TcpStream,
     sync::watch,
     task,
-    time::{self, Instant, Interval},
+    time::{self, Instant},
 };
 
 const TTL: u64 = 120;
+const DEFAULT_MAX_QUEUE: usize = 100;
 
 #[cfg(test)]
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -272,9 +270,9 @@ fn write_path(msg: &ToWrite) -> Option<&Path> {
 
 pub(super) static WRITE_EVENTS: LazyLock<Pool<Vec<WriteEvent>>> =
     LazyLock::new(|| Pool::new(64, EVENT_CHUNK));
-static OUTCOMES: LazyLock<Pool<Vec<(PubKey, Option<PublishError>)>>> =
-    LazyLock::new(|| Pool::new(64, 10_000));
 static REFERRED: LazyLock<Pool<Vec<(PubKey, u64, Referral)>>> =
+    LazyLock::new(|| Pool::new(64, 10_000));
+pub(super) static REPUBLISH_REPLIES: LazyLock<Pool<Vec<(PubKey, u64, FromWrite)>>> =
     LazyLock::new(|| Pool::new(64, 10_000));
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -326,28 +324,82 @@ enum Target {
     Stranded,
 }
 
-enum MgrInput {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum RetryJitter {
+    Rng(u64),
+    #[cfg(test)]
+    Pinned(u64),
+}
+
+impl RetryJitter {
+    fn next_secs(&mut self) -> u64 {
+        match self {
+            #[cfg(test)]
+            Self::Pinned(secs) => *secs,
+            Self::Rng(state) => {
+                *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = *state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                1 + (z % 11)
+            }
+        }
+    }
+}
+
+pub(super) enum Input {
     Default(Arc<Referral>),
-    Send { req: ReqId, batch: GPooled<Vec<ToWrite>> },
-    Clear { req: ReqId },
-    ConEvent(ConEvent),
+    Send {
+        req: ReqId,
+        batch: GPooled<Vec<ToWrite>>,
+    },
+    Clear {
+        req: ReqId,
+    },
+    Connected {
+        con: ConId,
+        ttl: u64,
+        ttl_expired: bool,
+    },
+    Replies {
+        con: ConId,
+        op: WaveId,
+        replies: GPooled<Vec<FromWrite>>,
+    },
+    RepublishReplies {
+        con: ConId,
+        op: WaveId,
+        prefix_replies: GPooled<Vec<FromWrite>>,
+        replies: GPooled<Vec<(PubKey, u64, FromWrite)>>,
+        complete: bool,
+    },
+    Lost {
+        con: ConId,
+        reason: PublishError,
+    },
     Tick,
 }
 
-enum MgrOutput {
-    Spawn {
+pub(super) enum Output {
+    Open {
         con: ConId,
         addr: SocketAddr,
         auth: Auth,
-        published: MemberPublishedHandle,
-        connect_now: bool,
     },
-    Stop {
+    Close {
         con: ConId,
     },
     Send {
         con: ConId,
-        batch: ConBatch,
+        op: WaveId,
+        batch: Arc<GPooled<Vec<(u64, ToWrite)>>>,
+    },
+    Republish {
+        con: ConId,
+        op: WaveId,
+        prefix: GPooled<Vec<ToWrite>>,
+        published: MemberPublishedHandle,
     },
     FinishSend {
         req: ReqId,
@@ -360,11 +412,16 @@ enum MgrOutput {
     Report(GPooled<Vec<WriteEvent>>),
 }
 
-struct ConBatch {
-    op_id: Option<WaveId>,
-    report_referred: bool,
-    record_outcomes: bool,
-    batch: Arc<GPooled<Vec<(u64, ToWrite)>>>,
+enum ConCmd {
+    Send {
+        op: WaveId,
+        batch: Arc<GPooled<Vec<(u64, ToWrite)>>>,
+    },
+    Republish {
+        op: WaveId,
+        prefix: GPooled<Vec<ToWrite>>,
+        published: MemberPublishedHandle,
+    },
 }
 
 enum Command {
@@ -383,24 +440,6 @@ enum Command {
 pub(crate) struct WriteEvent {
     pub(crate) path: Path,
     pub(crate) errors: PublishErrors,
-}
-
-/// What one member is doing, reported up to `WriteMgr`.
-enum ConEvent {
-    /// this member answered for these paths; `None` means it accepted
-    Outcome(ConId, GPooled<Vec<(PubKey, Option<PublishError>)>>),
-    /// this member referred these publishes during republish or a fire-and-forget batch
-    Referred(ConId, GPooled<Vec<(PubKey, u64, Referral)>>),
-    /// this member finished (or failed) a tracked batch
-    BatchReply {
-        id: ConId,
-        op_id: WaveId,
-        res: std::result::Result<GPooled<Vec<FromWrite>>, ()>,
-    },
-    /// this member is not usable
-    Down(ConId, PublishError),
-    /// this member is connected and taking writes (`reconnected` is true on recovery/restart)
-    Up(ConId, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,19 +489,19 @@ const LINGER: Duration = Duration::from_secs(TTL / 10);
 type PublishedMap = IndexMap<PubKey, (u64, ToWrite), BuildHasherDefault<AHasher>>;
 
 /// Shared publish set for one target cluster.
-/// `WriteMgr` is the only writer; `Connection` tasks only read it.
-type Published = Arc<RwLock<PublishedMap>>;
+/// `Core` is the only writer; connection tasks only read it.
+pub(super) type Published = Arc<RwLock<PublishedMap>>;
 
 /// Everything a single member connection must republish on reconnect:
 /// the shared `Published` map(s) of its active `TargetGroup`(s) plus a sparse
 /// `holding` map for paths currently in make-before-break migration.
 #[derive(Default)]
-struct MemberPublished {
-    groups: Vec<Published>,
-    holding: PublishedMap,
+pub(super) struct MemberPublished {
+    pub(super) groups: Vec<Published>,
+    pub(super) holding: PublishedMap,
 }
 
-type MemberPublishedHandle = Arc<RwLock<MemberPublished>>;
+pub(super) type MemberPublishedHandle = Arc<RwLock<MemberPublished>>;
 
 fn member_published_is_empty(handle: &MemberPublishedHandle) -> bool {
     let mut groups: LPooled<Vec<Published>> = LPooled::take();
@@ -476,779 +515,520 @@ fn member_published_is_empty(handle: &MemberPublishedHandle) -> bool {
     groups.drain(..).all(|g| g.read().is_empty())
 }
 
-struct Connection {
-    id: ConId,
-    con: Option<Channel>,
+async fn connect_channel(
     resolver_addr: SocketAddr,
-    resolver_auth: Auth,
+    resolver_auth: &Auth,
     write_addr: SocketAddr,
+    priority: PublisherPriority,
+    desired_auth: &DesiredAuth,
+    secrets: &Arc<RwLock<AHashMap<SocketAddr, u128>>>,
+    krb5_ctxs: &Arc<Mutex<AHashMap<SocketAddr, K5CtxWrap<ClientCtx>>>>,
+    tls: &Option<tls::CachedConnector>,
+) -> Result<(Channel, ServerHelloWrite)> {
+    async fn auth_challenge(con: &mut Channel, secret: u128) -> Result<()> {
+        let c: AuthChallenge = con.receive().await?;
+        if c.hash_method != HashMethod::Sha3_512 {
+            bail!("hash method not supported")
+        }
+        let answer = utils::make_sha3_token([
+            &c.challenge.to_be_bytes()[..],
+            &secret.to_be_bytes(),
+        ]);
+        Ok(con.send_one(&answer).await?)
+    }
+    info!("write_con connecting to resolver {:?}", resolver_addr);
+    let mut con = wt!("connect", TcpStream::connect(&resolver_addr))??;
+    debug!("setting no delay = true");
+    con.set_nodelay(true)?;
+    debug!("writing protocol version 3");
+    wt!("write version", channel::write_raw(&mut con, &3u64))??;
+    debug!("reading protocol version");
+    if wt!("read version", channel::read_raw::<u64, _, 1024>(&mut con))?? != 3 {
+        bail!("incompatible protocol version")
+    }
+    let sec = Duration::from_secs(1);
+    let hello = |auth| {
+        let h = ClientHello::WriteOnly(ClientHelloWrite { auth, write_addr, priority });
+        debug!("write_con connection established hello {:?}", h);
+        h
+    };
+    let (mut con, r, ownership_check) = match (desired_auth, resolver_auth) {
+        (DesiredAuth::Anonymous, _) => {
+            debug!("sending anymous auth hello");
+            wt!(
+                "write anonymous",
+                channel::write_raw(&mut con, &hello(AuthWrite::Anonymous))
+            )??;
+            let r = wt!(
+                "read anonymous",
+                channel::read_raw::<ServerHelloWrite, _, 1024>(&mut con)
+            )??;
+            (Channel::new::<ClientCtx, TcpStream>(None, con), r, false)
+        }
+        (
+            DesiredAuth::Krb5 { .. } | DesiredAuth::Tls { .. } | DesiredAuth::Local,
+            Auth::Anonymous,
+        ) => {
+            bail!("authentication not supported")
+        }
+        (
+            DesiredAuth::Local | DesiredAuth::Krb5 { .. } | DesiredAuth::Tls { .. },
+            Auth::Local { path },
+        ) => {
+            debug!("local authentication selected");
+            let secret = secrets.read().get(&resolver_addr).copied();
+            let mut con = Channel::new::<ClientCtx, TcpStream>(None, con);
+            match secret {
+                Some(secret) => {
+                    debug!("reusing existing session");
+                    wt!("write local reuse", con.send_one(&hello(AuthWrite::Reuse)))??;
+                    wt!("auth challenge", auth_challenge(&mut con, secret))??;
+                    let r = wt!("recv local hello", con.receive::<ServerHelloWrite>())??;
+                    (con, r, false)
+                }
+                None => {
+                    debug!("starting a new local auth session");
+                    let tok = wt!("get local token", AuthClient::token(&*path))??;
+                    wt!("send local hello", con.send_one(&hello(AuthWrite::Local)))??;
+                    wt!("send local token", con.send_one(&tok))??;
+                    let r = wt!("recv local hello", con.receive::<ServerHelloWrite>())??;
+                    (con, r, true)
+                }
+            }
+        }
+        (DesiredAuth::Local, Auth::Krb5 { .. } | Auth::Tls { .. }) => {
+            bail!("local auth not supported")
+        }
+        (DesiredAuth::Krb5 { .. }, Auth::Tls { .. }) => {
+            bail!("krb5 auth is not supported")
+        }
+        (DesiredAuth::Krb5 { upn, spn }, Auth::Krb5 { spn: target_spn }) => {
+            debug!("krb5 auth selected");
+            let secret = secrets.read().get(&resolver_addr).copied();
+            let existing_ctx = krb5_ctxs.lock().get(&resolver_addr).cloned();
+            match (existing_ctx, secret) {
+                (Some(ctx), Some(secret)) if ctx.lock().ttl().unwrap_or(sec) > sec => {
+                    debug!("reusing existing session");
+                    wt!(
+                        "write krb5 reuse",
+                        channel::write_raw(&mut con, &hello(AuthWrite::Reuse))
+                    )??;
+                    let mut con = Channel::new(Some(ctx), con);
+                    wt!("krb5 auth challenge", auth_challenge(&mut con, secret))??;
+                    let r: ServerHelloWrite = wt!("recv krb5 hello", con.receive())??;
+                    (con, r, false)
+                }
+                (None | Some(_), _) => {
+                    debug!("starting a new krb5 session");
+                    let upn = upn.as_ref().map(|s| s.as_str());
+                    let spn = ArcStr::from(spn.clone().ok_or_else(|| {
+                        PublishError::KrbError.err("spn is required for writers")
+                    })?);
+                    wt!(
+                        "write krb5 hello",
+                        channel::write_raw(&mut con, &hello(AuthWrite::Krb5 { spn }))
+                    )??;
+                    let ctx = krb5_authentication(upn, &*target_spn, &mut con)
+                        .await
+                        .map_err(|e| PublishError::KrbError.err(e))?;
+                    let ctx = K5CtxWrap::new(ctx);
+                    let mut con = Channel::new(Some(ctx.clone()), con);
+                    let r: ServerHelloWrite = wt!("recv krb5 hello", con.receive())??;
+                    krb5_ctxs.lock().insert(resolver_addr, ctx);
+                    (con, r, true)
+                }
+            }
+        }
+        (DesiredAuth::Tls { .. }, Auth::Krb5 { .. }) => {
+            bail!("tls auth not supported")
+        }
+        (DesiredAuth::Tls { identity }, Auth::Tls { name }) => {
+            debug!("tls auth selected");
+            let tls =
+                tls.as_ref().ok_or_else(|| PublishError::TlsError.err("no tls ctx"))?;
+            let ctx = task::spawn_blocking({
+                let tls = tls.clone();
+                let name = name.clone();
+                move || tls.load(&name)
+            })
+            .await?
+            .map_err(|e| PublishError::TlsError.err(e))?;
+            let secret = secrets.read().get(&resolver_addr).copied();
+            let name = rustls_pki_types::ServerName::try_from(&**name)
+                .map_err(|e| PublishError::TlsError.err(e))?
+                .to_owned();
+            match secret {
+                Some(secret) => {
+                    debug!("reusing existing tls session");
+                    wt!(
+                        "write tls hello reuse",
+                        channel::write_raw(&mut con, &hello(AuthWrite::Reuse))
+                    )??;
+                    let tls = ctx
+                        .connect(name, con)
+                        .await
+                        .map_err(|e| PublishError::TlsError.err(e))?;
+                    let mut con = Channel::new::<
+                        ClientCtx,
+                        tokio_rustls::client::TlsStream<TcpStream>,
+                    >(None, tls);
+                    wt!("tls auth challenge", auth_challenge(&mut con, secret))??;
+                    let r: ServerHelloWrite = wt!("recv tls hello", con.receive())??;
+                    (con, r, false)
+                }
+                None => {
+                    let publisher_name = ArcStr::from(match identity {
+                        None => tls.default_identity().name.clone(),
+                        Some(id) => match tls.get_identity(id) {
+                            None => {
+                                return Err(
+                                    PublishError::TlsError.err("identity not found")
+                                );
+                            }
+                            Some(id) => id.name.clone(),
+                        },
+                    });
+                    debug!("starting a new tls session for {}", publisher_name);
+                    let h = hello(AuthWrite::Tls { name: publisher_name });
+                    wt!("write tls hello", channel::write_raw(&mut con, &h))??;
+                    let tls = ctx
+                        .connect(name, con)
+                        .await
+                        .map_err(|e| PublishError::TlsError.err(e))?;
+                    let mut con = Channel::new::<
+                        ClientCtx,
+                        tokio_rustls::client::TlsStream<TcpStream>,
+                    >(None, tls);
+                    let r: ServerHelloWrite = wt!("recv tls hello", con.receive())??;
+                    (con, r, true)
+                }
+            }
+        }
+    };
+    debug!("write_con resolver hello {:?}", r);
+    if let Some(refused) = r.refused {
+        let e = PublishError::from(refused);
+        warn!("resolver {:?} refused this publisher: {e}", resolver_addr);
+        return Err(Error::from(e));
+    }
+    if ownership_check {
+        let secret: Secret = wt!("recv secret", con.receive())??;
+        {
+            let mut secrets = secrets.write();
+            secrets.insert(resolver_addr, secret.0);
+            secrets.insert(r.resolver_id, secret.0);
+        }
+        wt!("send ready for ownership check", con.send_one(&ReadyForOwnershipCheck))??;
+    }
+    Ok((con, r))
+}
+
+async fn run_republish(
+    con: &mut Channel,
+    resolver_addr: SocketAddr,
+    prefix: &[ToWrite],
+    published: &MemberPublishedHandle,
+) -> std::result::Result<
+    (GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>),
+    (Error, GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>),
+> {
+    // CR claude for claude: [bug/high] Nothing here has a timeout, nor do the two tls
+    // connects in connect() or the send in send_heartbeat. A resolver that accepts
+    // and then goes quiet holds this connection for good, and if it is the only
+    // member flushed() never returns. Test:
+    // a_resolver_that_stops_answering_is_given_up_on. Fix (tried for republish): a
+    // timeout that grows with the number of paths. In 0.32.0. (rv-client-09)
+    let mut prefix_replies = RAWFROMWRITEPOOL.take();
+    let mut replies = REPUBLISH_REPLIES.take();
+    for msg in prefix.iter() {
+        if let Err(e) = con.queue_send(msg) {
+            return Err((e, prefix_replies, replies));
+        }
+    }
+    let mut sent: LPooled<Vec<(PubKey, u64)>> = LPooled::take();
+    let mut groups: LPooled<Vec<Published>> = LPooled::take();
+    {
+        let mp = published.read();
+        groups.extend(mp.groups.iter().cloned());
+        for (key, (seq, msg)) in mp.holding.iter() {
+            if let Err(e) = con.queue_send(msg) {
+                return Err((e, prefix_replies, replies));
+            }
+            sent.push((key.clone(), *seq));
+        }
+    }
+    for group in groups.iter() {
+        let published = group.read();
+        for (key, (seq, msg)) in published.iter() {
+            if let Err(e) = con.queue_send(msg) {
+                return Err((e, prefix_replies, replies));
+            }
+            sent.push((key.clone(), *seq));
+        }
+    }
+    let len = prefix.len() + sent.len();
+    if len == 0 {
+        info!("connected to resolver {:?} for write", resolver_addr);
+        return Ok((prefix_replies, replies));
+    }
+    info!("write_con republishing: {} to {:?}", len, resolver_addr);
+    if let Err(e) = con.flush().await {
+        return Err((e, prefix_replies, replies));
+    }
+    for _ in 0..prefix.len() {
+        match con.receive().await {
+            Ok(r) => prefix_replies.push(r),
+            Err(e) => return Err((e, prefix_replies, replies)),
+        }
+    }
+    for (key, seq) in sent.drain(..) {
+        match con.receive::<FromWrite>().await {
+            Ok(FromWrite::Published) => (),
+            Ok(r) => replies.push((key, seq, r)),
+            Err(e) => return Err((e, prefix_replies, replies)),
+        }
+    }
+    Ok((prefix_replies, replies))
+}
+
+async fn run_send(
+    con: &mut Channel,
+    batch: &[(u64, ToWrite)],
+) -> Result<GPooled<Vec<FromWrite>>> {
+    let timeout = max(HELLO_TO, Duration::from_micros(batch.len() as u64 * 100));
+    for (_, m) in batch.iter() {
+        con.queue_send(m)?;
+    }
+    con.flush_timeout(timeout).await?;
+    let expected = batch.iter().filter(|(_, m)| !matches!(m, ToWrite::Heartbeat)).count();
+    let mut rx_batch = RAWFROMWRITEPOOL.take();
+    while rx_batch.len() < expected {
+        time::timeout(timeout, con.receive_batch(&mut *rx_batch)).await??;
+    }
+    Ok(rx_batch)
+}
+
+async fn run_connection_task(
+    id: ConId,
+    addr: SocketAddr,
+    auth: Auth,
+    write_addr: SocketAddr,
+    priority: PublisherPriority,
+    desired_auth: DesiredAuth,
+    secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
+    krb5_ctxs: Arc<Mutex<AHashMap<SocketAddr, K5CtxWrap<ClientCtx>>>>,
+    tls: Option<tls::CachedConnector>,
+    mut cmd_rx: mpsc::UnboundedReceiver<ConCmd>,
+    in_tx: mpsc::UnboundedSender<Input>,
+    stop: oneshot::Receiver<()>,
+) {
+    let mut stop = stop.fuse();
+    let mut channel = {
+        let connect = connect_channel(
+            addr,
+            &auth,
+            write_addr,
+            priority,
+            &desired_auth,
+            &secrets,
+            &krb5_ctxs,
+            &tls,
+        )
+        .fuse();
+        futures::pin_mut!(connect);
+        select_biased! {
+            _ = stop => {
+                info!("write_con {:?} closed while connecting", addr);
+                return;
+            }
+            res = connect => match res {
+                Ok((channel, hello)) => {
+                    let _ = in_tx.unbounded_send(Input::Connected {
+                        con: id,
+                        ttl: hello.ttl,
+                        ttl_expired: hello.ttl_expired,
+                    });
+                    channel
+                }
+                Err(e) => {
+                    krb5_ctxs.lock().remove(&addr);
+                    secrets.write().remove(&addr);
+                    warn!("write connection {:?} failed {}", addr, e);
+                    let reason =
+                        e.downcast_ref::<PublishError>().copied().unwrap_or_else(|| {
+                            if tls::is_tls_error(&e) {
+                                PublishError::TlsError
+                            } else {
+                                PublishError::ResolverUnreachable
+                            }
+                        });
+                    let _ = in_tx.unbounded_send(Input::Lost { con: id, reason });
+                    return;
+                }
+            }
+        }
+    };
+    loop {
+        select_biased! {
+            _ = stop => {
+                info!("write_con {:?} closed", addr);
+                break;
+            }
+            cmd = cmd_rx.next().fuse() => match cmd {
+                None => break,
+                Some(ConCmd::Republish { op, prefix, published }) => {
+                    let fut = run_republish(&mut channel, addr, &prefix, &published).fuse();
+                    futures::pin_mut!(fut);
+                    select_biased! {
+                        _ = stop => {
+                            info!("write_con {:?} closed during republish", addr);
+                            break;
+                        }
+                        res = fut => match res {
+                            Ok((prefix_replies, replies)) => {
+                                let _ = in_tx.unbounded_send(Input::RepublishReplies {
+                                    con: id,
+                                    op,
+                                    prefix_replies,
+                                    replies,
+                                    complete: true,
+                                });
+                            }
+                            Err((e, prefix_replies, replies)) => {
+                                if !prefix_replies.is_empty() || !replies.is_empty() {
+                                    let _ = in_tx.unbounded_send(Input::RepublishReplies {
+                                        con: id,
+                                        op,
+                                        prefix_replies,
+                                        replies,
+                                        complete: false,
+                                    });
+                                }
+                                krb5_ctxs.lock().remove(&addr);
+                                secrets.write().remove(&addr);
+                                warn!("write connection {:?} republish failed {}", addr, e);
+                                let _ = in_tx.unbounded_send(Input::Lost {
+                                    con: id,
+                                    reason: PublishError::ResolverUnreachable,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(ConCmd::Send { op, batch }) => {
+                    let fut = run_send(&mut channel, &batch).fuse();
+                    futures::pin_mut!(fut);
+                    select_biased! {
+                        _ = stop => {
+                            info!("write_con {:?} closed during send", addr);
+                            break;
+                        }
+                        res = fut => match res {
+                            Ok(replies) => {
+                                let _ = in_tx.unbounded_send(Input::Replies {
+                                    con: id,
+                                    op,
+                                    replies,
+                                });
+                            }
+                            Err(e) => {
+                                warn!("write batch failed {}", e);
+                                let _ = in_tx.unbounded_send(Input::Lost {
+                                    con: id,
+                                    reason: PublishError::ResolverUnreachable,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnState {
+    Idle,
+    Opening(ConId),
+    Republishing {
+        con: ConId,
+        op: WaveId,
+        ttl: u64,
+        n_prefix: usize,
+        sent_degraded_clear: bool,
+    },
+    Ready(ConId),
+}
+
+impl ConnState {
+    fn active_con(&self) -> Option<ConId> {
+        match *self {
+            Self::Idle => None,
+            Self::Opening(con) | Self::Republishing { con, .. } | Self::Ready(con) => {
+                Some(con)
+            }
+        }
+    }
+}
+
+struct QueuedOp {
+    op: WaveId,
+    is_wave: bool,
+    report_referred: bool,
+    record_outcomes: bool,
+    batch: Arc<GPooled<Vec<(u64, ToWrite)>>>,
+}
+
+enum InFlightOp {
+    Batch(QueuedOp),
+    Heartbeat { op: WaveId },
+}
+
+struct MemberCon {
+    auth: Auth,
     published: MemberPublishedHandle,
+    state: ConnState,
     /// A `Clear` that failed to reach *this* member, to retry on reconnect.
     pending_clear: bool,
     /// Unpublishes that failed to reach *this* member. They are already gone
     /// from `published`, so nothing else would ever remove them there.
-    pending_unpublish: AHashMap<PubKey, ToWrite>,
-    secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
-    security_context: Option<K5CtxWrap<ClientCtx>>,
-    tls: Option<tls::CachedConnector>,
-    desired_auth: DesiredAuth,
+    pending_unpublish: BTreeMap<PubKey, ToWrite>,
     degraded: bool,
     active: bool,
-    heartbeat: Interval,
-    disconnect: Interval,
+    hb_interval: Duration,
+    linger_interval: Duration,
+    heartbeat_at: Instant,
+    disconnect_at: Option<Instant>,
     retry_attempts: u8,
     retry_at: Option<Instant>,
-    priority: PublisherPriority,
-    events: mpsc::UnboundedSender<ConEvent>,
-    /// what this member has refused, so that only changes are reported
-    refused: AHashMap<PubKey, PublishError>,
-    /// what we last told `WriteMgr` about this member. `None` is usable.
-    reported_down: Option<Unavailable>,
-}
-
-impl Connection {
-    /// Note what this member said about a path, and report it if it differs
-    /// from what we last said about it.
-    ///
-    /// Returns true if the member may not have heard us. A definitive refusal
-    /// is not that: it heard us and said no.
-    fn note(
-        &mut self,
-        outcomes: &mut GPooled<Vec<(PubKey, Option<PublishError>)>>,
-        key: &PubKey,
-        reply: &FromWrite,
-    ) -> bool {
-        match refusal(self.resolver_addr, &key.path, reply) {
-            Some(e) => {
-                if self.refused.insert(key.clone(), e) != Some(e) {
-                    outcomes.push((key.clone(), Some(e)))
-                }
-                !matches!(e, PublishError::Denied | PublishError::InvalidPath)
-            }
-            None => {
-                if self.refused.remove(key).is_some() {
-                    outcomes.push((key.clone(), None))
-                }
-                false
-            }
-        }
-    }
-
-    fn record_publish_reply(
-        &mut self,
-        outcomes: &mut GPooled<Vec<(PubKey, Option<PublishError>)>>,
-        referred: Option<&mut GPooled<Vec<(PubKey, u64, Referral)>>>,
-        key: &PubKey,
-        seq: u64,
-        reply: &FromWrite,
-    ) -> bool {
-        if let FromWrite::Referral(r) = reply {
-            if self.refused.remove(key).is_some() {
-                outcomes.push((key.clone(), None));
-            }
-            if let Some(referred) = referred {
-                referred.push((key.clone(), seq, Referral::from(r.clone())));
-            }
-            false
-        } else {
-            self.note(outcomes, key, reply)
-        }
-    }
-
-    fn report(&self, outcomes: GPooled<Vec<(PubKey, Option<PublishError>)>>) {
-        if !outcomes.is_empty() {
-            let _ = self.events.unbounded_send(ConEvent::Outcome(self.id, outcomes));
-        }
-    }
-
-    fn report_referred(&self, referred: GPooled<Vec<(PubKey, u64, Referral)>>) {
-        if !referred.is_empty() {
-            let _ = self.events.unbounded_send(ConEvent::Referred(self.id, referred));
-        }
-    }
-
-    fn report_up(&mut self, republished: bool) {
-        let prev = self.reported_down.take();
-        if prev.is_some() || republished {
-            let reconnected = !matches!(prev, Some(Unavailable::Pending));
-            let _ = self.events.unbounded_send(ConEvent::Up(self.id, reconnected));
-        }
-    }
-
-    fn report_down(&mut self, reason: PublishError) {
-        if self.reported_down != Some(Unavailable::Failed(reason)) {
-            self.reported_down = Some(Unavailable::Failed(reason));
-            let _ = self.events.unbounded_send(ConEvent::Down(self.id, reason));
-        }
-    }
-
-    fn report_batch_reply(
-        &self,
-        op_id: Option<WaveId>,
-        res: std::result::Result<GPooled<Vec<FromWrite>>, ()>,
-    ) {
-        if let Some(op_id) = op_id {
-            let _ = self.events.unbounded_send(ConEvent::BatchReply {
-                id: self.id,
-                op_id,
-                res,
-            });
-        }
-    }
-
-    fn set_ttl(&mut self, ttl: u64) {
-        let linger = Duration::from_secs(max(1, ttl / 10));
-        let heartbeat = Duration::from_secs(max(1, ttl / 2));
-        let now = Instant::now();
-        self.heartbeat = timer_grid::interval_at(now + heartbeat, heartbeat);
-        self.disconnect = timer_grid::interval_at(now + linger, linger);
-    }
-
-    /// Bring this member back in line with what the publisher believes.
-    ///
-    /// Retries first, then the desired state: a pending `Clear` has to precede
-    /// the republish it would otherwise wipe out.
-    async fn republish(&mut self, con: &mut Channel, ttl_expired: bool) -> Result<()> {
-        // CR claude for claude: [bug/high] Nothing here has a timeout, nor do the two tls
-        // connects in connect() or the send in send_heartbeat. A resolver that accepts
-        // and then goes quiet holds this connection for good, and if it is the only
-        // member flushed() never returns. Test:
-        // a_resolver_that_stops_answering_is_given_up_on. Fix (tried for republish): a
-        // timeout that grows with the number of paths. In 0.32.0. (rv-client-09)
-        let mut nretry = 0;
-        if self.pending_clear {
-            con.queue_send(&ToWrite::Clear)?;
-            nretry += 1;
-        }
-        for msg in self.pending_unpublish.values() {
-            con.queue_send(msg)?;
-            nretry += 1;
-        }
-        // in send order, so each reply can be attributed
-        let mut sent: LPooled<Vec<(PubKey, u64)>> = LPooled::take();
-        let mut groups: LPooled<Vec<Published>> = LPooled::take();
-        {
-            let mp = self.published.read();
-            groups.extend(mp.groups.iter().cloned());
-            for (key, (seq, msg)) in mp.holding.iter() {
-                con.queue_send(msg)?;
-                sent.push((key.clone(), *seq));
-            }
-        }
-        for group in groups.iter() {
-            let published = group.read();
-            for (key, (seq, msg)) in published.iter() {
-                con.queue_send(msg)?;
-                sent.push((key.clone(), *seq));
-            }
-        }
-        if !self.refused.is_empty() {
-            let mut still_refused: LPooled<AHashSet<PubKey>> = LPooled::take();
-            for (key, _) in sent.iter() {
-                if self.refused.contains_key(key) {
-                    still_refused.insert(key.clone());
-                }
-            }
-            self.refused.retain(|k, _| still_refused.contains(k));
-        }
-        let npub = sent.len();
-        let len = nretry + npub;
-        if len == 0 {
-            info!("connected to resolver {:?} for write", self.resolver_addr);
-            if self.degraded {
-                con.send_one(&ToWrite::Clear).await?;
-                match con.receive().await? {
-                    FromWrite::Unpublished | FromWrite::Referral(_) => {
-                        self.degraded = false;
-                    }
-                    m => warn!("unexpected response to clear {:?}", m),
-                }
-            }
-            return Ok(());
-        }
-        info!(
-            "write_con ttl_expired: {} degraded: {} republishing: {}",
-            ttl_expired, self.degraded, len
-        );
-        con.flush().await?;
-        let mut settled = 0;
-        for _ in 0..nretry {
-            match con.receive().await? {
-                FromWrite::Unpublished | FromWrite::Referral(_) => settled += 1,
-                r => warn!(
-                    "republish unexpected response to retry {:?} from resolver {:?}",
-                    r, self.resolver_addr
-                ),
-            }
-        }
-        if settled == nretry {
-            self.pending_clear = false;
-            self.pending_unpublish.clear();
-        }
-        let mut outcomes = OUTCOMES.take();
-        let mut referred = REFERRED.take();
-        for (key, seq) in sent.drain(..) {
-            let r: FromWrite = match con.receive().await {
-                Ok(r) => r,
-                Err(e) => {
-                    self.report(outcomes);
-                    self.report_referred(referred);
-                    return Err(e);
-                }
-            };
-            if !self.record_publish_reply(
-                &mut outcomes,
-                Some(&mut referred),
-                &key,
-                seq,
-                &r,
-            ) {
-                settled += 1
-            }
-        }
-        self.report(outcomes);
-        self.report_referred(referred);
-        self.degraded = settled != len;
-        info!(
-            "connected to resolver {:?} for write (settled {}) degraded: {}",
-            self.resolver_addr, settled, self.degraded
-        );
-        Ok(())
-    }
-
-    async fn connect(&mut self) -> Result<()> {
-        async fn auth_challenge(con: &mut Channel, secret: u128) -> Result<()> {
-            let c: AuthChallenge = con.receive().await?;
-            if c.hash_method != HashMethod::Sha3_512 {
-                bail!("hash method not supported")
-            }
-            let answer = utils::make_sha3_token([
-                &c.challenge.to_be_bytes()[..],
-                &secret.to_be_bytes(),
-            ]);
-            Ok(con.send_one(&answer).await?)
-        }
-        info!("write_con connecting to resolver {:?}", self.resolver_addr);
-        let mut con = wt!("connect", TcpStream::connect(&self.resolver_addr))??;
-        debug!("setting no delay = true");
-        con.set_nodelay(true)?;
-        debug!("writing protocol version 3");
-        wt!("write version", channel::write_raw(&mut con, &3u64))??;
-        debug!("reading protocol version");
-        if wt!("read version", channel::read_raw::<u64, _, 1024>(&mut con))?? != 3 {
-            bail!("incompatible protocol version")
-        }
-        let sec = Duration::from_secs(1);
-        let hello = |auth| {
-            let h = ClientHello::WriteOnly(ClientHelloWrite {
-                auth,
-                write_addr: self.write_addr,
-                priority: self.priority,
-            });
-            debug!("write_con connection established hello {:?}", h);
-            h
-        };
-        let (mut con, r, ownership_check) =
-            match (&self.desired_auth, &self.resolver_auth) {
-                (DesiredAuth::Anonymous, _) => {
-                    debug!("sending anymous auth hello");
-                    wt!(
-                        "write anonymous",
-                        channel::write_raw(&mut con, &hello(AuthWrite::Anonymous))
-                    )??;
-                    let r = wt!(
-                        "read anonymous",
-                        channel::read_raw::<ServerHelloWrite, _, 1024>(&mut con)
-                    )??;
-                    (Channel::new::<ClientCtx, TcpStream>(None, con), r, false)
-                }
-                (
-                    DesiredAuth::Krb5 { .. }
-                    | DesiredAuth::Tls { .. }
-                    | DesiredAuth::Local,
-                    Auth::Anonymous,
-                ) => {
-                    bail!("authentication not supported")
-                }
-                (
-                    DesiredAuth::Local
-                    | DesiredAuth::Krb5 { .. }
-                    | DesiredAuth::Tls { .. },
-                    Auth::Local { path },
-                ) => {
-                    debug!("local authentication selected");
-                    let secret = self.secrets.read().get(&self.resolver_addr).map(|u| *u);
-                    let mut con = Channel::new::<ClientCtx, TcpStream>(None, con);
-                    match secret {
-                        Some(secret) => {
-                            debug!("reusing existing session");
-                            wt!(
-                                "write local reuse",
-                                con.send_one(&hello(AuthWrite::Reuse))
-                            )??;
-                            wt!("auth challenge", auth_challenge(&mut con, secret))??;
-                            let r = wt!(
-                                "recv local hello",
-                                con.receive::<ServerHelloWrite>()
-                            )??;
-                            (con, r, false)
-                        }
-                        None => {
-                            debug!("starting a new local auth session");
-                            let tok = wt!("get local token", AuthClient::token(&*path))??;
-                            wt!(
-                                "send local hello",
-                                con.send_one(&hello(AuthWrite::Local))
-                            )??;
-                            wt!("send local token", con.send_one(&tok))??;
-                            let r = wt!(
-                                "recv local hello",
-                                con.receive::<ServerHelloWrite>()
-                            )??;
-                            (con, r, true)
-                        }
-                    }
-                }
-                (DesiredAuth::Local, Auth::Krb5 { .. } | Auth::Tls { .. }) => {
-                    bail!("local auth not supported")
-                }
-                (DesiredAuth::Krb5 { .. }, Auth::Tls { .. }) => {
-                    bail!("krb5 auth is not supported")
-                }
-                (DesiredAuth::Krb5 { upn, spn }, Auth::Krb5 { spn: target_spn }) => {
-                    debug!("krb5 auth selected");
-                    let secret = self.secrets.read().get(&self.resolver_addr).map(|u| *u);
-                    match (&self.security_context, secret) {
-                        (Some(ctx), Some(secret))
-                            if ctx.lock().ttl().unwrap_or(sec) > sec =>
-                        {
-                            debug!("reusing existing session");
-                            wt!(
-                                "write krb5 reuse",
-                                channel::write_raw(&mut con, &hello(AuthWrite::Reuse))
-                            )??;
-                            let mut con = Channel::new(Some(ctx.clone()), con);
-                            wt!(
-                                "krb5 auth challenge",
-                                auth_challenge(&mut con, secret)
-                            )??;
-                            let r: ServerHelloWrite =
-                                wt!("recv krb5 hello", con.receive())??;
-                            (con, r, false)
-                        }
-                        (None | Some(_), _) => {
-                            debug!("starting a new krb5 session");
-                            let upn = upn.as_ref().map(|s| s.as_str());
-                            let spn = ArcStr::from(spn.clone().ok_or_else(|| {
-                                PublishError::KrbError.err("spn is required for writers")
-                            })?);
-                            wt!(
-                                "write krb5 hello",
-                                channel::write_raw(
-                                    &mut con,
-                                    &hello(AuthWrite::Krb5 { spn })
-                                )
-                            )??;
-                            let ctx = krb5_authentication(upn, &*target_spn, &mut con)
-                                .await
-                                .map_err(|e| PublishError::KrbError.err(e))?;
-                            let ctx = K5CtxWrap::new(ctx);
-                            let mut con = Channel::new(Some(ctx.clone()), con);
-                            let r: ServerHelloWrite =
-                                wt!("recv krb5 hello", con.receive())??;
-                            self.security_context = Some(ctx);
-                            (con, r, true)
-                        }
-                    }
-                }
-                (DesiredAuth::Tls { .. }, Auth::Krb5 { .. }) => {
-                    bail!("tls auth not supported")
-                }
-                (DesiredAuth::Tls { identity }, Auth::Tls { name }) => {
-                    debug!("tls auth selected");
-                    let tls = self
-                        .tls
-                        .as_ref()
-                        .ok_or_else(|| PublishError::TlsError.err("no tls ctx"))?;
-                    let ctx = task::spawn_blocking({
-                        let tls = tls.clone();
-                        let name = name.clone();
-                        move || tls.load(&name)
-                    })
-                    .await?
-                    .map_err(|e| PublishError::TlsError.err(e))?;
-                    let secret = self.secrets.read().get(&self.resolver_addr).map(|u| *u);
-                    let name = rustls_pki_types::ServerName::try_from(&**name)
-                        .map_err(|e| PublishError::TlsError.err(e))?
-                        .to_owned();
-                    match secret {
-                        Some(secret) => {
-                            debug!("reusing existing tls session");
-                            wt!(
-                                "write tls hello reuse",
-                                channel::write_raw(&mut con, &hello(AuthWrite::Reuse))
-                            )??;
-                            let tls = ctx
-                                .connect(name, con)
-                                .await
-                                .map_err(|e| PublishError::TlsError.err(e))?;
-                            let mut con = Channel::new::<
-                                ClientCtx,
-                                tokio_rustls::client::TlsStream<TcpStream>,
-                            >(None, tls);
-                            wt!("tls auth challenge", auth_challenge(&mut con, secret))??;
-                            let r: ServerHelloWrite =
-                                wt!("recv tls hello", con.receive())??;
-                            (con, r, false)
-                        }
-                        None => {
-                            let publisher_name = ArcStr::from(match identity {
-                                None => tls.default_identity().name.clone(),
-                                Some(id) => match tls.get_identity(id) {
-                                    None => {
-                                        return Err(PublishError::TlsError
-                                            .err("identity not found"));
-                                    }
-                                    Some(id) => id.name.clone(),
-                                },
-                            });
-                            debug!("starting a new tls session for {}", publisher_name);
-                            let h = hello(AuthWrite::Tls { name: publisher_name });
-                            wt!("write tls hello", channel::write_raw(&mut con, &h))??;
-                            let tls = ctx
-                                .connect(name, con)
-                                .await
-                                .map_err(|e| PublishError::TlsError.err(e))?;
-                            let mut con = Channel::new::<
-                                ClientCtx,
-                                tokio_rustls::client::TlsStream<TcpStream>,
-                            >(None, tls);
-                            let r: ServerHelloWrite =
-                                wt!("recv tls hello", con.receive())??;
-                            (con, r, true)
-                        }
-                    }
-                }
-            };
-        debug!("write_con resolver hello {:?}", r);
-        if let Some(refused) = r.refused {
-            let e = PublishError::from(refused);
-            warn!("resolver {:?} refused this publisher: {e}", self.resolver_addr);
-            return Err(Error::from(e));
-        }
-        if ownership_check {
-            let secret: Secret = wt!("recv secret", con.receive())??;
-            {
-                let mut secrets = self.secrets.write();
-                secrets.insert(self.resolver_addr, secret.0);
-                secrets.insert(r.resolver_id, secret.0);
-            }
-            wt!(
-                "send ready for ownership check",
-                con.send_one(&ReadyForOwnershipCheck)
-            )??;
-        }
-        // CR claude for claude: [bug/high] An anonymous publisher that is killed and
-        // restarted at the same address within the ttl is told ttl_expired: false, so the
-        // old process's paths stay listed for as long as the new one runs. A member taken
-        // out of a config and put back within the ttl looks the same. Test:
-        // a_restarted_publisher_does_not_keep_the_old_ones_paths. Fix (tried): a new
-        // Connection starts with pending_clear set. See (rv-server-06) for the opposite
-        // case. In 0.32.0. (rv-client-08)
-        let republished = r.ttl_expired || self.degraded;
-        if !republished {
-            info!("connected to resolver {:?} for write", self.resolver_addr);
-        } else {
-            self.republish(&mut con, r.ttl_expired).await?;
-        }
-        self.report_up(republished);
-        self.con = Some(con);
-        Ok(self.set_ttl(r.ttl))
-    }
-
-    fn handle_failed_connect(&mut self, e: anyhow::Error) {
-        // CR claude for claude: [bug/high] If a resolver restarts and the hello or the
-        // republish is then lost, the retry is told ttl_expired: false, and degraded is
-        // still false because only a finished republish sets it. So nothing is
-        // republished, and heartbeats keep the empty registration alive for good.
-        // Anonymous publishers only. Test: a_publisher_that_loses_the_hello_republishes.
-        // Fix (tried): set degraded here. In 0.32.0. (rv-server-06)
-        self.security_context = None;
-        self.secrets.write().remove(&self.resolver_addr);
-        warn!("write connection {:?} failed {}", self.resolver_addr, e);
-        let reason = e.downcast_ref::<PublishError>().copied().unwrap_or_else(|| {
-            if tls::is_tls_error(&e) {
-                PublishError::TlsError
-            } else {
-                PublishError::ResolverUnreachable
-            }
-        });
-        self.report_down(reason);
-    }
-
-    fn schedule_retry(&mut self) {
-        if self.retry_attempts < 2 {
-            self.retry_attempts += 1;
-            let wait = rng().random_range(1..12);
-            self.retry_at =
-                Some(Instant::now() + Duration::from_secs(wait).min(MAX_RETRY_BACKOFF));
-        } else if self.pending_clear || !self.pending_unpublish.is_empty() {
-            self.retry_at = Some(Instant::now() + RETRY_DELAY);
-        } else if !member_published_is_empty(&self.published) {
-            self.retry_at = Some(Instant::now() + MAX_RETRY_BACKOFF);
-        } else {
-            self.retry_attempts = 0;
-            self.retry_at = None;
-        }
-    }
-
-    async fn send_heartbeat(&mut self) {
-        if let Some(ref mut c) = self.con {
-            match c.send_one(&ToWrite::Heartbeat).await {
-                Ok(()) => {
-                    self.retry_attempts = 0;
-                    self.retry_at = None;
-                    return;
-                }
-                Err(e) => {
-                    info!("write_con heartbeat send error {}", e);
-                    self.con = None;
-                }
-            }
-        }
-        match self.connect().await {
-            Ok(()) => {
-                self.retry_attempts = 0;
-                self.retry_at = None;
-            }
-            Err(e) => {
-                self.handle_failed_connect(e);
-                self.schedule_retry();
-            }
-        }
-    }
-
-    async fn process_batch(&mut self, tx: &ConBatch) -> Result<GPooled<Vec<FromWrite>>> {
-        self.active = true;
-        let c = match self.con {
-            Some(ref mut c) => c,
-            None => match self.connect().await {
-                Ok(()) => self.con.as_mut().unwrap(),
-                Err(e) => {
-                    let err = format!("connection failed {}", e);
-                    self.handle_failed_connect(e);
-                    bail!(err)
-                }
-            },
-        };
-        let timeout = max(HELLO_TO, Duration::from_micros(tx.batch.len() as u64 * 100));
-        for (_, m) in tx.batch.iter() {
-            c.queue_send(m)?;
-        }
-        c.flush_timeout(timeout).await?;
-        let mut rx_batch = RAWFROMWRITEPOOL.take();
-        while rx_batch.len() < tx.batch.len() {
-            time::timeout(timeout, c.receive_batch(&mut *rx_batch)).await??
-        }
-        if tx.record_outcomes {
-            let mut outcomes = OUTCOMES.take();
-            let mut referred =
-                if tx.report_referred { Some(REFERRED.take()) } else { None };
-            for ((seq, msg), rx) in tx.batch.iter().zip(rx_batch.iter()) {
-                match msg {
-                    ToWrite::Publish(_)
-                    | ToWrite::PublishDefault(_)
-                    | ToWrite::PublishWithFlags(_, _)
-                    | ToWrite::PublishDefaultWithFlags(_, _) => {
-                        let key = PubKey::from_write(msg).unwrap();
-                        if self.record_publish_reply(
-                            &mut outcomes,
-                            referred.as_mut(),
-                            &key,
-                            *seq,
-                            rx,
-                        ) {
-                            self.degraded = true
-                        }
-                    }
-                    ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
-                        let key = PubKey::from_write(msg).unwrap();
-                        if self.refused.remove(&key).is_some() {
-                            outcomes.push((key, None))
-                        }
-                    }
-                    ToWrite::Clear => {
-                        for (key, _) in self.refused.drain() {
-                            outcomes.push((key, None))
-                        }
-                    }
-                    ToWrite::Heartbeat => (),
-                }
-            }
-            self.report(outcomes);
-            if let Some(referred) = referred {
-                self.report_referred(referred);
-            }
-        }
-        Ok(rx_batch)
-    }
-
-    async fn start(
-        id: ConId,
-        mut receiver: mpsc::Receiver<ConBatch>,
-        lagged: Arc<AtomicBool>,
-        connect_now: bool,
-        resolver_addr: SocketAddr,
-        resolver_auth: Auth,
-        write_addr: SocketAddr,
-        priority: PublisherPriority,
-        desired_auth: DesiredAuth,
-        secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
-        tls: Option<tls::CachedConnector>,
-        published: MemberPublishedHandle,
-        events: mpsc::UnboundedSender<ConEvent>,
-        stop: oneshot::Receiver<()>,
-    ) {
-        let mut stop = stop.fuse();
-        let now = Instant::now();
-        let mut t = Self {
-            id,
-            resolver_addr,
-            resolver_auth,
-            write_addr,
-            priority,
-            published,
-            pending_clear: false,
-            pending_unpublish: AHashMap::default(),
-            secrets,
-            desired_auth,
-            security_context: None,
-            tls,
-            con: None,
-            degraded: true,
-            active: false,
-            heartbeat: timer_grid::interval_at(now + HB, HB),
-            disconnect: timer_grid::interval_at(now + LINGER, LINGER),
-            retry_attempts: 0,
-            retry_at: None,
-            events,
-            refused: AHashMap::default(),
-            reported_down: Some(Unavailable::Pending),
-        };
-        // a member added to a cluster that is already publishing has to be
-        // brought up to date now; the next heartbeat is half a ttl away
-        if connect_now && !member_published_is_empty(&t.published) {
-            t.send_heartbeat().await;
-        }
-        loop {
-            let retry_at = t.retry_at;
-            select_biased! {
-                _ = stop => {
-                    // stop heartbeating and let the resolver expire our records
-                    info!("write_con {:?} left the cluster", t.resolver_addr);
-                    break
-                },
-                _ = t.disconnect.tick().fuse() => {
-                    if t.active {
-                        t.active = false;
-                    } else if t.con.is_some() {
-                        info!("write_con dropping inactive connection");
-                        t.con = None;
-                    }
-                },
-                _ = t.heartbeat.tick().fuse() => {
-                    if t.active && !t.degraded {
-                        t.active = false;
-                    } else {
-                        t.retry_attempts = 0;
-                        t.retry_at = None;
-                        t.send_heartbeat().await;
-                    }
-                },
-                _ = async {
-                    match retry_at {
-                        Some(at) => time::sleep_until(at).await,
-                        None => future::pending::<()>().await,
-                    }
-                }.fuse() => {
-                    t.retry_at = None;
-                    t.send_heartbeat().await;
-                },
-                batch = receiver.next().fuse() => match batch {
-                    None => break,
-                    Some(batch) => {
-                        let batch = if lagged.swap(false, AtomicOrdering::AcqRel) {
-                            // CR claude for claude: [bug/high] A member that falls behind
-                            // republishes what we hold but is never told of the unpublishes
-                            // and clears it missed. Its heartbeats then keep the stale paths
-                            // listed for good. Test:
-                            // a_connection_that_falls_behind_hears_of_unpublishes. Fix
-                            // (tried): set pending_clear as well. In 0.32.0. (rv-client-07)
-                            t.con = None;
-                            t.degraded = true;
-                            let mut last = batch;
-                            while let Ok(next) = receiver.try_recv() {
-                                t.report_batch_reply(last.op_id, Err(()));
-                                last = next;
-                            }
-                            last
-                        } else {
-                            batch
-                        };
-                        match t.process_batch(&batch).await {
-                            Ok(rx_batch) => {
-                                t.retry_attempts = 0;
-                                t.retry_at = None;
-                                t.report_batch_reply(batch.op_id, Ok(rx_batch));
-                            }
-                            Err(e) => {
-                                t.con = None;
-                                t.degraded = true;
-                                // removals are already gone from `published`, so
-                                // only this connection remembers them
-                                for (_, tx) in batch.batch.iter() {
-                                    match tx {
-                                        ToWrite::Publish(_)
-                                        | ToWrite::PublishDefault(_)
-                                        | ToWrite::PublishWithFlags(_, _)
-                                        | ToWrite::PublishDefaultWithFlags(_, _) => (),
-                                        ToWrite::Unpublish(_)
-                                        | ToWrite::UnpublishDefault(_) => {
-                                            let key = PubKey::from_write(tx).unwrap();
-                                            t.pending_unpublish.insert(key, tx.clone());
-                                        }
-                                        ToWrite::Clear => t.pending_clear = true,
-                                        ToWrite::Heartbeat => (),
-                                    }
-                                }
-                                if t.retry_at.is_none() {
-                                    if t.pending_clear || !t.pending_unpublish.is_empty()
-                                    {
-                                        t.retry_at = Some(Instant::now() + RETRY_DELAY);
-                                    } else {
-                                        t.schedule_retry();
-                                    }
-                                }
-                                t.report_batch_reply(batch.op_id, Err(()));
-                                warn!("write batch failed {}", e)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct MemberCon {
-    id: ConId,
-    auth: Auth,
-    published: MemberPublishedHandle,
+    lagged: bool,
+    queued: VecDeque<QueuedOp>,
+    in_flight_op: Option<InFlightOp>,
     unavailable: Option<Unavailable>,
-    refused: AHashMap<PubKey, PublishError>,
+    refused: BTreeMap<PubKey, PublishError>,
     referred: MemberReferrals,
     in_flight: usize,
     pending_cleanup_since: Option<Instant>,
+}
+
+impl MemberCon {
+    fn next_timer(&self) -> Option<Instant> {
+        if matches!(self.state, ConnState::Opening(_) | ConnState::Republishing { .. })
+            || self.in_flight_op.is_some()
+        {
+            return None;
+        }
+        let disc = if matches!(self.state, ConnState::Ready(_)) {
+            self.disconnect_at
+        } else {
+            None
+        };
+        let retry =
+            if matches!(self.state, ConnState::Idle) { self.retry_at } else { None };
+        [Some(self.heartbeat_at), disc, retry].into_iter().flatten().min()
+    }
 }
 
 struct TargetGroup {
@@ -1354,15 +1134,17 @@ struct Wave {
     wire_op: u64,
     excluded: LPooled<Vec<SocketAddr>>,
     items: LPooled<Vec<WaveItem>>,
-    pending_members: LPooled<Vec<(ConId, SocketAddr)>>,
+    pending_members: LPooled<Vec<SocketAddr>>,
     reclaim: Option<ReclaimState>,
 }
 
-struct WriteMgr {
+pub(super) struct Core {
     router: Router,
     default_ref: Arc<Referral>,
     default_set: MemberSet,
     known_auth: AHashMap<SocketAddr, Auth>,
+    retry_jitter: RetryJitter,
+    max_queue: usize,
     next_seq: u64,
     next_hop_gen: u64,
     next_wire_op: u64,
@@ -1390,11 +1172,15 @@ struct WriteMgr {
     clear_reqs: AHashMap<ReqId, ClearReq>,
     waves: AHashMap<WaveId, Wave>,
     pending_reclaim_probes: VecDeque<PendingReclaimProbe>,
-    member_ops: AHashMap<WaveId, (ConId, SocketAddr, bool)>,
+    member_ops: AHashMap<WaveId, (SocketAddr, bool)>,
 }
 
-impl WriteMgr {
-    fn new(default_ref: Arc<Referral>) -> Self {
+impl Core {
+    pub(super) fn new(
+        default_ref: Arc<Referral>,
+        retry_jitter: RetryJitter,
+        max_queue: usize,
+    ) -> Self {
         let default_set = MemberSet::from_referral(&default_ref);
         let mut known_auth = AHashMap::default();
         for (addr, auth) in default_ref.addrs.iter() {
@@ -1433,6 +1219,8 @@ impl WriteMgr {
             default_ref,
             default_set,
             known_auth,
+            retry_jitter,
+            max_queue,
             next_seq: 0,
             next_hop_gen: 0,
             next_wire_op: 0,
@@ -1543,7 +1331,12 @@ impl WriteMgr {
         }
     }
 
-    fn record_referral_auth(&mut self, r: &Referral, out: &mut Vec<MgrOutput>) {
+    fn record_referral_auth(
+        &mut self,
+        now: Instant,
+        r: &Referral,
+        out: &mut Vec<Output>,
+    ) {
         let mut to_replace: LPooled<Vec<(SocketAddr, Auth)>> = LPooled::take();
         for (addr, auth) in r.addrs.iter() {
             if self.default_set.contains(addr) {
@@ -1565,47 +1358,193 @@ impl WriteMgr {
             }
         }
         for (addr, new_auth) in to_replace.drain(..) {
-            self.replace_member_auth(addr, new_auth, out);
+            self.replace_member_auth(now, addr, new_auth, out);
+        }
+    }
+
+    fn open_member(&mut self, addr: SocketAddr, out: &mut Vec<Output>) {
+        let Some(con) = self.members.get_mut(&addr) else { return };
+        if !matches!(con.state, ConnState::Idle) {
+            return;
+        }
+        let id = ConId::new();
+        con.state = ConnState::Opening(id);
+        con.disconnect_at = None;
+        let auth = con.auth.clone();
+        self.con_to_member.insert(id, addr);
+        out.push(Output::Open { con: id, addr, auth });
+    }
+
+    fn close_socket(&mut self, addr: SocketAddr, con_id: ConId, out: &mut Vec<Output>) {
+        self.con_to_member.remove(&con_id);
+        if let Some(con) = self.members.get_mut(&addr)
+            && con.state.active_con() == Some(con_id)
+        {
+            con.state = ConnState::Idle;
+            con.disconnect_at = None;
+        }
+        out.push(Output::Close { con: con_id });
+    }
+
+    fn schedule_member_retry(&mut self, now: Instant, addr: SocketAddr) {
+        let Some(con) = self.members.get_mut(&addr) else { return };
+        if con.retry_attempts < 2 {
+            con.retry_attempts += 1;
+            let wait = self.retry_jitter.next_secs();
+            con.retry_at = Some(now + Duration::from_secs(wait).min(MAX_RETRY_BACKOFF));
+        } else if con.pending_clear || !con.pending_unpublish.is_empty() {
+            con.retry_at = Some(now + RETRY_DELAY);
+        } else if !member_published_is_empty(&con.published) {
+            con.retry_at = Some(now + MAX_RETRY_BACKOFF);
+        } else {
+            con.retry_attempts = 0;
+            con.retry_at = None;
+        }
+    }
+
+    fn record_failed_removals(con: &mut MemberCon, batch: &[(u64, ToWrite)]) {
+        for (_, tx) in batch.iter() {
+            match tx {
+                ToWrite::Publish(_)
+                | ToWrite::PublishDefault(_)
+                | ToWrite::PublishWithFlags(_, _)
+                | ToWrite::PublishDefaultWithFlags(_, _)
+                | ToWrite::Heartbeat => (),
+                ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
+                    let key = PubKey::from_write(tx).unwrap();
+                    con.pending_unpublish.insert(key, tx.clone());
+                }
+                ToWrite::Clear => con.pending_clear = true,
+            }
+        }
+    }
+
+    fn send_member_heartbeat(&mut self, addr: SocketAddr, out: &mut Vec<Output>) {
+        let state = match self.members.get(&addr) {
+            Some(con) => con.state,
+            None => return,
+        };
+        match state {
+            ConnState::Ready(con_id) => {
+                let op = WaveId::new();
+                let mut batch = TOWRITEPOOL.take();
+                batch.push((0, ToWrite::Heartbeat));
+                let batch = Arc::new(batch);
+                let con = self.members.get_mut(&addr).unwrap();
+                con.in_flight_op = Some(InFlightOp::Heartbeat { op });
+                out.push(Output::Send { con: con_id, op, batch });
+            }
+            ConnState::Idle => {
+                self.open_member(addr, out);
+            }
+            ConnState::Opening(_) | ConnState::Republishing { .. } => (),
+        }
+    }
+
+    fn drive_member(&mut self, now: Instant, addr: SocketAddr, out: &mut Vec<Output>) {
+        let Some(con) = self.members.get_mut(&addr) else { return };
+        if con.in_flight_op.is_some()
+            || matches!(con.state, ConnState::Opening(_) | ConnState::Republishing { .. })
+        {
+            return;
+        }
+        if con.lagged {
+            // CR claude for claude: [bug/high] A member that falls behind
+            // republishes what we hold but is never told of the unpublishes
+            // and clears it missed. Its heartbeats then keep the stale paths
+            // listed for good. Test:
+            // a_connection_that_falls_behind_hears_of_unpublishes. Fix
+            // (tried): set pending_clear as well. In 0.32.0. (rv-client-07)
+            con.lagged = false;
+            con.degraded = true;
+            let active_con = con.state.active_con();
+            let mut dropped: LPooled<Vec<(WaveId, bool)>> = LPooled::take();
+            while con.queued.len() > 1 {
+                let q = con.queued.pop_front().unwrap();
+                dropped.push((q.op, q.is_wave));
+            }
+            if let Some(con_id) = active_con {
+                self.close_socket(addr, con_id, out);
+            }
+            for (op, is_wave) in dropped.drain(..) {
+                self.handle_batch_reply(now, addr, op, is_wave, Err(()), out);
+            }
+            if let Some(con) = self.members.get(&addr)
+                && matches!(con.state, ConnState::Idle)
+                && (!con.queued.is_empty() || con.degraded)
+            {
+                self.open_member(addr, out);
+            }
+            return;
+        }
+        if con.queued.is_empty() {
+            return;
+        }
+        match con.state {
+            ConnState::Ready(con_id) => {
+                let next = con.queued.pop_front().unwrap();
+                let op = next.op;
+                let batch = next.batch.clone();
+                con.active = true;
+                con.in_flight_op = Some(InFlightOp::Batch(next));
+                out.push(Output::Send { con: con_id, op, batch });
+            }
+            ConnState::Idle => {
+                self.open_member(addr, out);
+            }
+            ConnState::Opening(_) | ConnState::Republishing { .. } => (),
         }
     }
 
     fn spawn_member_con(
         &mut self,
+        now: Instant,
         addr: SocketAddr,
         auth: Auth,
         published: MemberPublishedHandle,
         connect_now: bool,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
-        let id = ConId::new();
-        out.push(MgrOutput::Spawn {
-            con: id,
-            addr,
-            auth: auth.clone(),
-            published: published.clone(),
-            connect_now,
-        });
-        self.con_to_member.insert(id, addr);
+        let should_open = connect_now && !member_published_is_empty(&published);
         self.members.insert(
             addr,
             MemberCon {
-                id,
                 auth,
                 published,
+                state: ConnState::Idle,
+                pending_clear: false,
+                pending_unpublish: BTreeMap::new(),
+                degraded: true,
+                active: false,
+                hb_interval: HB,
+                linger_interval: LINGER,
+                heartbeat_at: now + HB,
+                disconnect_at: None,
+                retry_attempts: 0,
+                retry_at: None,
+                lagged: false,
+                queued: VecDeque::new(),
+                in_flight_op: None,
                 unavailable: Some(Unavailable::Pending),
-                refused: AHashMap::default(),
+                refused: BTreeMap::new(),
                 referred: MemberReferrals::default(),
                 in_flight: 0,
                 pending_cleanup_since: None,
             },
         );
+        // a member added to a cluster that is already publishing has to be
+        // brought up to date now; the next heartbeat is half a ttl away
+        if should_open {
+            self.open_member(addr, out);
+        }
     }
 
     fn ensure_member(
         &mut self,
+        now: Instant,
         addr: SocketAddr,
         connect_now: bool,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) -> &mut MemberCon {
         if !self.members.contains_key(&addr) {
             let auth = self.known_auth.get(&addr).cloned().unwrap_or(Auth::Anonymous);
@@ -1621,23 +1560,36 @@ impl WriteMgr {
                 }
             }
             let published = Arc::new(RwLock::new(mp));
-            self.spawn_member_con(addr, auth, published, connect_now, out);
+            self.spawn_member_con(now, addr, auth, published, connect_now, out);
         }
         self.members.get_mut(&addr).unwrap()
     }
 
     fn replace_member_auth(
         &mut self,
+        now: Instant,
         addr: SocketAddr,
         new_auth: Auth,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
-        let Some(old) = self.members.remove(&addr) else { return };
-        self.con_to_member.remove(&old.id);
+        let Some(mut old) = self.members.remove(&addr) else { return };
+        if let Some(con_id) = old.state.active_con() {
+            self.con_to_member.remove(&con_id);
+            out.push(Output::Close { con: con_id });
+        }
+        let mut abandoned: LPooled<Vec<(WaveId, bool)>> = LPooled::take();
+        if let Some(InFlightOp::Batch(q)) = old.in_flight_op.take() {
+            abandoned.push((q.op, q.is_wave));
+        }
+        while let Some(q) = old.queued.pop_front() {
+            abandoned.push((q.op, q.is_wave));
+        }
         let published = old.published;
-        out.push(MgrOutput::Stop { con: old.id });
         let connect_now = !member_published_is_empty(&published);
-        self.spawn_member_con(addr, new_auth, published, connect_now, out);
+        self.spawn_member_con(now, addr, new_auth, published, connect_now, out);
+        for (op, is_wave) in abandoned.drain(..) {
+            self.handle_batch_reply(now, addr, op, is_wave, Err(()), out);
+        }
     }
 
     fn remove_from_holding(&mut self, addr: SocketAddr, key: &PubKey) {
@@ -1776,9 +1728,9 @@ impl WriteMgr {
         }
     }
 
-    fn send_events(&mut self, batch: GPooled<Vec<WriteEvent>>, out: &mut Vec<MgrOutput>) {
+    fn send_events(&mut self, batch: GPooled<Vec<WriteEvent>>, out: &mut Vec<Output>) {
         if !batch.is_empty() {
-            out.push(MgrOutput::Report(batch));
+            out.push(Output::Report(batch));
         }
     }
 
@@ -1786,7 +1738,7 @@ impl WriteMgr {
         &mut self,
         batch: &mut GPooled<Vec<WriteEvent>>,
         ev: WriteEvent,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if batch.len() >= EVENT_CHUNK {
             let full = mem::replace(batch, WRITE_EVENTS.take());
@@ -1848,7 +1800,7 @@ impl WriteMgr {
         &mut self,
         path: &Path,
         batch: &mut GPooled<Vec<WriteEvent>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let now = self.condition_for_path(path);
         let prev = self.last_reported.get(path).copied().unwrap_or_default();
@@ -1870,7 +1822,7 @@ impl WriteMgr {
     fn sync_paths_errors(
         &mut self,
         paths: impl IntoIterator<Item = Path>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let mut batch = WRITE_EVENTS.take();
         let mut seen: LPooled<AHashSet<Path>> = LPooled::take();
@@ -1882,7 +1834,7 @@ impl WriteMgr {
         self.send_events(batch, out);
     }
 
-    fn sync_member_paths(&mut self, addr: SocketAddr, out: &mut Vec<MgrOutput>) {
+    fn sync_member_paths(&mut self, addr: SocketAddr, out: &mut Vec<Output>) {
         let mut paths: LPooled<Vec<Path>> = LPooled::take();
         for g in self.ordered_groups() {
             let in_target = match &g.target {
@@ -1911,12 +1863,21 @@ impl WriteMgr {
             })
     }
 
-    fn next_wakeup(&self) -> Option<Instant> {
+    pub(super) fn next_wakeup(&self) -> Option<Instant> {
         let retry = self.groups.values().filter_map(|g| g.retry_at).min();
         let router_expiry = self.router.next_expiry();
         let member_expiry =
             self.members.values().filter_map(|c| c.referred.next_expiry()).min();
-        [retry, router_expiry, member_expiry].into_iter().flatten().min()
+        let member_timer = self.members.values().filter_map(|c| c.next_timer()).min();
+        let cleanup_expiry = self
+            .members
+            .values()
+            .filter_map(|c| c.pending_cleanup_since.map(|s| s + Duration::from_secs(TTL)))
+            .min();
+        [retry, router_expiry, member_expiry, member_timer, cleanup_expiry]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn schedule_down_retries_for(&mut self, now: Instant, addr: SocketAddr) {
@@ -1938,7 +1899,7 @@ impl WriteMgr {
         }
     }
 
-    fn on_member_up(&mut self, addr: SocketAddr, out: &mut Vec<MgrOutput>) {
+    fn on_member_up(&mut self, now: Instant, addr: SocketAddr, out: &mut Vec<Output>) {
         let mut gids: LPooled<Vec<GroupId>> = LPooled::take();
         for g in self.ordered_groups() {
             let in_group = match &g.target {
@@ -1972,7 +1933,7 @@ impl WriteMgr {
         for (key, seq) in keys.drain(..) {
             self.release_migrating(&key, seq, &mut extra_unpubs);
         }
-        self.unpublish_batch(&mut extra_unpubs, out);
+        self.unpublish_batch(now, &mut extra_unpubs, out);
     }
 
     fn set_wire_state(kf: &mut KeyFlight, addr: SocketAddr, state: WireState) {
@@ -2084,8 +2045,9 @@ impl WriteMgr {
 
     fn finish_wave_keys<'a>(
         &mut self,
+        now: Instant,
         keys: impl IntoIterator<Item = &'a PubKey>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if self.in_flight_keys.is_empty() {
             return;
@@ -2101,15 +2063,21 @@ impl WriteMgr {
         if self.in_flight_keys.is_empty() && self.in_flight_keys.capacity() > 1024 {
             self.in_flight_keys.shrink_to(1024);
         }
-        self.unpublish_batch(&mut extra_unpubs, out);
-        self.send_fire_and_forget_by_member(resend_pubs, out);
+        self.unpublish_batch(now, &mut extra_unpubs, out);
+        self.send_fire_and_forget_by_member(now, resend_pubs, out);
     }
 
-    fn finish_wave_items(&mut self, items: &[WaveItem], out: &mut Vec<MgrOutput>) {
+    fn finish_wave_items(
+        &mut self,
+        now: Instant,
+        items: &[WaveItem],
+        out: &mut Vec<Output>,
+    ) {
         if items.is_empty() || self.in_flight_keys.is_empty() {
             return;
         }
         self.finish_wave_keys(
+            now,
             items.iter().filter_map(|item| {
                 (PubKey::is_publish(&item.msg) || PubKey::is_unpublish(&item.msg))
                     .then_some(item.key.as_ref())
@@ -2121,9 +2089,10 @@ impl WriteMgr {
 
     fn send_fire_and_forget(
         &mut self,
+        now: Instant,
         addr: SocketAddr,
         items: GPooled<Vec<(u64, ToWrite)>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if items.is_empty() {
             return;
@@ -2133,28 +2102,40 @@ impl WriteMgr {
             .any(|(_, msg)| PubKey::is_unpublish(msg) || matches!(msg, ToWrite::Clear));
         let op_id = WaveId::new();
         let wire = Arc::new(items);
-        let con_id = {
+        let enqueued = {
             let Some(con) = self.members.get_mut(&addr) else { return };
-            con.in_flight += 1;
-            let batch = ConBatch {
-                op_id: Some(op_id),
-                report_referred: true,
-                record_outcomes: true,
-                batch: wire.clone(),
-            };
-            out.push(MgrOutput::Send { con: con.id, batch });
-            con.id
+            if con.queued.len() >= self.max_queue {
+                con.lagged = true;
+                if has_removal && con.pending_cleanup_since.is_none() {
+                    con.pending_cleanup_since = Some(now);
+                }
+                false
+            } else {
+                con.in_flight += 1;
+                con.queued.push_back(QueuedOp {
+                    op: op_id,
+                    is_wave: false,
+                    report_referred: true,
+                    record_outcomes: true,
+                    batch: wire.clone(),
+                });
+                true
+            }
         };
-        self.member_ops.insert(op_id, (con_id, addr, has_removal));
-        self.next_wire_op += 1;
-        let op = self.next_wire_op;
-        self.record_fire_and_forget_wire(addr, &wire, op);
+        if enqueued {
+            self.member_ops.insert(op_id, (addr, has_removal));
+            self.next_wire_op += 1;
+            let op = self.next_wire_op;
+            self.record_fire_and_forget_wire(addr, &wire, op);
+            self.drive_member(now, addr, out);
+        }
     }
 
     fn send_fire_and_forget_by_member(
         &mut self,
+        now: Instant,
         mut by_member: LPooled<AHashMap<SocketAddr, GPooled<Vec<(u64, ToWrite)>>>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if by_member.is_empty() {
             return;
@@ -2164,14 +2145,15 @@ impl WriteMgr {
         sorted.extend(by_member.drain());
         sorted.sort_unstable_by_key(|(addr, _)| *addr);
         for (addr, batch) in sorted.drain(..) {
-            self.send_fire_and_forget(addr, batch, out);
+            self.send_fire_and_forget(now, addr, batch, out);
         }
     }
 
     fn unpublish_batch(
         &mut self,
+        now: Instant,
         unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if unpubs.is_empty() {
             return;
@@ -2186,7 +2168,7 @@ impl WriteMgr {
                     .push((seq, key.unpublish_msg()));
             }
         }
-        self.send_fire_and_forget_by_member(by_member, out);
+        self.send_fire_and_forget_by_member(now, by_member, out);
     }
 
     fn member_needed_for_grow(&self, now: Instant, addr: SocketAddr) -> bool {
@@ -2412,9 +2394,17 @@ impl WriteMgr {
         })
     }
 
-    fn reap_idle_members(&mut self, now: Instant, out: &mut Vec<MgrOutput>) {
+    fn reap_idle_members(&mut self, now: Instant, out: &mut Vec<Output>) {
         self.reap_empty_groups();
         let ttl = Duration::from_secs(TTL);
+        for con in self.members.values_mut() {
+            if con
+                .pending_cleanup_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= ttl)
+            {
+                con.pending_cleanup_since = None;
+            }
+        }
         let mut to_remove: LPooled<Vec<SocketAddr>> = LPooled::take();
         for (&addr, con) in self.members.iter() {
             if self.default_set.contains(&addr) || con.in_flight > 0 {
@@ -2423,10 +2413,7 @@ impl WriteMgr {
             if !member_published_is_empty(&con.published) {
                 continue;
             }
-            let cleanup_pending = con
-                .pending_cleanup_since
-                .is_some_and(|since| now.saturating_duration_since(since) < ttl);
-            if cleanup_pending {
+            if con.pending_cleanup_since.is_some() {
                 continue;
             }
             if con.unavailable.is_some() && self.member_needed_for_grow(now, addr) {
@@ -2449,9 +2436,11 @@ impl WriteMgr {
             to_remove.push(addr);
         }
         for addr in to_remove.drain(..) {
-            if let Some(con) = self.members.remove(&addr) {
-                self.con_to_member.remove(&con.id);
-                out.push(MgrOutput::Stop { con: con.id });
+            if let Some(con) = self.members.remove(&addr)
+                && let Some(con_id) = con.state.active_con()
+            {
+                self.con_to_member.remove(&con_id);
+                out.push(Output::Close { con: con_id });
             }
             self.pending_shrinks.remove(&addr);
         }
@@ -2501,7 +2490,7 @@ impl WriteMgr {
         ReqSlot::Send(req_id, idx)
     }
 
-    fn finish_slot(&mut self, slot: ReqSlot, reply: FromWrite, out: &mut Vec<MgrOutput>) {
+    fn finish_slot(&mut self, slot: ReqSlot, reply: FromWrite, out: &mut Vec<Output>) {
         match slot {
             ReqSlot::Send(req_id, idx) => {
                 if let Some(entry) = self.split_slots.get_mut(&(req_id, idx)) {
@@ -2546,7 +2535,7 @@ impl WriteMgr {
         }
     }
 
-    fn fail_slot(&mut self, slot: ReqSlot, err: Error, out: &mut Vec<MgrOutput>) {
+    fn fail_slot(&mut self, slot: ReqSlot, err: Error, out: &mut Vec<Output>) {
         match slot {
             ReqSlot::Send(req_id, idx) => {
                 if let Some(entry) = self.split_slots.get_mut(&(req_id, idx)) {
@@ -2590,7 +2579,7 @@ impl WriteMgr {
         }
     }
 
-    fn complete_send_req(&mut self, req_id: ReqId, out: &mut Vec<MgrOutput>) {
+    fn complete_send_req(&mut self, req_id: ReqId, out: &mut Vec<Output>) {
         let Some(mut req) = self.send_reqs.remove(&req_id) else { return };
         let result = match req.first_err {
             Some(err) => Err(err),
@@ -2601,26 +2590,27 @@ impl WriteMgr {
                 Ok(res)
             }
         };
-        out.push(MgrOutput::FinishSend { req: req_id, result });
+        out.push(Output::FinishSend { req: req_id, result });
     }
 
-    fn complete_clear_req(&mut self, req_id: ReqId, out: &mut Vec<MgrOutput>) {
+    fn complete_clear_req(&mut self, req_id: ReqId, out: &mut Vec<Output>) {
         let Some(req) = self.clear_reqs.remove(&req_id) else { return };
         let result = match req.first_err {
             Some(err) => Err(err),
             None => Ok(()),
         };
-        out.push(MgrOutput::FinishClear { req: req_id, result });
+        out.push(Output::FinishClear { req: req_id, result });
     }
 
     fn launch_wave(
         &mut self,
+        now: Instant,
         target: Target,
         hops: usize,
         excluded: LPooled<Vec<SocketAddr>>,
         mut items: LPooled<Vec<WaveItem>>,
         reclaim: Option<ReclaimState>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if items.is_empty() {
             return;
@@ -2634,33 +2624,56 @@ impl WriteMgr {
             }
             return;
         }
+        let has_removal = items
+            .iter()
+            .any(|it| PubKey::is_unpublish(&it.msg) || matches!(it.msg, ToWrite::Clear));
         let mut wire = TOWRITEPOOL.take();
         for item in items.iter() {
             wire.push((item.seq, item.msg.clone()));
         }
         let wire = Arc::new(wire);
         let wave_id = WaveId::new();
-        let mut pending_members: LPooled<Vec<(ConId, SocketAddr)>> = LPooled::take();
+        let record_outcomes = reclaim.is_none();
+        let mut pending_members: LPooled<Vec<SocketAddr>> = LPooled::take();
         for &addr in target_members.iter() {
-            // Ensure member exists (no proactive connect_now because we send ConBatch right away).
-            self.ensure_member(addr, false, out);
+            self.ensure_member(now, addr, false, out);
             let con = self.members.get_mut(&addr).unwrap();
-            con.in_flight += 1;
-            let batch = ConBatch {
-                op_id: Some(wave_id),
-                report_referred: false,
-                record_outcomes: reclaim.is_none(),
-                batch: wire.clone(),
+            if con.queued.len() >= self.max_queue {
+                con.lagged = true;
+                if has_removal && con.pending_cleanup_since.is_none() {
+                    con.pending_cleanup_since = Some(now);
+                }
+            } else {
+                con.in_flight += 1;
+                con.queued.push_back(QueuedOp {
+                    op: wave_id,
+                    is_wave: true,
+                    report_referred: false,
+                    record_outcomes,
+                    batch: wire.clone(),
+                });
+                pending_members.push(addr);
+            }
+        }
+        if pending_members.is_empty() {
+            let wave = Wave {
+                target,
+                hops,
+                wire_op: 0,
+                excluded,
+                items,
+                pending_members,
+                reclaim,
             };
-            out.push(MgrOutput::Send { con: con.id, batch });
-            pending_members.push((con.id, addr));
+            self.handle_wave_err(now, wave, out);
+            return;
         }
         self.next_wire_op += 1;
         let wire_op = self.next_wire_op;
         for item in items.iter() {
             if matches!(item.msg, ToWrite::Clear) {
                 for kf in self.in_flight_keys.values_mut() {
-                    for &(_, addr) in pending_members.iter() {
+                    for &addr in pending_members.iter() {
                         if let Some((_, state)) =
                             kf.wire.iter_mut().find(|(a, _)| *a == addr)
                         {
@@ -2686,23 +2699,29 @@ impl WriteMgr {
                 } else {
                     WireState::Unpublished
                 };
-                for &(_, addr) in pending_members.iter() {
+                for &addr in pending_members.iter() {
                     Self::set_wire_state(kf, addr, state);
                 }
             }
         }
+        let mut to_drive: LPooled<Vec<SocketAddr>> = LPooled::take();
+        to_drive.extend_from_slice(&pending_members);
         self.waves.insert(
             wave_id,
             Wave { target, hops, wire_op, excluded, items, pending_members, reclaim },
         );
+        for addr in to_drive.drain(..) {
+            self.drive_member(now, addr, out);
+        }
     }
 
     fn launch_waves_by_target(
         &mut self,
+        now: Instant,
         mut by_target: LPooled<AHashMap<Target, LPooled<Vec<WaveItem>>>>,
         hops: usize,
         excluded: &[SocketAddr],
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if by_target.is_empty() {
             return;
@@ -2713,7 +2732,7 @@ impl WriteMgr {
         for (target, items) in sorted.drain(..) {
             let mut ex: LPooled<Vec<SocketAddr>> = LPooled::take();
             ex.extend_from_slice(excluded);
-            self.launch_wave(target, hops, ex, items, None, out);
+            self.launch_wave(now, target, hops, ex, items, None, out);
         }
     }
 
@@ -2728,7 +2747,7 @@ impl WriteMgr {
 
     fn has_pending_grow_probe(&self, from: &MemberSet, member: SocketAddr) -> bool {
         self.waves.values().any(|w| {
-            w.pending_members.iter().any(|(_, m)| *m == member)
+            w.pending_members.contains(&member)
                 && w.items.iter().any(|it| {
                     matches!(&it.probe, ProbeKind::Grow { old_set } if old_set == from)
                 })
@@ -2744,7 +2763,7 @@ impl WriteMgr {
     ) -> bool {
         let in_waves = self.waves.values().any(|w| {
             w.target == *target
-                && trigger.is_none_or(|a| w.pending_members.iter().any(|(_, m)| *m == a))
+                && trigger.is_none_or(|a| w.pending_members.contains(&a))
                 && w.reclaim
                     .as_ref()
                     .is_some_and(|rc| rc.from_group == from_group && rc.prefix == *prefix)
@@ -2768,16 +2787,13 @@ impl WriteMgr {
                 || self
                     .waves
                     .values()
-                    .filter(|w| {
-                        w.reclaim.is_some()
-                            && w.pending_members.iter().any(|(_, pm)| pm == m)
-                    })
+                    .filter(|w| w.reclaim.is_some() && w.pending_members.contains(m))
                     .count()
                     >= MAX_ACTIVE_RECLAIM_PROBES
         })
     }
 
-    fn drain_pending_reclaim_probes(&mut self, now: Instant, out: &mut Vec<MgrOutput>) {
+    fn drain_pending_reclaim_probes(&mut self, now: Instant, out: &mut Vec<Output>) {
         if self.pending_reclaim_probes.is_empty() {
             return;
         }
@@ -2887,12 +2903,13 @@ impl WriteMgr {
 
     fn add_reclaim_keepers(
         &mut self,
+        now: Instant,
         from_group: GroupId,
         prefix: &Path,
         skip_prefix: Option<&Path>,
         added: &[SocketAddr],
         origin_set: &MemberSet,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) -> GroupId {
         let Some(from_set) =
             self.groups.get(&from_group).map(|g| self.target_members(&g.target))
@@ -2963,7 +2980,7 @@ impl WriteMgr {
             self.sync_paths_errors(dirty.drain(..), out);
         }
         let send_target = self.target_for_set(MemberSet::from_slice(&new_only));
-        self.launch_wave(send_target, 0, LPooled::take(), items, None, out);
+        self.launch_wave(now, send_target, 0, LPooled::take(), items, None, out);
         to_group
     }
 
@@ -2987,7 +3004,7 @@ impl WriteMgr {
         accepted_target: &Target,
         extra_keepers: &[SocketAddr],
         excluded: &[SocketAddr],
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let Some((from_target, from_set)) = self
             .groups
@@ -3076,7 +3093,7 @@ impl WriteMgr {
         if !dirty.is_empty() {
             self.sync_paths_errors(dirty.drain(..), out);
         }
-        self.launch_waves_by_target(by_target, 0, &[], out);
+        self.launch_waves_by_target(now, by_target, 0, &[], out);
     }
 
     fn migrate_group_prefix(
@@ -3086,7 +3103,7 @@ impl WriteMgr {
         prefix: &Path,
         to_target: Target,
         respect_router: bool,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if self.target_to_group.get(&to_target) == Some(&from_group) {
             return;
@@ -3129,7 +3146,7 @@ impl WriteMgr {
         if !dirty.is_empty() {
             self.sync_paths_errors(dirty.drain(..), out);
         }
-        self.launch_wave(to_target, 0, LPooled::take(), items, None, out);
+        self.launch_wave(now, to_target, 0, LPooled::take(), items, None, out);
     }
 
     fn record_referral(
@@ -3137,10 +3154,10 @@ impl WriteMgr {
         now: Instant,
         referrer: SocketAddr,
         r: &Arc<Referral>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let from_default = self.default_set.contains(&referrer);
-        self.record_referral_auth(r, out);
+        self.record_referral_auth(now, r, out);
         self.record_referred_prefix(referrer, r);
         let new_set = MemberSet::from_referral(r);
         let cacheable =
@@ -3254,6 +3271,7 @@ impl WriteMgr {
                 let skip = (&*r.path == "/").then(|| self.default_ref.path.clone());
                 for gid in gids.drain(..) {
                     self.add_reclaim_keepers(
+                        now,
                         gid,
                         &r.path,
                         skip.as_ref(),
@@ -3273,7 +3291,7 @@ impl WriteMgr {
         now: Instant,
         scope_path: &Path,
         new_set: &MemberSet,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         // Clear any pending shrink record for members that appear in `new_set`.
         for &m in new_set.iter() {
@@ -3386,22 +3404,17 @@ impl WriteMgr {
             if let Some(t) = added_target
                 && !grow_items.is_empty()
             {
-                self.launch_wave(t, 0, LPooled::take(), grow_items, None, out);
+                self.launch_wave(now, t, 0, LPooled::take(), grow_items, None, out);
             }
             if let Some(t) = kept_target
                 && !shrink_items.is_empty()
             {
-                self.launch_wave(t, 0, LPooled::take(), shrink_items, None, out);
+                self.launch_wave(now, t, 0, LPooled::take(), shrink_items, None, out);
             }
         }
     }
 
-    fn check_grow_on_up(
-        &mut self,
-        now: Instant,
-        up: SocketAddr,
-        out: &mut Vec<MgrOutput>,
-    ) {
+    fn check_grow_on_up(&mut self, now: Instant, up: SocketAddr, out: &mut Vec<Output>) {
         let mut sets: LPooled<Vec<(Path, MemberSet)>> = LPooled::take();
         if self.default_set.contains(&up) {
             sets.push((Path::from("/"), self.default_set.clone()));
@@ -3421,7 +3434,7 @@ impl WriteMgr {
         &mut self,
         now: Instant,
         down: SocketAddr,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let mut subsets: LPooled<Vec<(Path, MemberSet)>> = LPooled::take();
         if !self.default_set.contains(&down) {
@@ -3476,7 +3489,7 @@ impl WriteMgr {
         prefix: Path,
         probe_target: Target,
         trigger: Option<SocketAddr>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         self.launch_reclaim_probe_for(
             now,
@@ -3497,7 +3510,7 @@ impl WriteMgr {
         probe_target: Target,
         full_target: Option<&Target>,
         trigger: Option<SocketAddr>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if self.target_to_group.get(&probe_target) == Some(&from_group)
             || self.has_active_reclaim_probe(from_group, &prefix, &probe_target, trigger)
@@ -3533,6 +3546,7 @@ impl WriteMgr {
         });
         let Some((key, seq, msg)) = sample else { return };
         self.dispatch_reclaim_probe(
+            now,
             from_group,
             prefix,
             origin_set,
@@ -3548,6 +3562,7 @@ impl WriteMgr {
 
     fn dispatch_reclaim_probe(
         &mut self,
+        now: Instant,
         from_group: GroupId,
         prefix: Path,
         origin_set: MemberSet,
@@ -3557,7 +3572,7 @@ impl WriteMgr {
         key: PubKey,
         seq: u64,
         msg: ToWrite,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if self.reclaim_target_busy(&probe_target) {
             self.pending_reclaim_probes.push_back(PendingReclaimProbe {
@@ -3594,7 +3609,15 @@ impl WriteMgr {
             extra_keepers: LPooled::take(),
             referred_to: LPooled::take(),
         };
-        self.launch_wave(probe_target, 0, LPooled::take(), items, Some(reclaim), out);
+        self.launch_wave(
+            now,
+            probe_target,
+            0,
+            LPooled::take(),
+            items,
+            Some(reclaim),
+            out,
+        );
     }
 
     fn reclaim_prefixes_for(
@@ -3636,7 +3659,7 @@ impl WriteMgr {
         full_target: Option<&Target>,
         trigger: Option<SocketAddr>,
         mut probed: Option<&mut LPooled<Vec<bool>>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if prefixes.is_empty() {
             return;
@@ -3731,6 +3754,7 @@ impl WriteMgr {
                 continue;
             }
             self.dispatch_reclaim_probe(
+                now,
                 gid,
                 prefix,
                 origin_set,
@@ -3750,7 +3774,7 @@ impl WriteMgr {
         now: Instant,
         probe_target: Target,
         trigger: Option<SocketAddr>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let prefixes = self.reclaim_prefixes_for(now, &probe_target);
         self.probe_reclaim_prefixes(
@@ -3770,7 +3794,7 @@ impl WriteMgr {
         addr: SocketAddr,
         probe_target: &Target,
         drop_empty_from_router: bool,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let prefixes = self.reclaim_prefixes_for(now, probe_target);
         let mut probed: LPooled<Vec<bool>> = LPooled::take();
@@ -3816,7 +3840,7 @@ impl WriteMgr {
         &mut self,
         now: Instant,
         gc: &[(Path, Arc<Referral>)],
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         for (exp_path, exp_ref) in gc {
             if *exp_path == self.default_ref.path {
@@ -3845,7 +3869,7 @@ impl WriteMgr {
         now: Instant,
         accepted_target: &Target,
         path: &Path,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if self.expired_referrals.is_empty() {
             return;
@@ -3885,7 +3909,7 @@ impl WriteMgr {
         &mut self,
         now: Instant,
         new_ref: Arc<Referral>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let old_ref = self.default_ref.clone();
         let old_set = self.default_set.clone();
@@ -3906,7 +3930,7 @@ impl WriteMgr {
         }
         self.router.set_default(new_ref);
         for (addr, new_auth) in auth_changed.drain(..) {
-            self.replace_member_auth(addr, new_auth, out);
+            self.replace_member_auth(now, addr, new_auth, out);
         }
         if old_set == new_set {
             return;
@@ -3999,19 +4023,19 @@ impl WriteMgr {
                         existing_added.push(m);
                     }
                 } else {
-                    self.ensure_member(m, !has_removed, out);
+                    self.ensure_member(now, m, !has_removed, out);
                 }
             }
         }
 
-        self.unpublish_batch(&mut removed_unpubs, out);
+        self.unpublish_batch(now, &mut removed_unpubs, out);
 
         for m in existing_added.drain(..) {
             let mut batch = TOWRITEPOOL.take();
             for (_, seq, msg, _) in default_entries.iter() {
                 batch.push((*seq, msg.clone()));
             }
-            self.send_fire_and_forget(m, batch, out);
+            self.send_fire_and_forget(now, m, batch, out);
         }
 
         let mut dirty: LPooled<Vec<Path>> = LPooled::take();
@@ -4031,7 +4055,15 @@ impl WriteMgr {
             }
         }
         if !reprobe.is_empty() {
-            self.launch_wave(Target::Default, 0, LPooled::take(), reprobe, None, out);
+            self.launch_wave(
+                now,
+                Target::Default,
+                0,
+                LPooled::take(),
+                reprobe,
+                None,
+                out,
+            );
         }
         self.reconcile_cluster_membership(now, &Path::from("/"), &new_set, out);
         let mut inherited: LPooled<Vec<Path>> = LPooled::take();
@@ -4061,123 +4093,530 @@ impl WriteMgr {
         self.reap_idle_members(now, out);
     }
 
-    fn handle_con_event(&mut self, now: Instant, ev: ConEvent, out: &mut Vec<MgrOutput>) {
-        match ev {
-            ConEvent::BatchReply { id, op_id, res } => {
-                self.handle_batch_reply(now, id, op_id, res, out);
-            }
-            ConEvent::Up(id, reconnected) => {
-                let Some(addr) = self.con_to_member.get(&id).copied() else { return };
-                let was_failed = match self.members.get_mut(&addr) {
-                    Some(con) if con.id == id => {
-                        let wf = matches!(con.unavailable, Some(Unavailable::Failed(_)));
-                        con.unavailable = None;
-                        con.pending_cleanup_since = None;
-                        if reconnected || wf {
-                            con.referred.clear();
-                        }
-                        wf
+    fn member_holds_key(&self, addr: SocketAddr, key: &PubKey) -> bool {
+        self.desired.get(key).is_some_and(|m| self.group_contains(m.group, addr))
+            || self.migrating.get(key).is_some_and(|h| h.contains(&addr))
+    }
+
+    fn note_member_reply(
+        &mut self,
+        addr: SocketAddr,
+        key: &PubKey,
+        reply: &FromWrite,
+        dirty: &mut LPooled<Vec<Path>>,
+    ) -> bool {
+        let holds = self.member_holds_key(addr, key);
+        match refusal(addr, &key.path, reply) {
+            Some(e) => {
+                if holds {
+                    if let Some(con) = self.members.get_mut(&addr)
+                        && con.refused.insert(key.clone(), e) != Some(e)
+                    {
+                        dirty.push(key.path.clone());
                     }
-                    _ => return,
-                };
-                self.on_member_up(addr, out);
-                self.check_grow_on_up(now, addr, out);
-                let probe_target = self.probe_target_for_member(now, addr);
-                if reconnected
-                    || was_failed
-                    || self.has_reclaim_prefixes_for(&probe_target)
-                    || !self.expired_referrals.is_empty()
+                    if e == PublishError::Denied {
+                        self.clear_member_referred(addr, &key.path);
+                    }
+                } else if let Some(con) = self.members.get_mut(&addr) {
+                    con.refused.remove(key);
+                }
+                !matches!(e, PublishError::Denied | PublishError::InvalidPath)
+            }
+            None => {
+                if let Some(con) = self.members.get_mut(&addr)
+                    && con.refused.remove(key).is_some()
                 {
-                    self.check_reclaim_on_up(
-                        now,
-                        addr,
-                        &probe_target,
-                        reconnected || was_failed,
-                        out,
-                    );
+                    dirty.push(key.path.clone());
                 }
-                self.sync_member_paths(addr, out);
-                self.reap_idle_members(now, out);
+                if holds {
+                    self.clear_member_referred(addr, &key.path);
+                }
+                false
             }
-            ConEvent::Down(id, reason) => {
-                let Some(addr) = self.con_to_member.get(&id).copied() else { return };
-                let was_down = match self.members.get_mut(&addr) {
-                    Some(con) if con.id == id => {
-                        let wd = matches!(con.unavailable, Some(Unavailable::Failed(_)));
-                        con.unavailable = Some(Unavailable::Failed(reason));
-                        wd
-                    }
-                    _ => return,
+        }
+    }
+
+    fn on_member_ready(
+        &mut self,
+        now: Instant,
+        addr: SocketAddr,
+        republished: bool,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(con) = self.members.get_mut(&addr) else { return };
+        let prev = con.unavailable.take();
+        let was_failed = matches!(prev, Some(Unavailable::Failed(_)));
+        con.pending_cleanup_since = None;
+        if prev.is_some() || republished {
+            let reconnected = !matches!(prev, Some(Unavailable::Pending));
+            if reconnected || was_failed {
+                con.referred.clear();
+            }
+            self.on_member_up(now, addr, out);
+            self.check_grow_on_up(now, addr, out);
+            let probe_target = self.probe_target_for_member(now, addr);
+            if reconnected
+                || was_failed
+                || self.has_reclaim_prefixes_for(&probe_target)
+                || !self.expired_referrals.is_empty()
+            {
+                self.check_reclaim_on_up(
+                    now,
+                    addr,
+                    &probe_target,
+                    reconnected || was_failed,
+                    out,
+                );
+            }
+            self.sync_member_paths(addr, out);
+            self.reap_idle_members(now, out);
+        }
+        if self.members.contains_key(&addr) {
+            self.drive_member(now, addr, out);
+        }
+    }
+
+    fn on_member_down(
+        &mut self,
+        now: Instant,
+        addr: SocketAddr,
+        reason: PublishError,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(con) = self.members.get_mut(&addr) else { return };
+        if con.unavailable == Some(Unavailable::Failed(reason)) {
+            return;
+        }
+        let was_down = matches!(con.unavailable, Some(Unavailable::Failed(_)));
+        con.unavailable = Some(Unavailable::Failed(reason));
+        self.schedule_down_retries_for(now, addr);
+        self.check_shrink_on_down(now, addr, out);
+        if !was_down {
+            let full_target = self.probe_target_for_member(now, addr);
+            let mut live: LPooled<Vec<SocketAddr>> = LPooled::take();
+            for &m in self.target_members(&full_target).iter() {
+                let failed = self.members.get(&m).is_some_and(|c| {
+                    matches!(c.unavailable, Some(Unavailable::Failed(_)))
+                });
+                if !failed {
+                    live.push(m);
+                }
+            }
+            if !live.is_empty() {
+                let prefixes = self.reclaim_prefixes_for(now, &full_target);
+                let ask_target = self.target_for_set(MemberSet::from_slice(&live));
+                self.probe_reclaim_prefixes(
+                    now,
+                    &prefixes,
+                    ask_target,
+                    Some(&full_target),
+                    None,
+                    None,
+                    out,
+                );
+            }
+        }
+        self.sync_member_paths(addr, out);
+        self.reap_idle_members(now, out);
+    }
+
+    fn handle_connected(
+        &mut self,
+        now: Instant,
+        con_id: ConId,
+        ttl: u64,
+        ttl_expired: bool,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(addr) = self.con_to_member.get(&con_id).copied() else { return };
+        let Some(con) = self.members.get_mut(&addr) else { return };
+        if con.state != ConnState::Opening(con_id) {
+            return;
+        }
+        // CR claude for claude: [bug/high] An anonymous publisher that is killed and
+        // restarted at the same address within the ttl is told ttl_expired: false, so the
+        // old process's paths stay listed for as long as the new one runs. A member taken
+        // out of a config and put back within the ttl looks the same. Test:
+        // a_restarted_publisher_does_not_keep_the_old_ones_paths. Fix (tried): a new
+        // Connection starts with pending_clear set. See (rv-server-06) for the opposite
+        // case. In 0.32.0. (rv-client-08)
+        let republished = ttl_expired || con.degraded;
+        if !republished {
+            info!("connected to resolver {:?} for write", addr);
+            con.state = ConnState::Ready(con_id);
+            con.hb_interval = Duration::from_secs(max(1, ttl / 2));
+            con.linger_interval = Duration::from_secs(max(1, ttl / 10));
+            con.heartbeat_at = now + con.hb_interval;
+            con.disconnect_at = Some(now + con.linger_interval);
+            con.retry_attempts = 0;
+            con.retry_at = None;
+            self.on_member_ready(now, addr, false, out);
+            return;
+        }
+        let mut prefix = RAWTOWRITEPOOL.take();
+        if con.pending_clear {
+            prefix.push(ToWrite::Clear);
+        }
+        for msg in con.pending_unpublish.values() {
+            prefix.push(msg.clone());
+        }
+        let n_retry = prefix.len();
+        let pub_empty = member_published_is_empty(&con.published);
+        if n_retry == 0 && pub_empty {
+            if con.degraded {
+                prefix.push(ToWrite::Clear);
+                let op = WaveId::new();
+                let published = con.published.clone();
+                con.state = ConnState::Republishing {
+                    con: con_id,
+                    op,
+                    ttl,
+                    n_prefix: 1,
+                    sent_degraded_clear: true,
                 };
-                self.schedule_down_retries_for(now, addr);
-                self.check_shrink_on_down(now, addr, out);
-                if !was_down {
-                    let full_target = self.probe_target_for_member(now, addr);
-                    let mut live: LPooled<Vec<SocketAddr>> = LPooled::take();
-                    for &m in self.target_members(&full_target).iter() {
-                        let failed = self.members.get(&m).is_some_and(|c| {
-                            matches!(c.unavailable, Some(Unavailable::Failed(_)))
-                        });
-                        if !failed {
-                            live.push(m);
+                out.push(Output::Republish { con: con_id, op, prefix, published });
+            } else {
+                info!("connected to resolver {:?} for write", addr);
+                con.state = ConnState::Ready(con_id);
+                con.hb_interval = Duration::from_secs(max(1, ttl / 2));
+                con.linger_interval = Duration::from_secs(max(1, ttl / 10));
+                con.heartbeat_at = now + con.hb_interval;
+                con.disconnect_at = Some(now + con.linger_interval);
+                con.retry_attempts = 0;
+                con.retry_at = None;
+                self.on_member_ready(now, addr, true, out);
+            }
+            return;
+        }
+        let op = WaveId::new();
+        let published = con.published.clone();
+        con.state = ConnState::Republishing {
+            con: con_id,
+            op,
+            ttl,
+            n_prefix: n_retry,
+            sent_degraded_clear: false,
+        };
+        out.push(Output::Republish { con: con_id, op, prefix, published });
+    }
+
+    fn handle_republish_replies(
+        &mut self,
+        now: Instant,
+        con_id: ConId,
+        op: WaveId,
+        prefix_replies: GPooled<Vec<FromWrite>>,
+        mut replies: GPooled<Vec<(PubKey, u64, FromWrite)>>,
+        complete: bool,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(addr) = self.con_to_member.get(&con_id).copied() else { return };
+        let (ttl, n_prefix, sent_degraded_clear) = match self.members.get(&addr) {
+            Some(con) => match con.state {
+                ConnState::Republishing {
+                    con: c,
+                    op: expected,
+                    ttl,
+                    n_prefix,
+                    sent_degraded_clear,
+                } if c == con_id && expected == op => {
+                    (ttl, n_prefix, sent_degraded_clear)
+                }
+                _ => return,
+            },
+            None => return,
+        };
+        let mut settled_prefix = 0_usize;
+        for r in prefix_replies.iter() {
+            match r {
+                FromWrite::Unpublished | FromWrite::Referral(_) => settled_prefix += 1,
+                other => warn!(
+                    "republish unexpected response to retry {:?} from resolver {:?}",
+                    other, addr
+                ),
+            }
+        }
+        let all_prefix_settled = settled_prefix == n_prefix;
+        if all_prefix_settled
+            && !sent_degraded_clear
+            && let Some(con) = self.members.get_mut(&addr)
+        {
+            con.pending_clear = false;
+            con.pending_unpublish.clear();
+        }
+
+        let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+        let mut referred = REFERRED.take();
+        let mut seen_refused: LPooled<AHashSet<PubKey>> = LPooled::take();
+        let mut all_pub_settled = true;
+
+        for (key, seq, reply) in replies.drain(..) {
+            if let FromWrite::Referral(r) = reply {
+                if let Some(con) = self.members.get_mut(&addr)
+                    && con.refused.remove(&key).is_some()
+                {
+                    dirty.push(key.path.clone());
+                }
+                referred.push((key, seq, Referral::from(r)));
+            } else {
+                let unsettled = self.note_member_reply(addr, &key, &reply, &mut dirty);
+                if unsettled {
+                    all_pub_settled = false;
+                }
+                if self.members.get(&addr).is_some_and(|c| c.refused.contains_key(&key)) {
+                    seen_refused.insert(key);
+                }
+            }
+        }
+
+        if complete {
+            if let Some(con) = self.members.get_mut(&addr) {
+                if !con.refused.is_empty() {
+                    let mut cleared: LPooled<Vec<PubKey>> = LPooled::take();
+                    for k in con.refused.keys() {
+                        if !seen_refused.contains(k) {
+                            cleared.push(k.clone());
                         }
                     }
-                    if !live.is_empty() {
-                        let prefixes = self.reclaim_prefixes_for(now, &full_target);
-                        let ask_target =
-                            self.target_for_set(MemberSet::from_slice(&live));
-                        self.probe_reclaim_prefixes(
-                            now,
-                            &prefixes,
-                            ask_target,
-                            Some(&full_target),
-                            None,
-                            None,
-                            out,
-                        );
+                    for k in cleared.drain(..) {
+                        con.refused.remove(&k);
+                        dirty.push(k.path);
                     }
                 }
-                self.sync_member_paths(addr, out);
-                self.reap_idle_members(now, out);
+                con.degraded = !(all_prefix_settled && all_pub_settled);
+                con.state = ConnState::Ready(con_id);
+                con.hb_interval = Duration::from_secs(max(1, ttl / 2));
+                con.linger_interval = Duration::from_secs(max(1, ttl / 10));
+                con.heartbeat_at = now + con.hb_interval;
+                con.disconnect_at = Some(now + con.linger_interval);
+                con.retry_attempts = 0;
+                con.retry_at = None;
+                info!(
+                    "connected to resolver {:?} for write degraded: {}",
+                    addr, con.degraded
+                );
             }
-            ConEvent::Outcome(id, mut outcomes) => {
-                let Some(addr) = self.con_to_member.get(&id).copied() else { return };
-                if self.members.get(&addr).map(|c| c.id) != Some(id) {
+            if !dirty.is_empty() {
+                self.sync_paths_errors(dirty.drain(..), out);
+            }
+            if !referred.is_empty() {
+                self.handle_member_referred(now, addr, referred, out);
+            }
+            self.on_member_ready(now, addr, true, out);
+        } else {
+            if let Some(con) = self.members.get_mut(&addr) {
+                con.degraded = true;
+            }
+            if !dirty.is_empty() {
+                self.sync_paths_errors(dirty.drain(..), out);
+            }
+            if !referred.is_empty() {
+                self.handle_member_referred(now, addr, referred, out);
+            }
+        }
+    }
+
+    fn handle_replies(
+        &mut self,
+        now: Instant,
+        con_id: ConId,
+        op: WaveId,
+        replies: GPooled<Vec<FromWrite>>,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(addr) = self.con_to_member.get(&con_id).copied() else { return };
+        let queued = {
+            let Some(con) = self.members.get_mut(&addr) else { return };
+            if con.state != ConnState::Ready(con_id) {
+                return;
+            }
+            match con.in_flight_op.take() {
+                Some(InFlightOp::Heartbeat { op: hb_op }) if hb_op == op => {
+                    con.retry_attempts = 0;
+                    con.retry_at = None;
+                    self.drive_member(now, addr, out);
                     return;
                 }
-                let mut dirty: LPooled<Vec<Path>> = LPooled::take();
-                for (key, outcome) in outcomes.drain(..) {
-                    let holds = self
-                        .desired
-                        .get(&key)
-                        .is_some_and(|m| self.group_contains(m.group, addr))
-                        || self.migrating.get(&key).is_some_and(|h| h.contains(&addr));
-                    let con = self.members.get_mut(&addr).unwrap();
-                    if !holds {
-                        con.refused.remove(&key);
-                        continue;
+                Some(InFlightOp::Batch(q)) if q.op == op => {
+                    con.retry_attempts = 0;
+                    con.retry_at = None;
+                    q
+                }
+                other => {
+                    con.in_flight_op = other;
+                    return;
+                }
+            }
+        };
+
+        if queued.record_outcomes {
+            let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+            let mut referred =
+                if queued.report_referred { Some(REFERRED.take()) } else { None };
+            let mut became_degraded = false;
+            for ((seq, msg), rx) in queued.batch.iter().zip(replies.iter()) {
+                match msg {
+                    ToWrite::Publish(_)
+                    | ToWrite::PublishDefault(_)
+                    | ToWrite::PublishWithFlags(_, _)
+                    | ToWrite::PublishDefaultWithFlags(_, _) => {
+                        let key = PubKey::from_write(msg).unwrap();
+                        if let FromWrite::Referral(r) = rx {
+                            if let Some(con) = self.members.get_mut(&addr)
+                                && con.refused.remove(&key).is_some()
+                            {
+                                dirty.push(key.path.clone());
+                            }
+                            if let Some(referred) = referred.as_mut() {
+                                referred.push((key, *seq, Referral::from(r.clone())));
+                            }
+                        } else if self.note_member_reply(addr, &key, rx, &mut dirty) {
+                            became_degraded = true;
+                        }
                     }
-                    match outcome {
-                        Some(e) => {
-                            con.refused.insert(key.clone(), e);
-                            if e == PublishError::Denied {
-                                self.clear_member_referred(addr, &key.path);
+                    ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
+                        let key = PubKey::from_write(msg).unwrap();
+                        if let Some(con) = self.members.get_mut(&addr)
+                            && con.refused.remove(&key).is_some()
+                        {
+                            dirty.push(key.path);
+                        }
+                    }
+                    ToWrite::Clear => {
+                        if let Some(con) = self.members.get_mut(&addr) {
+                            for (key, _) in mem::take(&mut con.refused) {
+                                dirty.push(key.path);
                             }
                         }
-                        None => {
-                            con.refused.remove(&key);
-                            self.clear_member_referred(addr, &key.path);
+                    }
+                    ToWrite::Heartbeat => (),
+                }
+            }
+            if became_degraded && let Some(con) = self.members.get_mut(&addr) {
+                con.degraded = true;
+            }
+            if !dirty.is_empty() {
+                self.sync_paths_errors(dirty.drain(..), out);
+            }
+            if let Some(referred) = referred
+                && !referred.is_empty()
+            {
+                self.handle_member_referred(now, addr, referred, out);
+            }
+        }
+
+        self.handle_batch_reply(now, addr, queued.op, queued.is_wave, Ok(replies), out);
+        if self.members.contains_key(&addr) {
+            self.drive_member(now, addr, out);
+        }
+    }
+
+    fn handle_lost(
+        &mut self,
+        now: Instant,
+        con_id: ConId,
+        reason: PublishError,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(addr) = self.con_to_member.remove(&con_id) else { return };
+        let prev_state = match self.members.get(&addr) {
+            Some(con) if con.state.active_con() == Some(con_id) => con.state,
+            _ => return,
+        };
+        match prev_state {
+            ConnState::Opening(_) | ConnState::Republishing { .. } => {
+                // CR claude for claude: [bug/high] If a resolver restarts and the hello or the
+                // republish is then lost, the retry is told ttl_expired: false, and degraded is
+                // still false because only a finished republish sets it. So nothing is
+                // republished, and heartbeats keep the empty registration alive for good.
+                // Anonymous publishers only. Test: a_publisher_that_loses_the_hello_republishes.
+                // Fix (tried): set degraded here. In 0.32.0. (rv-server-06)
+                let was_republishing =
+                    matches!(prev_state, ConnState::Republishing { .. });
+                if let Some(con) = self.members.get_mut(&addr) {
+                    con.state = ConnState::Idle;
+                    con.disconnect_at = None;
+                    if was_republishing {
+                        con.degraded = true;
+                    }
+                    if con.heartbeat_at <= now {
+                        con.heartbeat_at = now + con.hb_interval;
+                    }
+                }
+                self.on_member_down(now, addr, reason, out);
+                let mut failed_ops: LPooled<Vec<(WaveId, bool)>> = LPooled::take();
+                if let Some(con) = self.members.get_mut(&addr) {
+                    while let Some(q) = con.queued.pop_front() {
+                        con.degraded = true;
+                        Self::record_failed_removals(con, &q.batch);
+                        failed_ops.push((q.op, q.is_wave));
+                    }
+                    if con.retry_at.is_none() {
+                        if con.pending_clear || !con.pending_unpublish.is_empty() {
+                            con.retry_at = Some(now + RETRY_DELAY);
+                        } else {
+                            self.schedule_member_retry(now, addr);
                         }
                     }
-                    dirty.push(key.path);
                 }
-                if !dirty.is_empty() {
-                    self.sync_paths_errors(dirty.drain(..), out);
+                for (op, is_wave) in failed_ops.drain(..) {
+                    self.handle_batch_reply(now, addr, op, is_wave, Err(()), out);
                 }
             }
-            ConEvent::Referred(id, referred) => {
-                self.handle_con_referred(now, id, referred, out);
+            ConnState::Ready(_) => {
+                let in_flight = {
+                    let con = self.members.get_mut(&addr).unwrap();
+                    con.state = ConnState::Idle;
+                    con.disconnect_at = None;
+                    con.in_flight_op.take()
+                };
+                match in_flight {
+                    Some(InFlightOp::Heartbeat { .. }) => {
+                        self.open_member(addr, out);
+                    }
+                    Some(InFlightOp::Batch(failed_op)) => {
+                        if let Some(con) = self.members.get_mut(&addr) {
+                            con.degraded = true;
+                            Self::record_failed_removals(con, &failed_op.batch);
+                            if con.heartbeat_at <= now {
+                                con.heartbeat_at = now + con.hb_interval;
+                            }
+                            if con.retry_at.is_none() {
+                                if con.pending_clear || !con.pending_unpublish.is_empty()
+                                {
+                                    con.retry_at = Some(now + RETRY_DELAY);
+                                } else {
+                                    self.schedule_member_retry(now, addr);
+                                }
+                            }
+                        }
+                        self.handle_batch_reply(
+                            now,
+                            addr,
+                            failed_op.op,
+                            failed_op.is_wave,
+                            Err(()),
+                            out,
+                        );
+                        if self.members.contains_key(&addr) {
+                            self.drive_member(now, addr, out);
+                        }
+                    }
+                    None => {
+                        if let Some(con) = self.members.get_mut(&addr) {
+                            con.degraded = true;
+                            if con.heartbeat_at <= now {
+                                con.heartbeat_at = now + con.hb_interval;
+                            }
+                            if con.retry_at.is_none() {
+                                self.schedule_member_retry(now, addr);
+                            }
+                        }
+                        self.drive_member(now, addr, out);
+                    }
+                }
             }
+            ConnState::Idle => (),
         }
     }
 
@@ -4283,15 +4722,14 @@ impl WriteMgr {
         }
     }
 
-    fn handle_con_referred(
+    fn handle_member_referred(
         &mut self,
         now: Instant,
-        id: ConId,
+        addr: SocketAddr,
         mut referred: GPooled<Vec<(PubKey, u64, Referral)>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
-        let Some(addr) = self.con_to_member.get(&id).copied() else { return };
-        if self.members.get(&addr).map(|c| c.id) != Some(id) {
+        if !self.members.contains_key(&addr) {
             return;
         }
         let mut seen_refs: LPooled<Vec<Arc<Referral>>> = LPooled::take();
@@ -4357,8 +4795,8 @@ impl WriteMgr {
                 ));
             }
         }
-        self.unpublish_batch(&mut extra_unpubs, out);
-        self.dispatch_referred_hops(hops, 1, &excluded, out);
+        self.unpublish_batch(now, &mut extra_unpubs, out);
+        self.dispatch_referred_hops(now, hops, 1, &excluded, out);
         if !dirty.is_empty() {
             self.sync_paths_errors(dirty.drain(..), out);
         }
@@ -4367,10 +4805,11 @@ impl WriteMgr {
 
     fn dispatch_referred_hops(
         &mut self,
+        now: Instant,
         mut hops: LPooled<Vec<(Target, WaveItem)>>,
         hop_num: usize,
         excluded: &[SocketAddr],
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if hops.is_empty() {
             return;
@@ -4380,15 +4819,10 @@ impl WriteMgr {
         for (target, item) in hops.drain(..) {
             by_target.entry(target).or_insert_with(LPooled::take).push(item);
         }
-        self.launch_waves_by_target(by_target, hop_num, excluded, out);
+        self.launch_waves_by_target(now, by_target, hop_num, excluded, out);
     }
 
-    fn handle_wave_err(
-        &mut self,
-        now: Instant,
-        mut wave: Wave,
-        out: &mut Vec<MgrOutput>,
-    ) {
+    fn handle_wave_err(&mut self, now: Instant, mut wave: Wave, out: &mut Vec<Output>) {
         if wave.reclaim.is_some() {
             self.finish_reclaim_wave(now, wave, out);
             return;
@@ -4420,7 +4854,7 @@ impl WriteMgr {
                 self.groups.get_mut(&gid).unwrap().schedule_retry(now);
             }
         }
-        self.finish_wave_items(&wave.items, out);
+        self.finish_wave_items(now, &wave.items, out);
         self.drain_pending_reclaim_probes(now, out);
         self.reap_idle_members(now, out);
     }
@@ -4431,7 +4865,7 @@ impl WriteMgr {
         member_addr: SocketAddr,
         wave: &mut Wave,
         replies: &mut GPooled<Vec<FromWrite>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         wave.reclaim.as_mut().unwrap().any_reply = true;
         let Some(reply) = replies.drain(..).next() else { return };
@@ -4533,10 +4967,10 @@ impl WriteMgr {
         &mut self,
         now: Instant,
         mut wave: Wave,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let Some(mut rc) = wave.reclaim.take() else {
-            self.finish_wave_items(&wave.items, out);
+            self.finish_wave_items(now, &wave.items, out);
             return;
         };
         let Some(item) = wave.items.drain(..).next() else {
@@ -4552,7 +4986,7 @@ impl WriteMgr {
 
         let unpublish_stray = |this: &mut Self,
                                accepted: &mut LPooled<Vec<SocketAddr>>,
-                               out: &mut Vec<MgrOutput>| {
+                               out: &mut Vec<Output>| {
             if let Some(key) = &sample_key {
                 let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
                 for addr in accepted.drain(..) {
@@ -4565,7 +4999,7 @@ impl WriteMgr {
                         unpubs.push((addr, key.clone(), item.seq));
                     }
                 }
-                this.unpublish_batch(&mut unpubs, out);
+                this.unpublish_batch(now, &mut unpubs, out);
             }
         };
 
@@ -4592,7 +5026,7 @@ impl WriteMgr {
                 self.invalidate_reclaimed_router_prefix(now, &rc.prefix, &rc.origin_set);
             }
             unpublish_stray(self, &mut rc.accepted_by, out);
-            self.finish_wave_keys(finish_key.as_ref(), out);
+            self.finish_wave_keys(now, finish_key.as_ref(), out);
             self.drain_pending_reclaim_probes(now, out);
             self.reap_idle_members(now, out);
             return;
@@ -4610,13 +5044,14 @@ impl WriteMgr {
                     out,
                 );
                 unpublish_stray(self, &mut rc.accepted_by, out);
-                self.finish_wave_keys(finish_key.as_ref(), out);
+                self.finish_wave_keys(now, finish_key.as_ref(), out);
                 self.drain_pending_reclaim_probes(now, out);
                 self.reap_idle_members(now, out);
                 return;
             }
             if !rc.served_by.is_empty() {
                 cur_from_group = self.add_reclaim_keepers(
+                    now,
                     cur_from_group,
                     &rc.prefix,
                     None,
@@ -4669,6 +5104,7 @@ impl WriteMgr {
                         let added: LPooled<Vec<SocketAddr>> =
                             filtered.iter().copied().collect();
                         cur_from_group = self.add_reclaim_keepers(
+                            now,
                             cur_from_group,
                             &rc.prefix,
                             None,
@@ -4720,6 +5156,7 @@ impl WriteMgr {
                     referred_to: LPooled::take(),
                 };
                 self.launch_wave(
+                    now,
                     next_target,
                     wave.hops + 1,
                     hop_excluded,
@@ -4734,6 +5171,7 @@ impl WriteMgr {
                 let added: LPooled<Vec<SocketAddr>> =
                     target_members.iter().copied().collect();
                 let _ = self.add_reclaim_keepers(
+                    now,
                     cur_from_group,
                     &rc.prefix,
                     None,
@@ -4762,7 +5200,7 @@ impl WriteMgr {
             }
         }
         unpublish_stray(self, &mut rc.accepted_by, out);
-        self.finish_wave_keys(finish_key.as_ref(), out);
+        self.finish_wave_keys(now, finish_key.as_ref(), out);
         self.drain_pending_reclaim_probes(now, out);
         self.reap_idle_members(now, out);
     }
@@ -4779,7 +5217,7 @@ impl WriteMgr {
         next_hops: &mut LPooled<Vec<(Target, WaveItem)>>,
         dirty_paths: &mut LPooled<Vec<Path>>,
         extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let key = item.key.as_ref().unwrap().clone();
         self.remove_from_holding(member_addr, &key);
@@ -4911,7 +5349,7 @@ impl WriteMgr {
         item: &mut WaveItem,
         r: &Arc<Referral>,
         next_hops: &mut LPooled<Vec<(Target, WaveItem)>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         let key = item.key.as_ref().unwrap();
         let overtaken = self.desired_seq(key).is_some_and(|s| s > item.seq);
@@ -5146,17 +5584,16 @@ impl WriteMgr {
     fn handle_batch_reply(
         &mut self,
         now: Instant,
-        con_id: ConId,
+        member_addr: SocketAddr,
         wave_id: WaveId,
+        is_wave: bool,
         res: std::result::Result<GPooled<Vec<FromWrite>>, ()>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
-        if let Some((expected_id, member_addr, has_removal)) =
-            self.member_ops.remove(&wave_id)
-        {
-            if expected_id == con_id
+        if !is_wave {
+            if let Some((expected_addr, has_removal)) = self.member_ops.remove(&wave_id)
+                && expected_addr == member_addr
                 && let Some(con) = self.members.get_mut(&member_addr)
-                && con.id == con_id
             {
                 con.in_flight = con.in_flight.saturating_sub(1);
                 if res.is_err() && has_removal && con.pending_cleanup_since.is_none() {
@@ -5168,18 +5605,16 @@ impl WriteMgr {
             return;
         }
         let Some(wave) = self.waves.get_mut(&wave_id) else { return };
-        let Some(pos) = wave.pending_members.iter().position(|(id, _)| *id == con_id)
+        let Some(pos) = wave.pending_members.iter().position(|a| *a == member_addr)
         else {
             return;
         };
-        let (_, member_addr) = wave.pending_members.swap_remove(pos);
+        wave.pending_members.swap_remove(pos);
         let wave_has_removal = wave
             .items
             .iter()
             .any(|it| PubKey::is_unpublish(&it.msg) || matches!(it.msg, ToWrite::Clear));
-        if let Some(con) = self.members.get_mut(&member_addr)
-            && con.id == con_id
-        {
+        if let Some(con) = self.members.get_mut(&member_addr) {
             con.in_flight = con.in_flight.saturating_sub(1);
             if res.is_err() && wave_has_removal && con.pending_cleanup_since.is_none() {
                 con.pending_cleanup_since = Some(now);
@@ -5331,8 +5766,9 @@ impl WriteMgr {
                     self.waves.insert(wave_id, wave);
                     None
                 };
-                self.unpublish_batch(&mut extra_unpubs, out);
+                self.unpublish_batch(now, &mut extra_unpubs, out);
                 self.dispatch_referred_hops(
+                    now,
                     next_hops,
                     wave_hops + 1,
                     &next_excluded,
@@ -5342,7 +5778,7 @@ impl WriteMgr {
                     self.check_expired_referrals_on_accept(now, &target, &path, out);
                 }
                 if let Some(wave) = finished_wave {
-                    self.finish_wave_items(&wave.items, out);
+                    self.finish_wave_items(now, &wave.items, out);
                 }
                 if !dirty_paths.is_empty() {
                     self.sync_paths_errors(dirty_paths.drain(..), out);
@@ -5369,7 +5805,7 @@ impl WriteMgr {
         }
     }
 
-    fn handle_clear_cmd(&mut self, req_id: ReqId, out: &mut Vec<MgrOutput>) {
+    fn handle_clear_cmd(&mut self, now: Instant, req_id: ReqId, out: &mut Vec<Output>) {
         self.next_seq += 1;
         let seq = self.next_seq;
         // Gather every cluster that needs Clear before emptying state.
@@ -5427,7 +5863,7 @@ impl WriteMgr {
                 settled_for_caller: false,
                 probe: ProbeKind::None,
             });
-            self.launch_wave(target, 0, LPooled::take(), items, None, out);
+            self.launch_wave(now, target, 0, LPooled::take(), items, None, out);
         }
     }
 
@@ -5436,10 +5872,10 @@ impl WriteMgr {
         now: Instant,
         req_id: ReqId,
         batch: GPooled<Vec<ToWrite>>,
-        out: &mut Vec<MgrOutput>,
+        out: &mut Vec<Output>,
     ) {
         if batch.is_empty() {
-            out.push(MgrOutput::FinishSend {
+            out.push(Output::FinishSend {
                 req: req_id,
                 result: Ok(RAWFROMWRITEPOOL.take()),
             });
@@ -5675,7 +6111,7 @@ impl WriteMgr {
                     for m in other_members.drain(..) {
                         let mut b = TOWRITEPOOL.take();
                         b.push((seq, ToWrite::Clear));
-                        self.send_fire_and_forget(m, b, out);
+                        self.send_fire_and_forget(now, m, b, out);
                     }
                     by_target.entry(Target::Default).or_insert_with(LPooled::take).push(
                         WaveItem {
@@ -5709,14 +6145,14 @@ impl WriteMgr {
             }
         }
 
-        self.unpublish_batch(&mut extra_unpubs, out);
+        self.unpublish_batch(now, &mut extra_unpubs, out);
         if !dirty.is_empty() {
             self.sync_paths_errors(dirty.drain(..), out);
         }
-        self.launch_waves_by_target(by_target, 0, &[], out);
+        self.launch_waves_by_target(now, by_target, 0, &[], out);
     }
 
-    fn handle_wakeup_tick(&mut self, now: Instant, out: &mut Vec<MgrOutput>) {
+    fn handle_wakeup_tick(&mut self, now: Instant, out: &mut Vec<Output>) {
         let mut expired: LPooled<Vec<(Path, Arc<Referral>)>> = LPooled::take();
         self.router.take_expired(now, &mut expired);
         if !expired.is_empty() {
@@ -5758,159 +6194,240 @@ impl WriteMgr {
                 due_gids.push(g.id);
             }
         }
-        if due_gids.is_empty() {
-            return;
-        }
-        let mut by_target: LPooled<AHashMap<Target, LPooled<Vec<WaveItem>>>> =
-            LPooled::take();
-        let mut dirty: LPooled<Vec<Path>> = LPooled::take();
-        for gid in due_gids.drain(..) {
-            let Some(cur_target) = self.groups.get(&gid).map(|g| g.target.clone()) else {
-                continue;
-            };
-            match cur_target {
-                Target::Stranded => {
-                    self.groups.get_mut(&gid).unwrap().retry_at = None;
-                    let mut entries: LPooled<Vec<(PubKey, u64, ToWrite)>> =
-                        LPooled::take();
-                    for (key, (seq, msg)) in self.groups[&gid].published.read().iter() {
-                        entries.push((key.clone(), *seq, msg.clone()));
-                    }
-                    for (key, seq, msg) in entries.drain(..) {
-                        self.next_hop_gen += 1;
-                        let hop_gen = self.next_hop_gen;
-                        if let Some(meta) = self.desired.get_mut(&key) {
-                            meta.hop_gen = hop_gen;
+        if !due_gids.is_empty() {
+            let mut by_target: LPooled<AHashMap<Target, LPooled<Vec<WaveItem>>>> =
+                LPooled::take();
+            let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+            for gid in due_gids.drain(..) {
+                let Some(cur_target) = self.groups.get(&gid).map(|g| g.target.clone())
+                else {
+                    continue;
+                };
+                match cur_target {
+                    Target::Stranded => {
+                        self.groups.get_mut(&gid).unwrap().retry_at = None;
+                        let mut entries: LPooled<Vec<(PubKey, u64, ToWrite)>> =
+                            LPooled::take();
+                        for (key, (seq, msg)) in self.groups[&gid].published.read().iter()
+                        {
+                            entries.push((key.clone(), *seq, msg.clone()));
                         }
-                        self.move_desired_to_group(&key, self.default_group, None, None);
-                        dirty.push(key.path.clone());
-                        by_target
-                            .entry(Target::Default)
-                            .or_insert_with(LPooled::take)
-                            .push(WaveItem {
-                                req: None,
-                                seq,
-                                msg,
-                                key: Some(key),
-                                hop_gen,
-                                settled_for_caller: true,
-                                probe: ProbeKind::None,
-                            });
+                        for (key, seq, msg) in entries.drain(..) {
+                            self.next_hop_gen += 1;
+                            let hop_gen = self.next_hop_gen;
+                            if let Some(meta) = self.desired.get_mut(&key) {
+                                meta.hop_gen = hop_gen;
+                            }
+                            self.move_desired_to_group(
+                                &key,
+                                self.default_group,
+                                None,
+                                None,
+                            );
+                            dirty.push(key.path.clone());
+                            by_target
+                                .entry(Target::Default)
+                                .or_insert_with(LPooled::take)
+                                .push(WaveItem {
+                                    req: None,
+                                    seq,
+                                    msg,
+                                    key: Some(key),
+                                    hop_gen,
+                                    settled_for_caller: true,
+                                    probe: ProbeKind::None,
+                                });
+                        }
                     }
-                }
-                Target::Cluster(old_set) => {
-                    let old_target = Target::Cluster(old_set.clone());
-                    if !self.target_all_failed(&old_target) {
-                        self.groups.get_mut(&gid).unwrap().clear_retry();
-                        continue;
-                    }
-                    let mut entries: LPooled<Vec<(PubKey, u64, ToWrite)>> =
-                        LPooled::take();
-                    for (key, (seq, msg)) in self.groups[&gid].published.read().iter() {
-                        entries.push((key.clone(), *seq, msg.clone()));
-                    }
-                    for (key, seq, msg) in entries.drain(..) {
-                        let routed = self.route_path(now, &key.path);
-                        if routed == old_target {
+                    Target::Cluster(old_set) => {
+                        let old_target = Target::Cluster(old_set.clone());
+                        if !self.target_all_failed(&old_target) {
+                            self.groups.get_mut(&gid).unwrap().clear_retry();
                             continue;
                         }
-                        self.next_hop_gen += 1;
-                        let hop_gen = self.next_hop_gen;
-                        if let Some(meta) = self.desired.get_mut(&key) {
-                            meta.hop_gen = hop_gen;
+                        let mut entries: LPooled<Vec<(PubKey, u64, ToWrite)>> =
+                            LPooled::take();
+                        for (key, (seq, msg)) in self.groups[&gid].published.read().iter()
+                        {
+                            entries.push((key.clone(), *seq, msg.clone()));
                         }
-                        let new_gid = self.ensure_group(routed.clone());
-                        self.move_desired_to_group(&key, new_gid, None, None);
-                        dirty.push(key.path.clone());
-                        by_target.entry(routed).or_insert_with(LPooled::take).push(
-                            WaveItem {
-                                req: None,
-                                seq,
-                                msg,
-                                key: Some(key),
-                                hop_gen,
-                                settled_for_caller: true,
-                                probe: ProbeKind::None,
-                            },
-                        );
-                    }
-                    let still_has = !self.groups[&gid].published.read().is_empty();
-                    if still_has {
-                        let mut prefixes: LPooled<Vec<Path>> = LPooled::take();
-                        for (p, r) in self.router.live_entries(now) {
-                            if *p != self.default_ref.path
-                                && MemberSet::from_referral(r).shares_member(&old_set)
-                                && !prefixes.contains(p)
-                            {
-                                prefixes.push(p.clone());
-                            }
-                        }
-                        for con in self.members.values() {
-                            if matches!(con.unavailable, Some(Unavailable::Failed(_))) {
+                        for (key, seq, msg) in entries.drain(..) {
+                            let routed = self.route_path(now, &key.path);
+                            if routed == old_target {
                                 continue;
                             }
-                            for (p, r_set) in con.referred.live_entries(now) {
-                                if p != self.default_ref.path
-                                    && r_set.shares_member(&old_set)
-                                    && !prefixes.contains(&p)
-                                {
-                                    prefixes.push(p);
-                                }
+                            self.next_hop_gen += 1;
+                            let hop_gen = self.next_hop_gen;
+                            if let Some(meta) = self.desired.get_mut(&key) {
+                                meta.hop_gen = hop_gen;
                             }
-                        }
-                        for prefix in prefixes.drain(..) {
-                            self.launch_reclaim_probe(
-                                now,
-                                gid,
-                                prefix,
-                                Target::Default,
-                                None,
-                                out,
+                            let new_gid = self.ensure_group(routed.clone());
+                            self.move_desired_to_group(&key, new_gid, None, None);
+                            dirty.push(key.path.clone());
+                            by_target.entry(routed).or_insert_with(LPooled::take).push(
+                                WaveItem {
+                                    req: None,
+                                    seq,
+                                    msg,
+                                    key: Some(key),
+                                    hop_gen,
+                                    settled_for_caller: true,
+                                    probe: ProbeKind::None,
+                                },
                             );
                         }
-                        self.groups.get_mut(&gid).unwrap().schedule_retry(now);
-                    } else {
+                        let still_has = !self.groups[&gid].published.read().is_empty();
+                        if still_has {
+                            let mut prefixes: LPooled<Vec<Path>> = LPooled::take();
+                            for (p, r) in self.router.live_entries(now) {
+                                if *p != self.default_ref.path
+                                    && MemberSet::from_referral(r).shares_member(&old_set)
+                                    && !prefixes.contains(p)
+                                {
+                                    prefixes.push(p.clone());
+                                }
+                            }
+                            for con in self.members.values() {
+                                if matches!(con.unavailable, Some(Unavailable::Failed(_)))
+                                {
+                                    continue;
+                                }
+                                for (p, r_set) in con.referred.live_entries(now) {
+                                    if p != self.default_ref.path
+                                        && r_set.shares_member(&old_set)
+                                        && !prefixes.contains(&p)
+                                    {
+                                        prefixes.push(p);
+                                    }
+                                }
+                            }
+                            for prefix in prefixes.drain(..) {
+                                self.launch_reclaim_probe(
+                                    now,
+                                    gid,
+                                    prefix,
+                                    Target::Default,
+                                    None,
+                                    out,
+                                );
+                            }
+                            self.groups.get_mut(&gid).unwrap().schedule_retry(now);
+                        } else {
+                            self.groups.get_mut(&gid).unwrap().clear_retry();
+                        }
+                    }
+                    Target::Default => {
                         self.groups.get_mut(&gid).unwrap().clear_retry();
                     }
                 }
-                Target::Default => {
-                    self.groups.get_mut(&gid).unwrap().clear_retry();
-                }
+            }
+            if !dirty.is_empty() {
+                self.sync_paths_errors(dirty.drain(..), out);
+            }
+            self.launch_waves_by_target(now, by_target, 0, &[], out);
+        }
+
+        let mut due_members: LPooled<Vec<SocketAddr>> = LPooled::take();
+        for (&addr, con) in self.members.iter() {
+            if con.next_timer().is_some_and(|at| at <= now) {
+                due_members.push(addr);
             }
         }
-        if !dirty.is_empty() {
-            self.sync_paths_errors(dirty.drain(..), out);
+        for addr in due_members.drain(..) {
+            let Some(con) = self.members.get_mut(&addr) else { continue };
+            if con.in_flight_op.is_some()
+                || matches!(
+                    con.state,
+                    ConnState::Opening(_) | ConnState::Republishing { .. }
+                )
+            {
+                continue;
+            }
+            if let ConnState::Ready(con_id) = con.state
+                && con.disconnect_at.is_some_and(|at| at <= now)
+            {
+                if con.active {
+                    con.active = false;
+                    con.disconnect_at = Some(now + con.linger_interval);
+                } else {
+                    info!("write_con dropping inactive connection");
+                    self.close_socket(addr, con_id, out);
+                }
+            }
+            let Some(con) = self.members.get_mut(&addr) else { continue };
+            if con.in_flight_op.is_some()
+                || matches!(
+                    con.state,
+                    ConnState::Opening(_) | ConnState::Republishing { .. }
+                )
+            {
+                continue;
+            }
+            if con.heartbeat_at <= now {
+                con.heartbeat_at = now + con.hb_interval;
+                if con.active && !con.degraded {
+                    con.active = false;
+                } else {
+                    con.retry_attempts = 0;
+                    con.retry_at = None;
+                    self.send_member_heartbeat(addr, out);
+                }
+                continue;
+            }
+            if matches!(con.state, ConnState::Idle)
+                && con.retry_at.is_some_and(|at| at <= now)
+            {
+                con.retry_at = None;
+                self.open_member(addr, out);
+            }
         }
-        self.launch_waves_by_target(by_target, 0, &[], out);
+        self.reap_idle_members(now, out);
     }
 
-    fn step(&mut self, now: Instant, input: MgrInput, out: &mut Vec<MgrOutput>) {
+    pub(super) fn step(&mut self, now: Instant, input: Input, out: &mut Vec<Output>) {
         match input {
-            MgrInput::Default(new_ref) => self.handle_default_changed(now, new_ref, out),
-            MgrInput::Send { req, batch } => self.handle_send_cmd(now, req, batch, out),
-            MgrInput::Clear { req } => self.handle_clear_cmd(req, out),
-            MgrInput::ConEvent(ev) => self.handle_con_event(now, ev, out),
-            MgrInput::Tick => self.handle_wakeup_tick(now, out),
+            Input::Default(new_ref) => self.handle_default_changed(now, new_ref, out),
+            Input::Send { req, batch } => self.handle_send_cmd(now, req, batch, out),
+            Input::Clear { req } => self.handle_clear_cmd(now, req, out),
+            Input::Connected { con, ttl, ttl_expired } => {
+                self.handle_connected(now, con, ttl, ttl_expired, out);
+            }
+            Input::Replies { con, op, replies } => {
+                self.handle_replies(now, con, op, replies, out);
+            }
+            Input::RepublishReplies { con, op, prefix_replies, replies, complete } => {
+                self.handle_republish_replies(
+                    now,
+                    con,
+                    op,
+                    prefix_replies,
+                    replies,
+                    complete,
+                    out,
+                );
+            }
+            Input::Lost { con, reason } => self.handle_lost(now, con, reason, out),
+            Input::Tick => self.handle_wakeup_tick(now, out),
         }
     }
 }
 
 struct DriverCon {
-    tx: mpsc::Sender<ConBatch>,
-    lagged: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<ConCmd>,
     _stop: oneshot::Sender<()>,
 }
 
 struct WriteDriver {
-    mgr: WriteMgr,
+    core: Core,
     default_rx: watch::Receiver<Arc<Referral>>,
     desired_auth: DesiredAuth,
     secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
+    krb5_ctxs: Arc<Mutex<AHashMap<SocketAddr, K5CtxWrap<ClientCtx>>>>,
     write_addr: SocketAddr,
     priority: PublisherPriority,
     tls: Option<tls::CachedConnector>,
     events: Option<mpsc::UnboundedSender<GPooled<Vec<WriteEvent>>>>,
-    con_events_tx: mpsc::UnboundedSender<ConEvent>,
+    in_tx: mpsc::UnboundedSender<Input>,
     cons: AHashMap<ConId, DriverCon>,
     send_waiters: AHashMap<ReqId, oneshot::Sender<Result<GPooled<Vec<FromWrite>>>>>,
     clear_waiters: AHashMap<ReqId, oneshot::Sender<Result<()>>>,
@@ -5925,121 +6442,101 @@ impl WriteDriver {
         priority: PublisherPriority,
         tls: Option<tls::CachedConnector>,
         events: Option<mpsc::UnboundedSender<GPooled<Vec<WriteEvent>>>>,
-        con_events_tx: mpsc::UnboundedSender<ConEvent>,
+        in_tx: mpsc::UnboundedSender<Input>,
     ) -> Self {
         let default_ref = default_rx.borrow().clone();
+        let seed: u64 = rng().random();
         Self {
-            mgr: WriteMgr::new(default_ref),
+            core: Core::new(default_ref, RetryJitter::Rng(seed), DEFAULT_MAX_QUEUE),
             default_rx,
             desired_auth,
             secrets,
+            krb5_ctxs: Arc::new(Mutex::new(AHashMap::default())),
             write_addr,
             priority,
             tls,
             events,
-            con_events_tx,
+            in_tx,
             cons: AHashMap::default(),
             send_waiters: AHashMap::default(),
             clear_waiters: AHashMap::default(),
         }
     }
 
-    fn drive_step(&mut self, now: Instant, input: MgrInput) {
-        let mut out: LPooled<Vec<MgrOutput>> = LPooled::take();
-        self.mgr.step(now, input, &mut out);
-        self.apply_outputs(now, &mut out);
+    fn drive_step(&mut self, now: Instant, input: Input) {
+        let mut out: LPooled<Vec<Output>> = LPooled::take();
+        self.core.step(now, input, &mut out);
+        self.apply_outputs(&mut out);
     }
 
-    fn apply_outputs(&mut self, now: Instant, out: &mut LPooled<Vec<MgrOutput>>) {
-        let mut failed: LPooled<Vec<(ConId, WaveId)>> = LPooled::take();
-        loop {
-            for action in out.drain(..) {
-                match action {
-                    MgrOutput::Spawn { con, addr, auth, published, connect_now } => {
-                        let (tx, rx) = mpsc::channel(100);
-                        let (stop_tx, stop_rx) = oneshot::channel();
-                        let lagged = Arc::new(AtomicBool::new(false));
-                        let desired_auth = self.desired_auth.clone();
-                        let secrets = self.secrets.clone();
-                        let tls = self.tls.clone();
-                        let write_addr = self.write_addr;
-                        let priority = self.priority;
-                        let con_events_tx = self.con_events_tx.clone();
-                        let lagged_clone = lagged.clone();
-                        task::spawn(async move {
-                            Connection::start(
-                                con,
-                                rx,
-                                lagged_clone,
-                                connect_now,
-                                addr,
-                                auth,
-                                write_addr,
-                                priority,
-                                desired_auth,
-                                secrets,
-                                tls,
-                                published,
-                                con_events_tx,
-                                stop_rx,
-                            )
-                            .await;
-                            info!("write task for {:?} exited", addr);
-                        });
-                        self.cons.insert(con, DriverCon { tx, lagged, _stop: stop_tx });
-                    }
-                    MgrOutput::Stop { con } => {
-                        self.cons.remove(&con);
-                    }
-                    MgrOutput::Send { con, batch } => {
-                        let op_id = batch.op_id;
-                        match self.cons.get_mut(&con) {
-                            Some(dc) => {
-                                if let Err(e) = dc.tx.try_send(batch) {
-                                    if e.is_full() {
-                                        dc.lagged.store(true, AtomicOrdering::Release);
-                                    }
-                                    if let Some(op_id) = op_id {
-                                        failed.push((con, op_id));
-                                    }
-                                }
-                            }
-                            None => {
-                                if let Some(op_id) = op_id {
-                                    failed.push((con, op_id));
-                                }
-                            }
-                        }
-                    }
-                    MgrOutput::FinishSend { req, result } => {
-                        if let Some(tx) = self.send_waiters.remove(&req) {
-                            let _ = tx.send(result);
-                        }
-                    }
-                    MgrOutput::FinishClear { req, result } => {
-                        if let Some(tx) = self.clear_waiters.remove(&req) {
-                            let _ = tx.send(result);
-                        }
-                    }
-                    MgrOutput::Report(batch) => {
-                        if !batch.is_empty()
-                            && let Some(events) = &self.events
-                            && events.unbounded_send(batch).is_err()
-                        {
-                            self.events = None;
-                        }
+    fn apply_outputs(&mut self, out: &mut LPooled<Vec<Output>>) {
+        for action in out.drain(..) {
+            match action {
+                Output::Open { con, addr, auth } => {
+                    let (tx, rx) = mpsc::unbounded();
+                    let (stop_tx, stop_rx) = oneshot::channel();
+                    let desired_auth = self.desired_auth.clone();
+                    let secrets = self.secrets.clone();
+                    let krb5_ctxs = self.krb5_ctxs.clone();
+                    let tls = self.tls.clone();
+                    let write_addr = self.write_addr;
+                    let priority = self.priority;
+                    let in_tx = self.in_tx.clone();
+                    task::spawn(async move {
+                        run_connection_task(
+                            con,
+                            addr,
+                            auth,
+                            write_addr,
+                            priority,
+                            desired_auth,
+                            secrets,
+                            krb5_ctxs,
+                            tls,
+                            rx,
+                            in_tx,
+                            stop_rx,
+                        )
+                        .await;
+                        info!("write task for {:?} exited", addr);
+                    });
+                    self.cons.insert(con, DriverCon { tx, _stop: stop_tx });
+                }
+                Output::Close { con } => {
+                    self.cons.remove(&con);
+                }
+                Output::Send { con, op, batch } => {
+                    if let Some(dc) = self.cons.get(&con) {
+                        let _ = dc.tx.unbounded_send(ConCmd::Send { op, batch });
                     }
                 }
-            }
-            if failed.is_empty() {
-                break;
-            }
-            for (id, op_id) in failed.drain(..) {
-                self.mgr.step(
-                    now,
-                    MgrInput::ConEvent(ConEvent::BatchReply { id, op_id, res: Err(()) }),
-                    out,
-                );
+                Output::Republish { con, op, prefix, published } => {
+                    if let Some(dc) = self.cons.get(&con) {
+                        let _ = dc.tx.unbounded_send(ConCmd::Republish {
+                            op,
+                            prefix,
+                            published,
+                        });
+                    }
+                }
+                Output::FinishSend { req, result } => {
+                    if let Some(tx) = self.send_waiters.remove(&req) {
+                        let _ = tx.send(result);
+                    }
+                }
+                Output::FinishClear { req, result } => {
+                    if let Some(tx) = self.clear_waiters.remove(&req) {
+                        let _ = tx.send(result);
+                    }
+                }
+                Output::Report(batch) => {
+                    if !batch.is_empty()
+                        && let Some(events) = &self.events
+                        && events.unbounded_send(batch).is_err()
+                    {
+                        self.events = None;
+                    }
+                }
             }
         }
     }
@@ -6047,30 +6544,30 @@ impl WriteDriver {
     async fn run(
         mut self,
         mut cmd_rx: mpsc::UnboundedReceiver<Command>,
-        mut con_events_rx: mpsc::UnboundedReceiver<ConEvent>,
+        mut in_rx: mpsc::UnboundedReceiver<Input>,
     ) {
         loop {
-            let next_wakeup = self.mgr.next_wakeup();
+            let next_wakeup = self.core.next_wakeup();
             select_biased! {
                 () = addrs_changed(&mut self.default_rx).fuse() => {
                     let new_ref = self.default_rx.borrow_and_update().clone();
-                    self.drive_step(Instant::now(), MgrInput::Default(new_ref));
+                    self.drive_step(Instant::now(), Input::Default(new_ref));
                 },
-                ev = con_events_rx.next().fuse() => match ev {
+                ev = in_rx.next().fuse() => match ev {
                     None => break,
-                    Some(ev) => self.drive_step(Instant::now(), MgrInput::ConEvent(ev)),
+                    Some(ev) => self.drive_step(Instant::now(), ev),
                 },
                 cmd = cmd_rx.next().fuse() => match cmd {
                     None => break,
                     Some(Command::Send { batch, reply }) => {
                         let req = ReqId::new();
                         self.send_waiters.insert(req, reply);
-                        self.drive_step(Instant::now(), MgrInput::Send { req, batch });
+                        self.drive_step(Instant::now(), Input::Send { req, batch });
                     }
                     Some(Command::Clear { reply }) => {
                         let req = ReqId::new();
                         self.clear_waiters.insert(req, reply);
-                        self.drive_step(Instant::now(), MgrInput::Clear { req });
+                        self.drive_step(Instant::now(), Input::Clear { req });
                     }
                 },
                 _ = async {
@@ -6079,7 +6576,7 @@ impl WriteDriver {
                         None => future::pending::<()>().await,
                     }
                 }.fuse() => {
-                    self.drive_step(Instant::now(), MgrInput::Tick);
+                    self.drive_step(Instant::now(), Input::Tick);
                 }
             }
         }
@@ -6108,7 +6605,7 @@ impl WriteClient {
         crate::config::watch::follow(&default, default_tx);
         let (events_tx, events_rx) = mpsc::unbounded();
         let (cmd_tx, cmd_rx) = mpsc::unbounded();
-        let (con_events_tx, con_events_rx) = mpsc::unbounded();
+        let (in_tx, in_rx) = mpsc::unbounded();
         let driver = WriteDriver::new(
             default_rx,
             desired_auth,
@@ -6117,10 +6614,10 @@ impl WriteClient {
             priority,
             tls,
             Some(events_tx),
-            con_events_tx,
+            in_tx,
         );
         task::spawn(async move {
-            driver.run(cmd_rx, con_events_rx).await;
+            driver.run(cmd_rx, in_rx).await;
             info!("write manager exited");
         });
         (Self { tx: cmd_tx, secrets }, events_rx)
@@ -6130,7 +6627,7 @@ impl WriteClient {
         &self,
         batch: &GPooled<Vec<ToWrite>>,
     ) -> Result<GPooled<Vec<FromWrite>>> {
-        let mut owned = super::common::RAWTOWRITEPOOL.take();
+        let mut owned = RAWTOWRITEPOOL.take();
         owned.extend(batch.iter().cloned());
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -6157,11 +6654,18 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
-    struct Harness {
+    struct CoreHarness {
+        core: Core,
+        now: Instant,
+        events: Vec<WriteEvent>,
+        outputs: Vec<Output>,
+        path: Path,
+    }
+
+    struct DriverHarness {
         driver: WriteDriver,
         now: Instant,
-        con_events_rx: mpsc::UnboundedReceiver<ConEvent>,
-        events_rx: mpsc::UnboundedReceiver<GPooled<Vec<WriteEvent>>>,
+        in_rx: mpsc::UnboundedReceiver<Input>,
         path: Path,
     }
 
@@ -6183,78 +6687,71 @@ mod tests {
         })
     }
 
-    impl Harness {
+    impl CoreHarness {
         fn new(initial: &[SocketAddr]) -> Self {
             let path = Path::from("/test");
             let now = Instant::now();
-            let (_default_tx, default_rx) = watch::channel(referral(initial));
-            let (events_tx, events_rx) = mpsc::unbounded();
-            let (con_events_tx, con_events_rx) = mpsc::unbounded();
-            let mut driver = WriteDriver::new(
-                default_rx,
-                DesiredAuth::Anonymous,
-                Arc::new(RwLock::new(AHashMap::default())),
-                addr(0),
-                PublisherPriority::Normal,
-                None,
-                Some(events_tx),
-                con_events_tx,
-            );
+            let mut core =
+                Core::new(referral(initial), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
             let key = PubKey { path: path.clone(), kind: PubKind::Val };
-            let def_gid = driver.mgr.default_group;
-            driver
-                .mgr
-                .desired
-                .insert(key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
-            driver
-                .mgr
-                .groups
+            let def_gid = core.default_group;
+            core.desired.insert(key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
+            core.groups
                 .get(&def_gid)
                 .unwrap()
                 .published
                 .write()
                 .insert(key, (0, ToWrite::Publish(path.clone())));
-            let mut out: LPooled<Vec<MgrOutput>> = LPooled::take();
+            let mut out = Vec::new();
             for &a in initial {
-                driver.mgr.ensure_member(a, true, &mut out);
+                core.ensure_member(now, a, true, &mut out);
             }
-            driver.apply_outputs(now, &mut out);
-            Self { driver, now, con_events_rx, events_rx, path }
+            let mut h = Self { core, now, events: Vec::new(), outputs: Vec::new(), path };
+            h.collect(out);
+            h
         }
 
-        fn mgr(&self) -> &WriteMgr {
-            &self.driver.mgr
+        fn collect(&mut self, mut out: Vec<Output>) {
+            for ev in out.drain(..) {
+                if let Output::Report(mut batch) = ev {
+                    self.events.extend(batch.drain(..));
+                } else {
+                    self.outputs.push(ev);
+                }
+            }
         }
 
-        fn mgr_mut(&mut self) -> &mut WriteMgr {
-            &mut self.driver.mgr
+        fn core(&self) -> &Core {
+            &self.core
         }
 
-        fn run_mgr(
-            &mut self,
-            f: impl FnOnce(&mut WriteMgr, Instant, &mut Vec<MgrOutput>),
-        ) {
-            let mut out: LPooled<Vec<MgrOutput>> = LPooled::take();
-            f(&mut self.driver.mgr, self.now, &mut out);
-            self.driver.apply_outputs(self.now, &mut out);
+        fn core_mut(&mut self) -> &mut Core {
+            &mut self.core
+        }
+
+        fn run(&mut self, f: impl FnOnce(&mut Core, Instant, &mut Vec<Output>)) {
+            let mut out = Vec::new();
+            f(&mut self.core, self.now, &mut out);
+            self.collect(out);
+        }
+
+        fn step(&mut self, input: Input) {
+            let mut out = Vec::new();
+            self.core.step(self.now, input, &mut out);
+            self.collect(out);
         }
 
         fn reconcile(&mut self, addrs: &[SocketAddr]) {
-            self.driver.drive_step(self.now, MgrInput::Default(referral(addrs)));
+            self.step(Input::Default(referral(addrs)));
         }
 
         fn publish(&mut self, path: &str, target: &[SocketAddr]) {
             let path = Path::from(ArcStr::from(path));
             let key = PubKey { path: path.clone(), kind: PubKind::Val };
-            let group = self
-                .driver
-                .mgr
-                .ensure_group(Target::Cluster(MemberSet::from_slice(target)));
-            self.driver
-                .mgr
-                .desired
-                .insert(key.clone(), DesiredMeta { group, hop_gen: 0 });
-            let published = &self.driver.mgr.groups[&group].published;
+            let group =
+                self.core.ensure_group(Target::Cluster(MemberSet::from_slice(target)));
+            self.core.desired.insert(key.clone(), DesiredMeta { group, hop_gen: 0 });
+            let published = &self.core.groups[&group].published;
             published.write().insert(key, (1, ToWrite::Publish(path)));
         }
 
@@ -6264,26 +6761,121 @@ mod tests {
                 ttl: Some(60),
                 addrs: GPooled::orphan(vec![(to, Auth::Anonymous)]),
             });
-            self.run_mgr(|mgr, now, out| mgr.record_referral(now, from, &r, out));
+            self.run(|core, now, out| core.record_referral(now, from, &r, out));
         }
 
-        fn id_of(&self, a: SocketAddr) -> ConId {
-            self.driver.mgr.members[&a].id
+        fn con_id_of(&self, a: SocketAddr) -> ConId {
+            self.core.members[&a].state.active_con().expect("active con")
         }
 
-        fn handle(&mut self, event: ConEvent) {
-            self.driver.drive_step(self.now, MgrInput::ConEvent(event));
+        fn bring_up(
+            &mut self,
+            a: SocketAddr,
+            ttl_expired: bool,
+            repub_replies: Vec<(PubKey, u64, FromWrite)>,
+        ) -> ConId {
+            if matches!(self.core.members[&a].state, ConnState::Idle) {
+                self.run(|core, _, out| core.open_member(a, out));
+            }
+            let con = self.con_id_of(a);
+            if matches!(self.core.members[&a].state, ConnState::Opening(_)) {
+                self.step(Input::Connected { con, ttl: TTL, ttl_expired });
+            }
+            if let ConnState::Republishing { con: rc, op, n_prefix, .. } =
+                self.core.members[&a].state
+            {
+                let mut prefix_replies = RAWFROMWRITEPOOL.take();
+                for _ in 0..n_prefix {
+                    prefix_replies.push(FromWrite::Unpublished);
+                }
+                let mut replies = REPUBLISH_REPLIES.take();
+                replies.extend(repub_replies);
+                self.step(Input::RepublishReplies {
+                    con: rc,
+                    op,
+                    prefix_replies,
+                    replies,
+                    complete: true,
+                });
+            }
+            con
         }
 
-        fn outcome(&self, id: ConId, error: Option<PublishError>) -> ConEvent {
-            let mut outcomes = OUTCOMES.take();
-            outcomes
-                .push((PubKey { path: self.path.clone(), kind: PubKind::Val }, error));
-            ConEvent::Outcome(id, outcomes)
+        fn fail(&mut self, a: SocketAddr, reason: PublishError) {
+            if matches!(self.core.members[&a].state, ConnState::Idle) {
+                self.run(|core, _, out| core.open_member(a, out));
+            }
+            let con = self.con_id_of(a);
+            self.step(Input::Lost { con, reason });
         }
 
         fn errors(&self) -> PublishErrors {
-            self.driver.mgr.condition_for_path(&self.path)
+            self.core.condition_for_path(&self.path)
+        }
+    }
+
+    impl DriverHarness {
+        fn new(initial: &[SocketAddr]) -> Self {
+            let path = Path::from("/test");
+            let now = Instant::now();
+            let (_default_tx, default_rx) = watch::channel(referral(initial));
+            let (in_tx, in_rx) = mpsc::unbounded();
+            let mut driver = WriteDriver::new(
+                default_rx,
+                DesiredAuth::Anonymous,
+                Arc::new(RwLock::new(AHashMap::default())),
+                addr(0),
+                PublisherPriority::Normal,
+                None,
+                None,
+                in_tx,
+            );
+            let key = PubKey { path: path.clone(), kind: PubKind::Val };
+            let def_gid = driver.core.default_group;
+            driver
+                .core
+                .desired
+                .insert(key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
+            driver
+                .core
+                .groups
+                .get(&def_gid)
+                .unwrap()
+                .published
+                .write()
+                .insert(key, (0, ToWrite::Publish(path.clone())));
+            let mut out: LPooled<Vec<Output>> = LPooled::take();
+            for &a in initial {
+                driver.core.ensure_member(now, a, true, &mut out);
+            }
+            driver.apply_outputs(&mut out);
+            Self { driver, now, in_rx, path }
+        }
+
+        fn core(&self) -> &Core {
+            &self.driver.core
+        }
+
+        fn core_mut(&mut self) -> &mut Core {
+            &mut self.driver.core
+        }
+
+        fn run_core(&mut self, f: impl FnOnce(&mut Core, Instant, &mut Vec<Output>)) {
+            let mut out: LPooled<Vec<Output>> = LPooled::take();
+            f(&mut self.driver.core, self.now, &mut out);
+            self.driver.apply_outputs(&mut out);
+        }
+
+        fn reconcile(&mut self, addrs: &[SocketAddr]) {
+            self.driver.drive_step(self.now, Input::Default(referral(addrs)));
+        }
+
+        fn step(&mut self, input: Input) {
+            self.driver.drive_step(self.now, input);
+        }
+
+        fn errors(&self) -> PublishErrors {
+            self.driver.core.condition_for_path(&self.path)
         }
     }
 
@@ -6295,14 +6887,14 @@ mod tests {
     async fn settled_states_match_acceptance() {
         for live in 0..=7_usize {
             let addrs: Vec<SocketAddr> = (1..=live as u16).map(addr).collect();
-            let mut h = Harness::new(&addrs);
+            let mut h = CoreHarness::new(&addrs);
             let path = h.path.clone();
             for mut state in 0..4_usize.pow(live as u32) {
                 let mut accepted = false;
                 for &a in &addrs {
                     let outcome = state % 4;
                     state /= 4;
-                    let con = h.mgr_mut().members.get_mut(&a).unwrap();
+                    let con = h.core_mut().members.get_mut(&a).unwrap();
                     con.unavailable = if outcome >= 2 {
                         Some(Unavailable::Failed(PublishError::ResolverUnreachable))
                     } else {
@@ -6325,38 +6917,50 @@ mod tests {
 
     #[tokio::test]
     async fn adding_a_member_waits_for_its_publish_outcome() {
-        let mut h = Harness::new(&[addr(1)]);
-        let first = h.id_of(addr(1));
-        h.handle(h.outcome(first, Some(PublishError::Denied)));
-        h.handle(ConEvent::Up(first, false));
+        let mut h = CoreHarness::new(&[addr(1)]);
+        let key = PubKey { path: h.path.clone(), kind: PubKind::Val };
+        h.bring_up(addr(1), false, vec![(key, 0, FromWrite::Denied)]);
         let refused = h.errors();
         assert!(refused.contains(PublishError::NotPublished));
 
         h.reconcile(&[addr(1), addr(2)]);
         assert_eq!(h.errors(), refused);
-        let added = h.id_of(addr(2));
-        h.handle(h.outcome(added, None));
+        let added = h.con_id_of(addr(2));
+        h.step(Input::Connected { con: added, ttl: TTL, ttl_expired: false });
         assert_eq!(h.errors(), refused);
-        h.handle(ConEvent::Up(added, false));
+        let ConnState::Republishing { op, .. } = h.core().members[&addr(2)].state else {
+            panic!("expected republishing");
+        };
+        h.step(Input::RepublishReplies {
+            con: added,
+            op,
+            prefix_replies: RAWFROMWRITEPOOL.take(),
+            replies: REPUBLISH_REPLIES.take(),
+            complete: true,
+        });
         assert_eq!(h.errors(), PublishError::Denied.into());
     }
 
     #[tokio::test]
     async fn refusing_members_never_report_acceptance_on_recovery() {
-        let mut h = Harness::new(&[addr(1), addr(2)]);
-        let first = h.id_of(addr(1));
-        let second = h.id_of(addr(2));
-        h.handle(h.outcome(first, Some(PublishError::Denied)));
-        h.handle(ConEvent::Up(first, false));
+        let mut h = CoreHarness::new(&[addr(1), addr(2)]);
+        let key = PubKey { path: h.path.clone(), kind: PubKind::Val };
+        h.bring_up(addr(1), false, vec![(key.clone(), 0, FromWrite::Denied)]);
         for unavailable in
             [Unavailable::Pending, Unavailable::Failed(PublishError::ResolverUnreachable)]
         {
-            h.mgr_mut().members.get_mut(&addr(2)).unwrap().unavailable =
-                Some(unavailable);
+            {
+                let m2 = h.core_mut().members.get_mut(&addr(2)).unwrap();
+                if let Some(old) = m2.state.active_con() {
+                    h.core_mut().con_to_member.remove(&old);
+                }
+                let m2 = h.core_mut().members.get_mut(&addr(2)).unwrap();
+                m2.state = ConnState::Idle;
+                m2.degraded = true;
+                m2.unavailable = Some(unavailable);
+            }
             assert!(h.errors().contains(PublishError::NotPublished));
-            h.handle(h.outcome(second, Some(PublishError::Denied)));
-            assert!(h.errors().contains(PublishError::NotPublished));
-            h.handle(ConEvent::Up(second, false));
+            h.bring_up(addr(2), true, vec![(key.clone(), 0, FromWrite::Denied)]);
             assert!(h.errors().contains(PublishError::NotPublished));
             assert!(h.errors().contains(PublishError::Denied));
             assert!(!h.errors().contains(PublishError::ResolverUnreachable));
@@ -6365,49 +6969,52 @@ mod tests {
 
     #[tokio::test]
     async fn retired_connection_events_cannot_affect_its_replacement() {
-        let mut h = Harness::new(&[addr(1), addr(2)]);
-        let first = h.id_of(addr(1));
-        let retired = h.id_of(addr(2));
-        h.handle(ConEvent::Up(first, false));
-        h.handle(ConEvent::Up(retired, false));
+        let mut h = CoreHarness::new(&[addr(1), addr(2)]);
+        h.bring_up(addr(1), false, vec![]);
+        let retired = h.bring_up(addr(2), false, vec![]);
         h.reconcile(&[addr(1)]);
-        // Clear in-flight cleanup so member 2 is reaped cleanly in this sync test.
-        if let Some(c) = h.mgr_mut().members.get_mut(&addr(2)) {
+        if let Some(c) = h.core_mut().members.get_mut(&addr(2)) {
             c.in_flight = 0;
+            c.in_flight_op = None;
+            c.queued.clear();
             c.pending_cleanup_since = None;
         }
-        h.run_mgr(|mgr, now, out| mgr.reap_idle_members(now, out));
+        h.run(|core, now, out| core.reap_idle_members(now, out));
         h.reconcile(&[addr(1), addr(2)]);
-        let replacement = h.id_of(addr(2));
+        let replacement = h.con_id_of(addr(2));
         assert_ne!(replacement, retired);
-        for event in [
-            h.outcome(retired, Some(PublishError::Denied)),
-            ConEvent::Down(retired, PublishError::ResolverUnreachable),
-            ConEvent::Up(retired, true),
-            h.outcome(retired, None),
+        for input in [
+            Input::Lost { con: retired, reason: PublishError::ResolverUnreachable },
+            Input::Connected { con: retired, ttl: TTL, ttl_expired: true },
+            Input::RepublishReplies {
+                con: retired,
+                op: WaveId::new(),
+                prefix_replies: RAWFROMWRITEPOOL.take(),
+                replies: REPUBLISH_REPLIES.take(),
+                complete: true,
+            },
         ] {
-            h.handle(event);
+            h.step(input);
             assert!(h.errors().is_empty());
-            assert_eq!(h.mgr().members[&addr(2)].unavailable, Some(Unavailable::Pending));
+            assert_eq!(
+                h.core().members[&addr(2)].unavailable,
+                Some(Unavailable::Pending)
+            );
         }
     }
 
     #[tokio::test]
     async fn config_auth_change_replaces_connection() {
-        let mut h = Harness::new(&[addr(1)]);
-        let before = h.id_of(addr(1));
-        h.handle(ConEvent::Up(before, false));
+        let mut h = CoreHarness::new(&[addr(1)]);
+        let before = h.bring_up(addr(1), false, vec![]);
         let new_auth = Auth::Tls { name: arcstr::literal!("resolver.example.com") };
-        h.driver.drive_step(
-            h.now,
-            MgrInput::Default(referral_with_auth(&[(addr(1), new_auth.clone())])),
-        );
-        let after = h.id_of(addr(1));
+        h.step(Input::Default(referral_with_auth(&[(addr(1), new_auth.clone())])));
+        let after = h.con_id_of(addr(1));
         assert_ne!(before, after);
-        assert_eq!(h.mgr().members[&addr(1)].auth, new_auth);
-        assert_eq!(h.mgr().members[&addr(1)].unavailable, Some(Unavailable::Pending));
-        h.handle(ConEvent::Down(before, PublishError::ResolverUnreachable));
-        assert_eq!(h.mgr().members[&addr(1)].unavailable, Some(Unavailable::Pending));
+        assert_eq!(h.core().members[&addr(1)].auth, new_auth);
+        assert_eq!(h.core().members[&addr(1)].unavailable, Some(Unavailable::Pending));
+        h.step(Input::Lost { con: before, reason: PublishError::ResolverUnreachable });
+        assert_eq!(h.core().members[&addr(1)].unavailable, Some(Unavailable::Pending));
     }
 
     async fn accept(listener: &TcpListener) -> Result<Channel> {
@@ -6435,24 +7042,24 @@ mod tests {
         time::timeout(Duration::from_secs(5), async {
             for reply in [FromWrite::Published, FromWrite::Denied] {
                 let listener = TcpListener::bind(addr(0)).await?;
-                let mut h = Harness::new(&[listener.local_addr()?]);
+                let a = listener.local_addr()?;
+                let mut h = DriverHarness::new(&[a]);
                 let mut con = accept(&listener).await?;
+                let connected = h.in_rx.next().await.unwrap();
+                assert!(matches!(connected, Input::Connected { .. }));
+                h.step(connected);
+                assert!(h.errors().contains(PublishError::NotPublished));
                 assert_eq!(
                     con.receive::<ToWrite>().await?,
                     ToWrite::Publish(h.path.clone())
                 );
-                assert!(h.con_events_rx.try_recv().is_err());
+                assert!(h.in_rx.try_recv().is_err());
                 assert!(h.errors().contains(PublishError::NotPublished));
                 con.send_one(&reply).await?;
-                loop {
-                    let event = h.con_events_rx.next().await.unwrap();
-                    let up = matches!(event, ConEvent::Up(_, _));
-                    h.handle(event);
-                    if up {
-                        break;
-                    }
-                    assert!(h.errors().contains(PublishError::NotPublished));
-                }
+                let repub = h.in_rx.next().await.unwrap();
+                assert!(matches!(repub, Input::RepublishReplies { complete: true, .. }));
+                h.step(repub);
+                assert!(matches!(h.core().members[&a].state, ConnState::Ready(_)));
                 assert_eq!(
                     h.errors().contains(PublishError::NotPublished),
                     reply == FromWrite::Denied
@@ -6468,14 +7075,14 @@ mod tests {
         time::timeout(Duration::from_secs(5), async {
             let listener = TcpListener::bind(addr(0)).await?;
             let a = listener.local_addr()?;
-            let mut h = Harness::new(&[]);
+            let mut h = DriverHarness::new(&[]);
             let second = Path::from("/second");
-            let def_gid = h.mgr().default_group;
+            let def_gid = h.core().default_group;
             let second_key = PubKey { path: second.clone(), kind: PubKind::Val };
-            h.mgr_mut()
+            h.core_mut()
                 .desired
                 .insert(second_key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
-            h.mgr_mut()
+            h.core_mut()
                 .groups
                 .get(&def_gid)
                 .unwrap()
@@ -6484,16 +7091,19 @@ mod tests {
                 .insert(second_key, (1, ToWrite::Publish(second)));
             h.reconcile(&[a]);
             let mut con = accept(&listener).await?;
+            let connected = h.in_rx.next().await.unwrap();
+            assert!(matches!(connected, Input::Connected { .. }));
+            h.step(connected);
             let ToWrite::Publish(denied) = con.receive().await? else {
                 bail!("expected a publish")
             };
             let _: ToWrite = con.receive().await?;
             con.send_one(&FromWrite::Denied).await?;
             drop(con);
-            let event = h.con_events_rx.next().await.unwrap();
-            assert!(matches!(event, ConEvent::Outcome(_, _)));
-            h.handle(event);
-            let errors = h.mgr().condition_for_path(&denied);
+            let event = h.in_rx.next().await.unwrap();
+            assert!(matches!(event, Input::RepublishReplies { complete: false, .. }));
+            h.step(event);
+            let errors = h.core().condition_for_path(&denied);
             assert!(errors.contains(PublishError::Denied));
             assert!(errors.contains(PublishError::NotPublished));
             Ok(())
@@ -6503,95 +7113,91 @@ mod tests {
 
     #[tokio::test]
     async fn val_and_default_errors_are_tracked_separately() {
-        let mut h = Harness::new(&[addr(1)]);
+        let mut h = CoreHarness::new(&[addr(1)]);
         let val_key = PubKey { path: h.path.clone(), kind: PubKind::Val };
         let def_key = PubKey { path: h.path.clone(), kind: PubKind::Default };
-        let def_gid = h.mgr().default_group;
+        let def_gid = h.core().default_group;
         let path = h.path.clone();
-        h.mgr_mut()
+        h.core_mut()
             .desired
             .insert(def_key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
-        h.mgr_mut()
+        h.core_mut()
             .groups
             .get(&def_gid)
             .unwrap()
             .published
             .write()
             .insert(def_key.clone(), (1, ToWrite::PublishDefault(path.clone())));
-        let id = h.id_of(addr(1));
-        h.handle(ConEvent::Up(id, false));
-        h.handle(h.outcome(id, Some(PublishError::Denied)));
+        h.bring_up(addr(1), false, vec![(val_key.clone(), 0, FromWrite::Denied)]);
         assert!(h.errors().contains(PublishError::Denied));
         assert!(h.errors().contains(PublishError::NotPublished));
-        // Drain initial event
-        while h.events_rx.try_recv().is_ok() {}
+        h.events.clear();
 
-        h.mgr_mut().desired.remove(&val_key);
-        h.mgr_mut().groups[&def_gid].published.write().swap_remove(&val_key);
-        h.mgr_mut().members.get_mut(&addr(1)).unwrap().refused.remove(&val_key);
-        h.run_mgr(|mgr, _, out| mgr.sync_paths_errors([path.clone()], out));
-        assert!(h.mgr().groups[&def_gid].published.read().contains_key(&def_key));
+        h.core_mut().desired.remove(&val_key);
+        h.core_mut().groups[&def_gid].published.write().swap_remove(&val_key);
+        h.core_mut().members.get_mut(&addr(1)).unwrap().refused.remove(&val_key);
+        h.run(|core, _, out| core.sync_paths_errors([path.clone()], out));
+        assert!(h.core().groups[&def_gid].published.read().contains_key(&def_key));
         assert!(h.errors().is_empty());
-        let batch = h.events_rx.try_recv().expect("clearing val error emits event");
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].path, h.path);
-        assert!(batch[0].errors.is_empty());
+        assert_eq!(h.events.len(), 1);
+        assert_eq!(h.events[0].path, h.path);
+        assert!(h.events[0].errors.is_empty());
     }
 
     #[tokio::test]
     async fn down_cluster_retry_backs_off_and_resets_on_recovery() {
-        let mut h = Harness::new(&[addr(1)]);
+        let mut h = CoreHarness::new(&[addr(1)]);
+        h.bring_up(addr(1), false, vec![]);
         let child_ref = Arc::new(Referral {
             path: Path::from("/a"),
             ttl: None,
             addrs: GPooled::orphan(vec![(addr(2), Auth::Anonymous)]),
         });
-        h.run_mgr(|mgr, now, out| mgr.record_referral(now, addr(1), &child_ref, out));
+        h.run(|core, now, out| core.record_referral(now, addr(1), &child_ref, out));
         let child_target = Target::Cluster(MemberSet::from_slice(&[addr(2)]));
-        let child_gid = h.mgr_mut().ensure_group(child_target);
+        let child_gid = h.core_mut().ensure_group(child_target);
         let child_path = Path::from("/a/0");
         let child_key = PubKey { path: child_path.clone(), kind: PubKind::Val };
-        h.mgr_mut()
+        h.core_mut()
             .desired
             .insert(child_key.clone(), DesiredMeta { group: child_gid, hop_gen: 0 });
-        h.mgr_mut().groups[&child_gid]
+        h.core_mut().groups[&child_gid]
             .published
             .write()
             .insert(child_key, (1, ToWrite::Publish(child_path)));
-        h.run_mgr(|mgr, _, out| {
-            mgr.ensure_member(addr(2), false, out);
+        h.run(|core, now, out| {
+            core.ensure_member(now, addr(2), false, out);
         });
-        let child_id = h.id_of(addr(2));
 
-        h.handle(ConEvent::Down(child_id, PublishError::ResolverUnreachable));
-        assert!(h.mgr().groups[&child_gid].retry_at.is_some());
+        h.fail(addr(2), PublishError::ResolverUnreachable);
+        assert!(h.core().groups[&child_gid].retry_at.is_some());
         assert_eq!(
-            h.mgr().groups[&child_gid].retry_backoff,
+            h.core().groups[&child_gid].retry_backoff,
             (RETRY_DELAY * 2).min(MAX_RETRY_BACKOFF)
         );
 
-        h.now = h.mgr().groups[&child_gid].retry_at.unwrap();
-        h.driver.drive_step(h.now, MgrInput::Tick);
-        assert!(h.mgr().waves.values().any(|w| {
+        h.now = h.core().groups[&child_gid].retry_at.unwrap();
+        h.step(Input::Tick);
+        assert!(h.core().waves.values().any(|w| {
             w.target == Target::Default
                 && w.reclaim
                     .as_ref()
                     .is_some_and(|rc| rc.from_group == child_gid && &*rc.prefix == "/a")
         }));
         assert_eq!(
-            h.mgr().groups[&child_gid].retry_backoff,
+            h.core().groups[&child_gid].retry_backoff,
             (RETRY_DELAY * 4).min(MAX_RETRY_BACKOFF)
         );
 
         for _ in 0..8 {
-            h.now = h.mgr().groups[&child_gid].retry_at.unwrap();
-            h.driver.drive_step(h.now, MgrInput::Tick);
+            h.now = h.core().groups[&child_gid].retry_at.unwrap();
+            h.step(Input::Tick);
         }
-        assert_eq!(h.mgr().groups[&child_gid].retry_backoff, MAX_RETRY_BACKOFF);
+        assert_eq!(h.core().groups[&child_gid].retry_backoff, MAX_RETRY_BACKOFF);
 
-        h.handle(ConEvent::Up(child_id, true));
-        assert!(h.mgr().groups[&child_gid].retry_at.is_none());
-        assert_eq!(h.mgr().groups[&child_gid].retry_backoff, RETRY_DELAY);
+        h.bring_up(addr(2), true, vec![]);
+        assert!(h.core().groups[&child_gid].retry_at.is_none());
+        assert_eq!(h.core().groups[&child_gid].retry_backoff, RETRY_DELAY);
     }
 
     #[tokio::test]
@@ -6599,39 +7205,36 @@ mod tests {
         time::timeout(Duration::from_secs(5), async {
             let listener = TcpListener::bind(addr(0)).await?;
             let root = listener.local_addr()?;
-            let mut h = Harness::new(&[root]);
+            let mut h = DriverHarness::new(&[root]);
             let mut con = accept(&listener).await?;
+            let connected = h.in_rx.next().await.unwrap();
+            h.step(connected);
             assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Publish(h.path.clone()));
             con.send_one(&FromWrite::Published).await?;
-            loop {
-                let ev = h.con_events_rx.next().await.unwrap();
-                let up = matches!(ev, ConEvent::Up(_, _));
-                h.handle(ev);
-                if up {
-                    break;
-                }
-            }
+            let repub = h.in_rx.next().await.unwrap();
+            h.step(repub);
+            assert!(matches!(h.core().members[&root].state, ConnState::Ready(_)));
 
             let child_ref = Arc::new(Referral {
                 path: Path::from("/a"),
                 ttl: None,
                 addrs: GPooled::orphan(vec![(addr(2), Auth::Anonymous)]),
             });
-            h.run_mgr(|mgr, now, out| mgr.record_referral(now, root, &child_ref, out));
+            h.run_core(|core, now, out| core.record_referral(now, root, &child_ref, out));
             let child_target = Target::Cluster(MemberSet::from_slice(&[addr(2)]));
-            let child_gid = h.mgr_mut().ensure_group(child_target);
+            let child_gid = h.core_mut().ensure_group(child_target);
             let denied_path = Path::from("/a/0");
             let denied_key = PubKey { path: denied_path.clone(), kind: PubKind::Val };
-            h.mgr_mut()
+            h.core_mut()
                 .desired
                 .insert(denied_key.clone(), DesiredMeta { group: child_gid, hop_gen: 0 });
-            h.mgr_mut().groups[&child_gid]
+            h.core_mut().groups[&child_gid]
                 .published
                 .write()
                 .insert(denied_key.clone(), (1, ToWrite::Publish(denied_path.clone())));
 
-            h.run_mgr(|mgr, now, out| {
-                mgr.launch_reclaim_probe(
+            h.run_core(|core, now, out| {
+                core.launch_reclaim_probe(
                     now,
                     child_gid,
                     Path::from("/a"),
@@ -6645,9 +7248,9 @@ mod tests {
                 ToWrite::Publish(denied_path.clone())
             );
             con.send_one(&FromWrite::Denied).await?;
-            while h.mgr().desired[&denied_key].group != h.mgr().default_group {
-                let ev = h.con_events_rx.next().await.unwrap();
-                h.handle(ev);
+            while h.core().desired[&denied_key].group != h.core().default_group {
+                let ev = h.in_rx.next().await.unwrap();
+                h.step(ev);
             }
 
             assert_eq!(
@@ -6655,13 +7258,16 @@ mod tests {
                 ToWrite::Publish(denied_path.clone())
             );
             con.send_one(&FromWrite::Denied).await?;
-            while !h.mgr().condition_for_path(&denied_path).contains(PublishError::Denied)
+            while !h
+                .core()
+                .condition_for_path(&denied_path)
+                .contains(PublishError::Denied)
             {
-                let ev = h.con_events_rx.next().await.unwrap();
-                h.handle(ev);
+                let ev = h.in_rx.next().await.unwrap();
+                h.step(ev);
             }
             assert!(
-                h.mgr()
+                h.core()
                     .condition_for_path(&denied_path)
                     .contains(PublishError::NotPublished)
             );
@@ -6677,55 +7283,72 @@ mod tests {
             let listener = TcpListener::bind(addr(0)).await?;
             let m2 = listener.local_addr()?;
             let m1 = addr(1);
-            let mut h = Harness::new(&[m1, m2]);
+            let mut h = DriverHarness::new(&[m1, m2]);
             let mut con = accept(&listener).await?;
-            assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Publish(h.path.clone()));
-            con.send_one(&FromWrite::Published).await?;
             loop {
-                let ev = h.con_events_rx.next().await.unwrap();
-                let up = matches!(ev, ConEvent::Up(_, _));
-                h.handle(ev);
-                if up {
+                let ev = h.in_rx.next().await.unwrap();
+                let is_m2_connected = matches!(
+                    ev,
+                    Input::Connected { con: id, .. }
+                        if h.core().con_to_member.get(&id) == Some(&m2)
+                );
+                h.step(ev);
+                if is_m2_connected {
                     break;
                 }
+            }
+            assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Publish(h.path.clone()));
+            con.send_one(&FromWrite::Published).await?;
+            while !matches!(h.core().members[&m2].state, ConnState::Ready(_)) {
+                let ev = h.in_rx.next().await.unwrap();
+                h.step(ev);
             }
 
             let path = Path::from("/t/0");
             let key = PubKey { path: path.clone(), kind: PubKind::Val };
             let old_set = MemberSet::from_slice(&[m1]);
-            let old_gid = h.mgr_mut().ensure_group(Target::Cluster(old_set.clone()));
-            h.mgr_mut()
+            let old_gid = h.core_mut().ensure_group(Target::Cluster(old_set.clone()));
+            h.core_mut()
                 .desired
                 .insert(key.clone(), DesiredMeta { group: old_gid, hop_gen: 1 });
-            h.mgr_mut().groups[&old_gid]
+            h.core_mut().groups[&old_gid]
                 .published
                 .write()
                 .insert(key.clone(), (1, ToWrite::Publish(path.clone())));
 
-            h.run_mgr(|mgr, now, out| {
-                mgr.reconcile_cluster_membership(
+            h.run_core(|core, now, out| {
+                core.reconcile_cluster_membership(
                     now,
                     &Path::from("/"),
                     &MemberSet::from_slice(&[m1, m2]),
                     out,
                 );
             });
-            assert!(h.mgr().in_flight_keys.contains_key(&key));
+            assert!(h.core().in_flight_keys.contains_key(&key));
 
             let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
             unpubs.push((m2, key.clone(), 1));
-            h.run_mgr(|mgr, _, out| mgr.unpublish_batch(&mut unpubs, out));
+            h.run_core(|core, now, out| core.unpublish_batch(now, &mut unpubs, out));
 
             assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Publish(path.clone()));
             con.send_one(&FromWrite::Published).await?;
+            while !matches!(
+                &h.core().members[&m2].in_flight_op,
+                Some(InFlightOp::Batch(q)) if !q.is_wave
+            ) {
+                let ev = h.in_rx.next().await.unwrap();
+                h.step(ev);
+            }
             assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Unpublish(path.clone()));
             con.send_one(&FromWrite::Unpublished).await?;
 
-            while !h.mgr().in_flight_keys.is_empty() {
-                let ev = h.con_events_rx.next().await.unwrap();
-                h.handle(ev);
+            while !h.core().in_flight_keys.is_empty()
+                || !h.core().members[&m2].queued.is_empty()
+            {
+                let ev = h.in_rx.next().await.unwrap();
+                h.step(ev);
             }
-            assert!(h.mgr().group_contains(h.mgr().desired[&key].group, m2));
+            assert!(h.core().group_contains(h.core().desired[&key].group, m2));
             assert_eq!(con.receive::<ToWrite>().await?, ToWrite::Publish(path.clone()));
             con.send_one(&FromWrite::Published).await?;
             Ok(())
@@ -6738,43 +7361,41 @@ mod tests {
         let m1 = addr(1);
         let m2 = addr(2);
         let m3 = addr(3);
-        let mut h = Harness::new(&[m1, m2, m3]);
+        let mut h = CoreHarness::new(&[m1, m2, m3]);
         let path = Path::from("/t/0");
         let key = PubKey { path: path.clone(), kind: PubKind::Val };
         let old_set = MemberSet::from_slice(&[m1]);
-        let old_gid = h.mgr_mut().ensure_group(Target::Cluster(old_set.clone()));
-        h.mgr_mut()
+        let old_gid = h.core_mut().ensure_group(Target::Cluster(old_set.clone()));
+        h.core_mut()
             .desired
             .insert(key.clone(), DesiredMeta { group: old_gid, hop_gen: 1 });
-        h.mgr_mut().groups[&old_gid]
+        h.core_mut().groups[&old_gid]
             .published
             .write()
             .insert(key, (1, ToWrite::Publish(path)));
 
-        h.run_mgr(|mgr, now, out| {
-            mgr.reconcile_cluster_membership(
+        h.run(|core, now, out| {
+            core.reconcile_cluster_membership(
                 now,
                 &Path::from("/"),
                 &MemberSet::from_slice(&[m1, m2, m3]),
                 out,
             );
         });
-        let first_wave = *h.mgr().waves.keys().next().expect("grow wave launched");
-        let id2 = h.id_of(m2);
-        h.handle(ConEvent::BatchReply { id: id2, op_id: first_wave, res: Err(()) });
-        assert!(h.mgr().waves.contains_key(&first_wave));
-        assert!(!h.mgr().has_pending_grow_probe(&old_set, m2));
-        assert!(h.mgr().has_pending_grow_probe(&old_set, m3));
+        let first_wave = *h.core().waves.keys().next().expect("grow wave launched");
+        h.fail(m2, PublishError::ResolverUnreachable);
+        assert!(h.core().waves.contains_key(&first_wave));
+        assert!(!h.core().has_pending_grow_probe(&old_set, m2));
+        assert!(h.core().has_pending_grow_probe(&old_set, m3));
 
-        h.handle(ConEvent::Up(id2, true));
-        assert!(h.mgr().has_pending_grow_probe(&old_set, m2));
+        h.bring_up(m2, true, vec![]);
+        assert!(h.core().has_pending_grow_probe(&old_set, m2));
     }
 
     #[tokio::test]
     async fn in_flight_keys_shrinks_after_large_batch() {
         let m1 = addr(1);
-        let mut h = Harness::new(&[m1]);
-        let id1 = h.id_of(m1);
+        let mut h = CoreHarness::new(&[m1]);
         let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
         for i in 0..4096_usize {
             let path = Path::from(ArcStr::from(format_compact!("/bulk/{i}").as_str()));
@@ -6789,16 +7410,15 @@ mod tests {
                 probe: ProbeKind::None,
             });
         }
-        h.run_mgr(|mgr, _, out| {
-            mgr.launch_wave(Target::Default, 0, LPooled::take(), items, None, out);
+        h.run(|core, now, out| {
+            core.launch_wave(now, Target::Default, 0, LPooled::take(), items, None, out);
         });
-        assert_eq!(h.mgr().in_flight_keys.len(), 4096);
-        assert!(h.mgr().in_flight_keys.capacity() >= 4096);
+        assert_eq!(h.core().in_flight_keys.len(), 4096);
+        assert!(h.core().in_flight_keys.capacity() >= 4096);
 
-        let wave_id = *h.mgr().waves.keys().next().unwrap();
-        h.handle(ConEvent::BatchReply { id: id1, op_id: wave_id, res: Err(()) });
-        assert!(h.mgr().in_flight_keys.is_empty());
-        assert!(h.mgr().in_flight_keys.capacity() <= 2048);
+        h.fail(m1, PublishError::ResolverUnreachable);
+        assert!(h.core().in_flight_keys.is_empty());
+        assert!(h.core().in_flight_keys.capacity() <= 2048);
     }
 
     #[tokio::test]
@@ -6806,19 +7426,17 @@ mod tests {
         let r0 = addr(1);
         let r1 = addr(2);
         let child = addr(3);
-        let mut h = Harness::new(&[r0, r1]);
-        let id0 = h.id_of(r0);
-        let id1 = h.id_of(r1);
-        h.handle(ConEvent::Up(id0, false));
-        h.handle(ConEvent::Up(id1, false));
+        let mut h = CoreHarness::new(&[r0, r1]);
+        h.bring_up(r0, false, vec![]);
+        h.bring_up(r1, false, vec![]);
 
         let path = Path::from("/a/x");
         let key = PubKey { path: path.clone(), kind: PubKind::Val };
-        let def_gid = h.mgr().default_group;
-        h.mgr_mut()
+        let def_gid = h.core().default_group;
+        h.core_mut()
             .desired
             .insert(key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
-        h.mgr_mut().groups[&def_gid]
+        h.core_mut().groups[&def_gid]
             .published
             .write()
             .insert(key.clone(), (1, ToWrite::Publish(path.clone())));
@@ -6830,25 +7448,25 @@ mod tests {
         };
         let mut referred = REFERRED.take();
         referred.push((key.clone(), 1, r.clone()));
-        h.handle(ConEvent::Referred(id0, referred));
+        h.run(|core, now, out| core.handle_member_referred(now, r0, referred, out));
 
-        let gid = h.mgr().desired[&key].group;
-        assert!(h.mgr().group_contains(gid, r1));
-        assert!(h.mgr().group_contains(gid, child));
-        assert!(!h.mgr().group_contains(gid, r0));
-        assert!(h.mgr().migrating.is_empty());
+        let gid = h.core().desired[&key].group;
+        assert!(h.core().group_contains(gid, r1));
+        assert!(h.core().group_contains(gid, child));
+        assert!(!h.core().group_contains(gid, r0));
+        assert!(h.core().migrating.is_empty());
         let now = h.now;
-        assert_eq!(h.mgr_mut().route_path(now, &path), Target::Default);
+        assert_eq!(h.core_mut().route_path(now, &path), Target::Default);
 
         let mut referred2 = REFERRED.take();
         referred2.push((key.clone(), 1, r));
-        h.handle(ConEvent::Referred(id1, referred2));
+        h.run(|core, now, out| core.handle_member_referred(now, r1, referred2, out));
 
-        let gid2 = h.mgr().desired[&key].group;
-        assert!(!h.mgr().group_contains(gid2, r1));
-        assert!(h.mgr().group_contains(gid2, child));
+        let gid2 = h.core().desired[&key].group;
+        assert!(!h.core().group_contains(gid2, r1));
+        assert!(h.core().group_contains(gid2, child));
         assert_eq!(
-            h.mgr_mut().route_path(now, &path),
+            h.core_mut().route_path(now, &path),
             Target::Cluster(MemberSet::from_slice(&[child]))
         );
     }
@@ -6858,92 +7476,109 @@ mod tests {
         let r0 = addr(1);
         let r1 = addr(2);
         let child = addr(3);
-        let mut h = Harness::new(&[r0, r1]);
-        let id0 = h.id_of(r0);
-        let id1 = h.id_of(r1);
-        h.handle(ConEvent::Up(id0, false));
-        h.handle(ConEvent::Up(id1, false));
+        let mut h = CoreHarness::new(&[r0, r1]);
+        let con0 = h.bring_up(r0, false, vec![]);
+        let con1 = h.bring_up(r1, false, vec![]);
 
         let child_ref = Arc::new(Referral {
             path: Path::from("/a"),
             ttl: Some(60),
             addrs: GPooled::orphan(vec![(child, Auth::Anonymous)]),
         });
-        h.run_mgr(|mgr, now, out| {
-            mgr.record_referral(now, r0, &child_ref, out);
-            mgr.record_referral(now, r1, &child_ref, out);
+        h.run(|core, now, out| {
+            core.record_referral(now, r0, &child_ref, out);
+            core.record_referral(now, r1, &child_ref, out);
         });
         let now = h.now;
         assert_eq!(
-            h.mgr_mut().route_path(now, &Path::from("/a/x")),
+            h.core_mut().route_path(now, &Path::from("/a/x")),
             Target::Cluster(MemberSet::from_slice(&[child]))
         );
 
         let path = Path::from("/a/x");
         let key = PubKey { path: path.clone(), kind: PubKind::Val };
         let child_gid =
-            h.mgr_mut().ensure_group(Target::Cluster(MemberSet::from_slice(&[child])));
-        h.mgr_mut()
+            h.core_mut().ensure_group(Target::Cluster(MemberSet::from_slice(&[child])));
+        h.core_mut()
             .desired
             .insert(key.clone(), DesiredMeta { group: child_gid, hop_gen: 0 });
-        h.mgr_mut().groups[&child_gid]
+        h.core_mut().groups[&child_gid]
             .published
             .write()
             .insert(key.clone(), (1, ToWrite::Publish(path.clone())));
-        h.run_mgr(|mgr, _, out| {
-            mgr.ensure_member(child, false, out);
+        h.run(|core, now, out| {
+            core.ensure_member(now, child, false, out);
         });
 
         // r0 restarts without /a while r1 still refers /a -> child.
-        h.handle(ConEvent::Up(id0, true));
+        h.step(Input::Lost { con: con0, reason: PublishError::ResolverUnreachable });
+        let con0 = h.bring_up(r0, true, vec![]);
         let wave_id = *h
-            .mgr()
+            .core()
             .waves
             .keys()
-            .find(|wid| h.mgr().waves[wid].reclaim.is_some())
+            .find(|wid| h.core().waves[wid].reclaim.is_some())
             .unwrap();
         let mut pub_rep = RAWFROMWRITEPOOL.take();
         pub_rep.push(FromWrite::Published);
-        h.handle(ConEvent::BatchReply { id: id0, op_id: wave_id, res: Ok(pub_rep) });
+        h.step(Input::Replies { con: con0, op: wave_id, replies: pub_rep });
         let mut ref_rep = RAWFROMWRITEPOOL.take();
         ref_rep.push(FromWrite::Referral((*child_ref).clone()));
-        h.handle(ConEvent::BatchReply { id: id1, op_id: wave_id, res: Ok(ref_rep) });
+        h.step(Input::Replies { con: con1, op: wave_id, replies: ref_rep });
 
-        let mid_gid = h.mgr().desired[&key].group;
-        assert!(h.mgr().group_contains(mid_gid, r0));
-        assert!(h.mgr().group_contains(mid_gid, child));
-        assert!(!h.mgr().group_contains(mid_gid, r1));
-        assert_eq!(h.mgr_mut().route_path(now, &path), Target::Default);
+        let mid_gid = h.core().desired[&key].group;
+        assert!(h.core().group_contains(mid_gid, r0));
+        assert!(h.core().group_contains(mid_gid, child));
+        assert!(!h.core().group_contains(mid_gid, r1));
+        assert_eq!(h.core_mut().route_path(now, &path), Target::Default);
+
+        // Drain the follow-up wave launched to r0 by add_reclaim_keepers before restarting r1.
+        if let Some(InFlightOp::Batch(q)) = &h.core().members[&r0].in_flight_op {
+            let op = q.op;
+            let mut rep = RAWFROMWRITEPOOL.take();
+            rep.push(FromWrite::Published);
+            h.step(Input::Replies { con: con0, op, replies: rep });
+        }
 
         // Now r1 restarts without /a too; child moves to migrating and Default takes over.
-        h.handle(ConEvent::Up(id1, true));
+        h.step(Input::Lost { con: con1, reason: PublishError::ResolverUnreachable });
+        let con1 = h.bring_up(r1, true, vec![]);
         let wave_id2 = *h
-            .mgr()
+            .core()
             .waves
             .keys()
-            .find(|wid| h.mgr().waves[wid].reclaim.is_some())
+            .find(|wid| h.core().waves[wid].reclaim.is_some())
             .unwrap();
+        // Answer any grow probe queued ahead of wave_id2 on r1.
+        while let Some(InFlightOp::Batch(q)) = &h.core().members[&r1].in_flight_op
+            && q.op != wave_id2
+        {
+            let op = q.op;
+            let mut rep = RAWFROMWRITEPOOL.take();
+            rep.push(FromWrite::Published);
+            h.step(Input::Replies { con: con1, op, replies: rep });
+        }
         let mut rep0 = RAWFROMWRITEPOOL.take();
         rep0.push(FromWrite::Published);
-        h.handle(ConEvent::BatchReply { id: id0, op_id: wave_id2, res: Ok(rep0) });
+        h.step(Input::Replies { con: con0, op: wave_id2, replies: rep0 });
         let mut rep1 = RAWFROMWRITEPOOL.take();
         rep1.push(FromWrite::Published);
-        h.handle(ConEvent::BatchReply { id: id1, op_id: wave_id2, res: Ok(rep1) });
+        h.step(Input::Replies { con: con1, op: wave_id2, replies: rep1 });
 
-        assert_eq!(h.mgr().desired[&key].group, h.mgr().default_group);
-        assert!(h.mgr().migrating.get(&key).is_some_and(|hs| hs.contains(&child)));
+        assert_eq!(h.core().desired[&key].group, h.core().default_group);
+        assert!(h.core().migrating.get(&key).is_some_and(|hs| hs.contains(&child)));
     }
 
     #[tokio::test]
     async fn a_publish_while_parents_disagree_does_not_send_the_others_again() {
         let (r0, r1, child) = (addr(1), addr(2), addr(3));
-        let mut h = Harness::new(&[r0, r1]);
+        let mut h = CoreHarness::new(&[r0, r1]);
         for r in [r0, r1] {
-            h.handle(ConEvent::Up(h.id_of(r), false))
+            h.bring_up(r, false, vec![]);
         }
         h.publish("/a/x", &[r1, child]);
         h.refer(r0, "/a", child);
-        let sent = h.mgr().waves.values().flat_map(|w| w.items.iter()).count();
+        let sent = h.core().waves.values().flat_map(|w| w.items.iter()).count();
         assert_eq!(
             sent, 0,
             "r0 referred /a again, and what r1 and the child have was sent"
@@ -6953,37 +7588,38 @@ mod tests {
     #[tokio::test]
     async fn asking_about_many_children_does_not_overflow_the_queue() {
         let root = addr(1);
-        let mut h = Harness::new(&[root]);
-        let id = h.id_of(root);
-        h.handle(ConEvent::Up(id, false));
+        let mut h = CoreHarness::new(&[root]);
+        let con = h.bring_up(root, false, vec![]);
         for i in 0..200 {
             h.publish(&format!("/s{i}/x"), &[addr(100 + i)]);
             h.refer(root, &format!("/s{i}"), addr(100 + i));
         }
-        h.handle(ConEvent::Up(id, true));
-        assert!(!h.driver.cons[&id].lagged.load(AtomicOrdering::Acquire))
+        h.step(Input::Lost { con, reason: PublishError::ResolverUnreachable });
+        h.bring_up(root, true, vec![]);
+        assert!(!h.core().members[&root].lagged);
     }
 
     #[tokio::test]
     async fn pending_reclaim_probes_drain_all_children() {
         let root = addr(1);
-        let mut h = Harness::new(&[root]);
-        let id = h.id_of(root);
-        let (tx, mut rx) = mpsc::channel(100);
-        h.driver.cons.get_mut(&id).unwrap().tx = tx;
-        h.handle(ConEvent::Up(id, false));
+        let mut h = CoreHarness::new(&[root]);
+        let con = h.bring_up(root, false, vec![]);
         for i in 0..200_u16 {
             h.publish(&format!("/s{i}/x"), &[addr(100 + i)]);
             h.refer(root, &format!("/s{i}"), addr(100 + i));
         }
-        h.handle(ConEvent::Up(id, true));
-        assert_eq!(h.mgr().waves.len(), MAX_ACTIVE_RECLAIM_PROBES);
-        assert_eq!(h.mgr().pending_reclaim_probes.len(), 200 - MAX_ACTIVE_RECLAIM_PROBES);
+        h.step(Input::Lost { con, reason: PublishError::ResolverUnreachable });
+        let con = h.bring_up(root, true, vec![]);
+        assert_eq!(h.core().waves.len(), MAX_ACTIVE_RECLAIM_PROBES);
+        assert_eq!(
+            h.core().pending_reclaim_probes.len(),
+            200 - MAX_ACTIVE_RECLAIM_PROBES
+        );
         let mut answered = 0_usize;
-        while let Ok(batch) = rx.try_recv() {
-            assert!(h.mgr().waves.len() <= MAX_ACTIVE_RECLAIM_PROBES);
-            let wave_id = batch.op_id.unwrap();
-            let rc = h.mgr().waves[&wave_id].reclaim.as_ref().unwrap();
+        while let Some(InFlightOp::Batch(q)) = &h.core().members[&root].in_flight_op {
+            assert!(h.core().waves.len() <= MAX_ACTIVE_RECLAIM_PROBES);
+            let wave_id = q.op;
+            let rc = h.core().waves[&wave_id].reclaim.as_ref().unwrap();
             let prefix = rc.prefix.clone();
             let target = *rc.origin_set.iter().next().unwrap();
             let mut rep = RAWFROMWRITEPOOL.take();
@@ -6992,13 +7628,13 @@ mod tests {
                 ttl: Some(60),
                 addrs: GPooled::orphan(vec![(target, Auth::Anonymous)]),
             }));
-            h.handle(ConEvent::BatchReply { id, op_id: wave_id, res: Ok(rep) });
+            h.step(Input::Replies { con, op: wave_id, replies: rep });
             answered += 1;
         }
         assert_eq!(answered, 200);
-        assert!(h.mgr().waves.is_empty());
-        assert!(h.mgr().pending_reclaim_probes.is_empty());
-        assert!(!h.driver.cons[&id].lagged.load(AtomicOrdering::Acquire));
+        assert!(h.core().waves.is_empty());
+        assert!(h.core().pending_reclaim_probes.is_empty());
+        assert!(!h.core().members[&root].lagged);
     }
 
     #[test]
@@ -7006,32 +7642,37 @@ mod tests {
         fn run_trace(now: Instant) -> Vec<String> {
             let r0 = addr(1);
             let r1 = addr(2);
-            let mut mgr = WriteMgr::new(referral(&[r0, r1]));
+            let mut core =
+                Core::new(referral(&[r0, r1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
             let mut out = Vec::new();
             let mut trace = Vec::new();
-            let mut record = |mgr: &WriteMgr, out: &mut Vec<MgrOutput>| {
+            let mut record = |core: &Core, out: &mut Vec<Output>| {
                 for ev in out.drain(..) {
                     match ev {
-                        MgrOutput::Spawn { addr, connect_now, .. } => {
-                            trace.push(format!("spawn {addr} {connect_now}"));
+                        Output::Open { addr, .. } => {
+                            trace.push(format!("open {addr}"));
                         }
-                        MgrOutput::Stop { con } => {
-                            let addr = mgr.con_to_member.get(&con).copied();
-                            trace.push(format!("stop {addr:?}"));
+                        Output::Close { con } => {
+                            let addr = core.con_to_member.get(&con).copied();
+                            trace.push(format!("close {addr:?}"));
                         }
-                        MgrOutput::Send { con, batch } => {
-                            let addr = mgr.con_to_member[&con];
+                        Output::Send { con, batch, .. } => {
+                            let addr = core.con_to_member[&con];
                             let msgs: Vec<_> =
-                                batch.batch.iter().map(|(_, m)| m.clone()).collect();
+                                batch.iter().map(|(_, m)| m.clone()).collect();
                             trace.push(format!("send {addr} {msgs:?}"));
                         }
-                        MgrOutput::FinishSend { result, .. } => {
+                        Output::Republish { con, prefix, .. } => {
+                            let addr = core.con_to_member[&con];
+                            trace.push(format!("republish {addr} {prefix:?}"));
+                        }
+                        Output::FinishSend { result, .. } => {
                             trace.push(format!("finish_send {:?}", result.is_ok()));
                         }
-                        MgrOutput::FinishClear { result, .. } => {
+                        Output::FinishClear { result, .. } => {
                             trace.push(format!("finish_clear {:?}", result.is_ok()));
                         }
-                        MgrOutput::Report(evs) => {
+                        Output::Report(evs) => {
                             let pairs: Vec<_> =
                                 evs.iter().map(|e| (e.path.clone(), e.errors)).collect();
                             trace.push(format!("report {pairs:?}"));
@@ -7047,15 +7688,32 @@ mod tests {
                     format_compact!("/c{i}/x").as_str(),
                 ))));
             }
-            mgr.step(now, MgrInput::Send { req, batch }, &mut out);
-            record(&mgr, &mut out);
+            core.step(now, Input::Send { req, batch }, &mut out);
+            record(&core, &mut out);
 
-            let id0 = mgr.members[&r0].id;
-            let id1 = mgr.members[&r1].id;
-            mgr.step(now, MgrInput::ConEvent(ConEvent::Up(id0, false)), &mut out);
-            record(&mgr, &mut out);
-            mgr.step(now, MgrInput::ConEvent(ConEvent::Up(id1, false)), &mut out);
-            record(&mgr, &mut out);
+            for r in [r0, r1] {
+                let con = core.members[&r].state.active_con().unwrap();
+                core.step(
+                    now,
+                    Input::Connected { con, ttl: TTL, ttl_expired: false },
+                    &mut out,
+                );
+                record(&core, &mut out);
+                if let ConnState::Republishing { op, .. } = core.members[&r].state {
+                    core.step(
+                        now,
+                        Input::RepublishReplies {
+                            con,
+                            op,
+                            prefix_replies: RAWFROMWRITEPOOL.take(),
+                            replies: REPUBLISH_REPLIES.take(),
+                            complete: true,
+                        },
+                        &mut out,
+                    );
+                    record(&core, &mut out);
+                }
+            }
 
             for i in (0..12_u16).rev() {
                 let r = Arc::new(Referral {
@@ -7063,23 +7721,31 @@ mod tests {
                     ttl: Some(10),
                     addrs: GPooled::orphan(vec![(addr(100 + i), Auth::Anonymous)]),
                 });
-                mgr.record_referral(now, r0, &r, &mut out);
-                mgr.record_referral(now, r1, &r, &mut out);
-                record(&mgr, &mut out);
+                core.record_referral(now, r0, &r, &mut out);
+                core.record_referral(now, r1, &r, &mut out);
+                record(&core, &mut out);
                 let gid =
-                    mgr.ensure_group(Target::Cluster(MemberSet::from_slice(&[addr(
+                    core.ensure_group(Target::Cluster(MemberSet::from_slice(&[addr(
                         100 + i,
                     )])));
                 let p = Path::from(ArcStr::from(format_compact!("/c{i}/x").as_str()));
                 let key = PubKey { path: p, kind: PubKind::Val };
-                mgr.move_desired_to_group(&key, gid, None, None);
+                core.move_desired_to_group(&key, gid, None, None);
             }
-            mgr.step(now, MgrInput::ConEvent(ConEvent::Up(id0, true)), &mut out);
-            record(&mgr, &mut out);
+            let con0 = core.members[&r0].state.active_con().unwrap();
+            core.step(
+                now,
+                Input::Lost { con: con0, reason: PublishError::ResolverUnreachable },
+                &mut out,
+            );
+            record(&core, &mut out);
+            let next = core.next_wakeup().unwrap();
+            core.step(next, Input::Tick, &mut out);
+            record(&core, &mut out);
 
             let clear_req = ReqId::new();
-            mgr.step(now, MgrInput::Clear { req: clear_req }, &mut out);
-            record(&mgr, &mut out);
+            core.step(next, Input::Clear { req: clear_req }, &mut out);
+            record(&core, &mut out);
             trace
         }
 
@@ -7098,7 +7764,8 @@ mod tests {
         let new1 = addr(4);
         let new2 = addr(5);
         let now = Instant::now();
-        let mut mgr = WriteMgr::new(referral(&[root]));
+        let mut core =
+            Core::new(referral(&[root]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
         let mut out = Vec::new();
         let path = Path::from("/a/b/v");
         let key = PubKey { path: path.clone(), kind: PubKind::Val };
@@ -7111,52 +7778,76 @@ mod tests {
                 (old2, Auth::Anonymous),
             ]),
         });
-        mgr.record_referral(now, root, &old_ref, &mut out);
+        core.record_referral(now, root, &old_ref, &mut out);
 
         let req = ReqId::new();
         let mut batch = GPooled::orphan(vec![]);
         batch.push(ToWrite::Publish(path.clone()));
-        mgr.step(now, MgrInput::Send { req, batch }, &mut out);
-        let id_old1 = mgr.members[&old1].id;
-        let id_old2 = mgr.members[&old2].id;
-        mgr.step(now, MgrInput::ConEvent(ConEvent::Up(id_old1, false)), &mut out);
-        mgr.step(
+        core.step(now, Input::Send { req, batch }, &mut out);
+        let con_old1 = core.members[&old1].state.active_con().unwrap();
+        let con_old2 = core.members[&old2].state.active_con().unwrap();
+        core.step(
             now,
-            MgrInput::ConEvent(ConEvent::Down(
-                id_old2,
-                PublishError::ResolverUnreachable,
-            )),
+            Input::Connected { con: con_old1, ttl: TTL, ttl_expired: false },
             &mut out,
         );
-        let pub_wave = *mgr.waves.keys().next().unwrap();
+        if let ConnState::Republishing { op, .. } = core.members[&old1].state {
+            core.step(
+                now,
+                Input::RepublishReplies {
+                    con: con_old1,
+                    op,
+                    prefix_replies: RAWFROMWRITEPOOL.take(),
+                    replies: REPUBLISH_REPLIES.take(),
+                    complete: true,
+                },
+                &mut out,
+            );
+        }
+        let pub_wave = *core.waves.keys().next().unwrap();
         let mut rep = RAWFROMWRITEPOOL.take();
         rep.push(FromWrite::Published);
-        mgr.step(
+        core.step(
             now,
-            MgrInput::ConEvent(ConEvent::BatchReply {
-                id: id_old1,
-                op_id: pub_wave,
-                res: Ok(rep),
-            }),
+            Input::Replies { con: con_old1, op: pub_wave, replies: rep },
             &mut out,
         );
-        mgr.step(
+        core.step(
             now,
-            MgrInput::ConEvent(ConEvent::BatchReply {
-                id: id_old2,
-                op_id: pub_wave,
-                res: Err(()),
-            }),
+            Input::Lost { con: con_old2, reason: PublishError::ResolverUnreachable },
             &mut out,
         );
 
         // Root restarts and now refers /a/b to [new1, new2], both down.
-        let id_root = mgr.ensure_member(root, false, &mut out).id;
-        mgr.step(now, MgrInput::ConEvent(ConEvent::Up(id_root, true)), &mut out);
-        let hop0 = *mgr
+        core.ensure_member(now, root, false, &mut out);
+        core.open_member(root, &mut out);
+        let con_root = core.members[&root].state.active_con().unwrap();
+        core.step(
+            now,
+            Input::Connected { con: con_root, ttl: TTL, ttl_expired: true },
+            &mut out,
+        );
+        if let ConnState::Republishing { op, n_prefix, .. } = core.members[&root].state {
+            let mut pr = RAWFROMWRITEPOOL.take();
+            for _ in 0..n_prefix {
+                pr.push(FromWrite::Unpublished);
+            }
+            core.step(
+                now,
+                Input::RepublishReplies {
+                    con: con_root,
+                    op,
+                    prefix_replies: pr,
+                    replies: REPUBLISH_REPLIES.take(),
+                    complete: true,
+                },
+                &mut out,
+            );
+        }
+        let hop0 = *core
             .waves
             .keys()
-            .find(|wid| mgr.waves[wid].reclaim.is_some())
+            .find(|wid| core.waves[wid].reclaim.is_some())
             .expect("hop 0 reclaim probe launched");
         let new_ref = Referral {
             path: Path::from("/a/b"),
@@ -7168,66 +7859,34 @@ mod tests {
         };
         let mut ref_rep = RAWFROMWRITEPOOL.take();
         ref_rep.push(FromWrite::Referral(new_ref));
-        mgr.step(
+        core.step(
             now,
-            MgrInput::ConEvent(ConEvent::BatchReply {
-                id: id_root,
-                op_id: hop0,
-                res: Ok(ref_rep),
-            }),
+            Input::Replies { con: con_root, op: hop0, replies: ref_rep },
             &mut out,
         );
 
-        let hop1 = *mgr
-            .waves
-            .keys()
-            .find(|wid| mgr.waves[wid].reclaim.is_some())
-            .expect("hop 1 reclaim probe launched");
-        let id_new1 = mgr.members[&new1].id;
-        let id_new2 = mgr.members[&new2].id;
+        assert!(core.waves.values().any(|w| w.reclaim.is_some() && w.hops == 1));
+        let con_new1 = core.members[&new1].state.active_con().unwrap();
+        let con_new2 = core.members[&new2].state.active_con().unwrap();
 
-        // new1 fails and completes its wave slot, then new2 reports Down before its
-        // BatchReply(Err). new1 must not be reaped mid-wave and the group must migrate
-        // to [new1, new2] when hop1 ends.
-        mgr.step(
+        // new1 fails first, then new2 fails (calling on_member_down -> reap_idle_members
+        // before completing hop1). new1 must not be reaped mid-wave and hop1 must migrate
+        // the group to [new1, new2].
+        core.step(
             now,
-            MgrInput::ConEvent(ConEvent::Down(
-                id_new1,
-                PublishError::ResolverUnreachable,
-            )),
+            Input::Lost { con: con_new1, reason: PublishError::ResolverUnreachable },
             &mut out,
         );
-        mgr.step(
+        assert!(core.members.contains_key(&new1));
+        core.step(
             now,
-            MgrInput::ConEvent(ConEvent::BatchReply {
-                id: id_new1,
-                op_id: hop1,
-                res: Err(()),
-            }),
-            &mut out,
-        );
-        mgr.step(
-            now,
-            MgrInput::ConEvent(ConEvent::Down(
-                id_new2,
-                PublishError::ResolverUnreachable,
-            )),
-            &mut out,
-        );
-        assert!(mgr.members.contains_key(&new1));
-        mgr.step(
-            now,
-            MgrInput::ConEvent(ConEvent::BatchReply {
-                id: id_new2,
-                op_id: hop1,
-                res: Err(()),
-            }),
+            Input::Lost { con: con_new2, reason: PublishError::ResolverUnreachable },
             &mut out,
         );
 
-        let gid = mgr.desired[&key].group;
+        let gid = core.desired[&key].group;
         assert_eq!(
-            mgr.groups[&gid].target,
+            core.groups[&gid].target,
             Target::Cluster(MemberSet::from_slice(&[new1, new2]))
         );
     }
