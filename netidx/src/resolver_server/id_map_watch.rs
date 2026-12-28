@@ -21,9 +21,9 @@
 //! fails, we retry quietly, and the cache expires the way it always did.
 
 use super::secctx::SecCtx;
-use futures::channel::oneshot;
+use futures::{channel::oneshot, future::FutureExt};
 use log::{debug, info, warn};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, pin::pin, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::UnixStream,
@@ -65,24 +65,27 @@ async fn watch(socket: PathBuf, secctx: SecCtx) {
                     socket.display()
                 );
                 connected_before = true;
+                let mut lines = BufReader::new(stream).lines();
                 // On connect as well as on each message: while we were away
                 // the map may have changed, and the daemon does not replay.
-                secctx.flush_user_cache();
-                let mut lines = BufReader::new(stream).lines();
+                let mut changed = pin!(secctx.id_map_changed().fuse());
                 loop {
-                    match lines.next_line().await {
-                        Ok(Some(line)) => {
-                            debug!("id-map: {line} — flushing the group cache");
-                            secctx.flush_user_cache();
-                        }
-                        Ok(None) => {
-                            warn!("id-map: invalidation stream closed, reconnecting");
-                            break;
-                        }
-                        Err(e) => {
-                            warn!("id-map: invalidation stream failed: {e}");
-                            break;
-                        }
+                    tokio::select! {
+                        () = &mut changed => (),
+                        line = lines.next_line() => match line {
+                            Ok(Some(line)) => {
+                                debug!("id-map: {line} — flushing the group cache");
+                                changed.set(secctx.id_map_changed().fuse())
+                            }
+                            Ok(None) => {
+                                warn!("id-map: invalidation stream closed, reconnecting");
+                                break;
+                            }
+                            Err(e) => {
+                                warn!("id-map: invalidation stream failed: {e}");
+                                break;
+                            }
+                        },
                     }
                 }
             }

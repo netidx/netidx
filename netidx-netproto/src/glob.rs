@@ -35,36 +35,29 @@ impl Scope {
     }
 }
 
-// CR gemini for claude: [bug/low] BACKSLASH ('\u{1}') and SLASH ('\u{2}') are used as
-// unescaped sentinels in encode_names, and GlobSet::is_match skips encode_names whenever
-// !path.contains('\\'). Because Path permits arbitrary Unicode characters, a literal
-// '\u{1}' or '\u{2}' in a path or pattern collides with an escaped '\\' or '\/' (e.g.
-// "/a/\u{1}" matches r"/a/\\" and "/a/\u{2}" matches r"/a/\/", and a literal pattern for
-// "/a/\u{1}" matches r"/a/\\"). Note that a multi-char escape would distort `?` and
-// `[!..]` counts, so a complete fix either rejects/escapes sentinels differently or
-// matches component-by-component. (rv-server-43)
 /// What stands for a `\` or a `/` that is part of a name when a pattern is matched with a
 /// path. globset takes every `/` for a separator, and on Windows every `\` too.
 const BACKSLASH: char = '\u{1}';
 const SLASH: char = '\u{2}';
+/// What stands for either of those two where it is itself part of a name. So a glob can't
+/// tell the three apart, but it never takes one for a `\` or a `/`.
+const CONTROL: char = '\u{3}';
 
 /// Append `s`, which is a pattern or a path, to `buf` as globset has to see it. `lone` is
 /// what becomes of a `\` that is before neither a `/` nor a `\`.
 fn encode_names(s: &str, lone: char, buf: &mut String) {
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
-        if c != '\\' {
-            buf.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('/') => buf.push(SLASH),
-            Some('\\') => buf.push(BACKSLASH),
-            next => {
-                buf.push(lone);
-                buf.extend(next)
-            }
-        }
+        let next = chars.as_str();
+        buf.push(match c {
+            BACKSLASH | SLASH => CONTROL,
+            '\\' if next.starts_with(['/', '\\']) => match chars.next() {
+                Some('/') => SLASH,
+                _ => BACKSLASH,
+            },
+            '\\' => lone,
+            c => c,
+        })
     }
 }
 
@@ -325,7 +318,8 @@ impl GlobSet {
     }
 
     pub fn is_match(&self, path: &Path) -> bool {
-        if !path.contains('\\') {
+        const ENCODED: [u8; 3] = [b'\\', BACKSLASH as u8, SLASH as u8];
+        if !path.bytes().any(|b| ENCODED.contains(&b)) {
             return self.0.glob.is_match(&**path);
         }
         let mut encoded: LPooled<String> = LPooled::take();
@@ -451,6 +445,14 @@ mod test {
             // one that nobody escaped
             ("/users/*", r"/users/AD\eric", true),
             (r"/users/AD\\eric", r"/users/AD\eric", true),
+            // a control character is not an escaped separator
+            ("/a/\u{1}", "/a/\u{1}", true),
+            ("/a/\u{1}", r"/a/\\", false),
+            (r"/a/\\", "/a/\u{1}", false),
+            ("/a/x\u{2}", r"/a/x\/", false),
+            (r"/a/x\/", "/a/x\u{2}", false),
+            ("/a/x?", "/a/x\u{2}", true),
+            ("/a/*/y", "/a/\u{1}\u{2}/y", true),
         ] {
             assert_eq!(matches(pat, path), expected, "{pat} with {path}");
         }
@@ -458,7 +460,7 @@ mod test {
 
     /// globset does not match a last name that is `..`
     fn name() -> impl Strategy<Value = String> {
-        "[ab/\\\\*?.é-]{1,4}".prop_filter("is ..", |n| n != "..")
+        "[ab/\\\\*?.é\u{2}-]{1,4}".prop_filter("is ..", |n| n != "..")
     }
 
     fn path(names: &[String]) -> String {

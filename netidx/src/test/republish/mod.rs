@@ -1102,6 +1102,25 @@ async fn bench_write_client_two_clusters() {
     eprintln!("BENCH 2 batches of {N} paths in two clusters: {:?}", start.elapsed());
 }
 
+/// Half of a large publish belongs to a cluster that is down.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn bench_write_client_half_is_down() {
+    let (root, sub) = (free_port(), free_port());
+    let _r = start(cfg_with(&[root], 120, None, vec![child("/c", sub)]), 0).await;
+    for n in [40_000, 80_000, 160_000] {
+        let w = writer(&[addr(root)]);
+        let batch: Vec<Path> = (0..n)
+            .map(|i| p(&format!("/{}/{i}", if i % 2 == 0 { "c" } else { "d" })))
+            .collect();
+        // so that it knows where /c is, and sends both halves at once
+        assert!(w.publish([p("/c/first")]).await.is_err());
+        let start = time::Instant::now();
+        assert!(w.publish(batch).await.is_err());
+        eprintln!("BENCH {n} paths, half of them down: {:?}", start.elapsed());
+    }
+}
+
 /// Every child is lost and comes back, then something is published in each.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]

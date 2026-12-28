@@ -645,7 +645,7 @@ pub struct MemberServer {
     pub(super) writer_ttl: Duration,
     #[allow(dead_code)]
     pub(crate) id_map: IdMap,
-    pub(crate) id_map_timeout: chrono::Duration,
+    pub(crate) id_map_timeout: Duration,
 }
 
 /// The toplevel config object
@@ -771,8 +771,8 @@ impl Config {
                 bail!("hello_timeout must be positive")
             }
             check_member_server_auth(&m)?;
-            let id_map_timeout = chrono::Duration::seconds(
-                m.id_map_timeout.unwrap_or_else(file::default_id_map_timeout) as i64,
+            let id_map_timeout = Duration::from_secs(
+                m.id_map_timeout.unwrap_or_else(file::default_id_map_timeout),
             );
             let id_map = match &m.id_map_type {
                 IdMapType::DoNotMap => IdMap::DoNotMap,
@@ -1225,7 +1225,7 @@ mod id_map_timeout_tests {
             let c = member_with(&source, None);
             assert_eq!(
                 c.member_servers[0].id_map_timeout,
-                chrono::Duration::seconds(3600),
+                Duration::from_secs(3600),
                 "{source:?}"
             );
         }
@@ -1235,7 +1235,7 @@ mod id_map_timeout_tests {
     #[test]
     fn an_explicit_timeout_is_honoured() {
         let c = member_with(&file::IdMapType::Socket, Some(120));
-        assert_eq!(c.member_servers[0].id_map_timeout, chrono::Duration::seconds(120));
+        assert_eq!(c.member_servers[0].id_map_timeout, Duration::from_secs(120));
     }
 
     /// An unset timeout is left out of the file rather than written as null,

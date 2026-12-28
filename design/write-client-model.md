@@ -434,6 +434,26 @@ noticing (rv-client-82).
 **Speed.** On a busy machine, two batches of 40,000 paths took 1.0 s, and a publish in
 each of 100 children after they restart took 0.09 s.
 
+### After rv-client-80 to rv-client-86
+
+Checked on 2026-12-28. rv-client-80 to rv-client-83 are fixed in ba1e2100, where one of
+200,000 new plans fails, seed 1800218. It is older than that commit, and is
+rv-client-87. All three long exhaustive scenarios finish and pass, in three to eight
+minutes each.
+
+`sim_hammer_changing_permissions` found one of 160,000 plans, seed 600565, in which an
+old copy stayed on a server that took a path back after it had refused it. That was
+rv-client-84. With it fixed, 200,000 more plans pass, half of them with changing
+permissions, and so do the long scenarios and 256 new plans on real sockets.
+
+**The code's parts, turned off.** All 11 that are left of the 13 in rv-client-82 now fail
+a unit test. Of 14 newer ones, eight are noticed by nothing (rv-client-88).
+
+**Speed.** Telling the caller about each accepted path looked at every path of the
+request that had failed, so a batch with half of its paths under a cluster that is down
+took 17 s for 160,000 paths. It now takes 0.4 s, as it did in e384fbdc.
+`bench_write_client_half_is_down` measures it.
+
 ### Why Stateright
 
 [Stateright](https://docs.rs/stateright/0.31.0/stateright/trait.Model.html) checks

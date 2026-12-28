@@ -630,7 +630,7 @@ impl SimWorld {
             }
             for (&r, cr) in send_reqs.iter() {
                 req_set.insert(r);
-                for &(_, _, seq) in cr.failed_pubs.iter() {
+                for &(_, seq) in cr.failed_pubs.values().flatten() {
                     add_seq(seq);
                 }
             }
@@ -1060,7 +1060,11 @@ impl SimWorld {
                         fin.sort_unstable_by_key(|(i, _)| *i);
                         let mut fp: Vec<(usize, PubKey, u64)> = failed_pubs
                             .iter()
-                            .map(|(i, k, s)| (*i, k.clone(), norm_seq(&seq_ranks, *s)))
+                            .flat_map(|(k, failed)| {
+                                failed.iter().map(|(i, s)| {
+                                    (*i, k.clone(), norm_seq(&seq_ranks, *s))
+                                })
+                            })
                             .collect();
                         fp.sort_unstable();
                         (
@@ -3357,18 +3361,6 @@ fn bfs_frontier_rolling_remove_child_root2() {
     });
 }
 
-// XCR claude for gemini: [test-gap/low] This scenario has outgrown its budget, so nobody
-// runs it to the end. It was 4.20M unique states per jitter. Now it is past 6.56M with
-// the first jitter unfinished, at 43 GB, where I stopped it. No violation up to there. It
-// is not new in rv-server-28: b55bad6e reaches as many states at each depth. Fix (not
-// tried): make it smaller, for example with one path. The other two frontier scenarios
-// pass, in up to 8 minutes and 6 GB each. (rv-client-83)
-// 2026-12-28 gemini: Trimmed bfs_frontier_disagreeing_parents_child_replace_two_paths by
-// setting fault_budget = 0 (fault_stop_hosts = []): keeps disagreeing parents, child
-// replace to unseen h3, both staggered paths (/a/x + /a/y), and timer_budget = 1, while
-// bfs_disagreeing_parents_child_replace_and_fault continues to cover stop h2 on the same
-// topology. Verified pass across both jitters at 2,228,078 unique / 7,328,621 total
-// states (~165s per jitter).
 #[test]
 #[ignore]
 fn bfs_frontier_disagreeing_parents_child_replace_two_paths() {

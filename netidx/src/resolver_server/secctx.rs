@@ -1,5 +1,5 @@
 use super::{
-    auth::{ANONYMOUS, PMap, UserDb, UserInfo},
+    auth::{ANONYMOUS, MAX_ASKING, PMap, UserDb, UserInfo},
     config::{self, Auth, Config, MemberServer},
 };
 use crate::{
@@ -12,12 +12,15 @@ use crate::{
     protocol::resolver::{PublisherId, Referral},
     tls,
 };
+use ahash::AHashMap;
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use cross_krb5::{K5Ctx, ServerCtx};
-use log::debug;
+use futures::stream::{self, StreamExt};
+use log::{debug, warn};
 use netidx_core::pack::Pack;
 use nohash::IntMap;
+use poolshark::local::LPooled;
 use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
@@ -86,30 +89,34 @@ impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
         Ok(())
     }
 
-    // CR gemini for claude: [bug/high] Store::resolve_and_sign checks publish permissions
-    // against SecCtxData's cached PublisherData::user, which is only refreshed when that
-    // publisher sends a write batch/heartbeat or succeeds at AuthWrite::Reuse. Two gaps
-    // follow: (1) WriteClient closes its socket after linger_interval (writer_ttl / 10,
-    // default 12s) and stays idle until hb_interval (writer_ttl / 2, default 60s), so
-    // SecCtx::flush_user_cache leaves an idle publisher's PublisherData::user stale for
-    // up to writer_ttl / 2 even after UserDb has already fetched the user's new groups
-    // (a_publisher_that_left_a_group_is_not_served missed this because its
-    // connected = false case explicitly called reuse() before resolving). (2) When
-    // SecCtx::current fails in client_loop_write (where act = true is already set before
-    // current() runs) or authorized() fails in write_client_reuse_*, PublisherData::user
-    // is never cleared or revoked, so an account removed from the id map keeps having its
-    // published paths resolved and signed with its old groups for up to 2 * writer_ttl.
-    // Fix: refresh or invalidate PublisherData::user on cache flush/expiry (or check
-    // UserDb freshness on resolve), move act = true after current() succeeds, and revoke
-    // PublisherData::user (distinct from ANONYMOUS so anonymous grants don't apply) when
-    // re-authorization fails. (rv-server-40)
-    /// `user` is who `id` is from now on. The groups of a publisher rarely change, so
-    /// the write lock, which stops every request, is only taken if they did.
-    async fn set_user(&self, id: &PublisherId, user: &Arc<UserInfo>) {
-        let stale = |d: &PublisherData<S>| !Arc::ptr_eq(&d.user, user);
-        let stale = self.data.read().await.data.get(id).is_some_and(stale);
-        if stale && let Some(d) = self.data.write().await.data.get_mut(id) {
-            d.user = user.clone()
+    /// Ask again who every publisher is. One that there is no answer for is left as it
+    /// is, and will be refused when it next says something.
+    async fn refresh_publishers(&self) {
+        let mut users: LPooled<AHashMap<ArcStr, (SocketAddr, Vec<PublisherId>)>> =
+            LPooled::take();
+        for (id, d) in self.data.read().await.data.iter() {
+            if let Some(user) = &d.user.user_info {
+                let (_, ids) = users
+                    .entry(user.name.clone())
+                    .or_insert_with(|| (user.resolver, vec![]));
+                ids.push(*id)
+            }
+        }
+        // taking the write lock stops every request, so do it once for many answers
+        let mut answers = stream::iter(users.drain())
+            .map(|(name, (resolver, ids))| async move {
+                (self.users.ifo(resolver, Some(&name)).await, name, ids)
+            })
+            .buffer_unordered(MAX_ASKING)
+            .ready_chunks(MAX_ASKING);
+        while let Some(answers) = answers.next().await {
+            let mut data = self.data.write().await;
+            for (user, name, ids) in answers {
+                match user {
+                    Ok(user) => ids.iter().for_each(|id| data.set_user(id, &user)),
+                    Err(e) => warn!("could not look up the publisher {name:?}: {e:#}"),
+                }
+            }
         }
     }
 }
@@ -140,6 +147,15 @@ impl<S: 'static + SecDataCommon> SecCtxData<S> {
 
     pub(super) fn insert(&mut self, id: PublisherId, auth: S, user: Arc<UserInfo>) {
         self.data.insert(id, PublisherData { auth, user });
+    }
+
+    /// `user` is who `id` is, unless something newer is known.
+    fn set_user(&mut self, id: &PublisherId, user: &Arc<UserInfo>) {
+        if let Some(d) = self.data.get_mut(id)
+            && d.user.asked < user.asked
+        {
+            d.user = user.clone()
+        }
     }
 
     fn publisher(&self, id: &PublisherId) -> (Option<u128>, &UserInfo) {
@@ -251,17 +267,21 @@ impl SecCtx {
         }
     }
 
-    /// Forget every cached identity → groups lookup.
-    ///
-    /// Called when the id-map daemon says its map has changed. Until then the
-    /// cache is only expired by its timeout, which means a group an
-    /// administrator has revoked keeps being honoured until the entry ages
-    /// out — the change having reached the daemon says nothing about the
-    /// resolver having noticed.
+    /// The id map has changed. Every answer it gave is forgotten at once. The future
+    /// asks again about the publishers, because what they published is only served while
+    /// they may publish it, and they may have nothing to say for a while.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn flush_user_cache(&self) {
+    pub(crate) fn id_map_changed(&self) -> impl Future<Output = ()> {
         if let Some(users) = self.users() {
             users.flush()
+        }
+        async move {
+            match self {
+                SecCtx::Anonymous => (),
+                SecCtx::Krb5(a) => a.refresh_publishers().await,
+                SecCtx::Local(a) => a.refresh_publishers().await,
+                SecCtx::Tls(a) => a.refresh_publishers().await,
+            }
         }
     }
 
@@ -327,12 +347,12 @@ impl SecCtx {
         }
     }
 
-    /// See [`AuthCtx::set_user`].
+    /// See [`SecCtxData::set_user`].
     pub(super) async fn set_user(&self, id: &PublisherId, user: &Arc<UserInfo>) {
         match self {
-            SecCtx::Krb5(a) => a.set_user(id, user).await,
-            SecCtx::Local(a) => a.set_user(id, user).await,
-            SecCtx::Tls(a) => a.set_user(id, user).await,
+            SecCtx::Krb5(a) => a.data.write().await.set_user(id, user),
+            SecCtx::Local(a) => a.data.write().await.set_user(id, user),
+            SecCtx::Tls(a) => a.data.write().await.set_user(id, user),
             SecCtx::Anonymous => (),
         }
     }
@@ -343,6 +363,34 @@ impl SecCtx {
             SecCtx::Local(a) => a.data.write().await.remove(id),
             SecCtx::Tls(a) => a.data.write().await.remove(id),
             SecCtx::Anonymous => (),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn an_older_answer_does_not_replace_a_newer_one() {
+        let id = PublisherId::new();
+        let mut data = SecCtxData {
+            pmap: PMap::default(),
+            root: Path::root(),
+            children: BTreeMap::new(),
+            data: HashMap::default(),
+        };
+        let asked = |secs| {
+            let mut user = UserInfo::clone(&ANONYMOUS);
+            user.asked += Duration::from_secs(secs);
+            Arc::new(user)
+        };
+        let users = [asked(0), asked(1), asked(2)];
+        data.insert(id, TlsSecData(0), users[0].clone());
+        for (says, is) in [(1, 1), (0, 1), (2, 2), (1, 2), (0, 2)] {
+            data.set_user(&id, &users[says]);
+            assert_eq!(data.publisher(&id).1, &*users[is], "after {says}");
         }
     }
 }

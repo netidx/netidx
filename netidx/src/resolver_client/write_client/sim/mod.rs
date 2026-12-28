@@ -171,7 +171,11 @@ impl Core {
                         finished,
                         remaining: r.remaining,
                         first_err: r.first_err.as_ref().map(clone_error),
-                        failed_pubs: clone_lpooled_vec(&r.failed_pubs),
+                        failed_pubs: r
+                            .failed_pubs
+                            .iter()
+                            .map(|(key, failed)| (key.clone(), failed.clone()))
+                            .collect(),
                         has_non_pub_err: r.has_non_pub_err,
                     },
                 )

@@ -24,6 +24,8 @@ use crate::{
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
 use cross_krb5::ClientCtx;
+#[cfg(unix)]
+use parking_lot::Mutex;
 use std::{
     iter,
     net::SocketAddr,
@@ -487,56 +489,148 @@ async fn a_revoked_group_is_revoked_for_who_is_connected() -> Result<()> {
     .await?
 }
 
-/// The same, but the id map says that it changed, long before an answer goes stale.
+/// An id map daemon that says who is in the group staff, and when that changes.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_revoked_group_is_revoked_once_the_id_map_says_so() -> Result<()> {
-    use crate::utils::id_map_control_socket;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-        net::UnixListener,
-    };
-    time::timeout(TO, async {
+struct IdMapDaemon {
+    dir: tempfile::TempDir,
+    says: Arc<Mutex<&'static str>>,
+    watchers: tokio::net::UnixListener,
+}
+
+#[cfg(unix)]
+impl IdMapDaemon {
+    const STAFF: &str = "uid=1(user) gid=1(user) groups=1(user),50(staff)";
+    const NOT_STAFF: &str = "uid=1(user) gid=1(user) groups=1(user)";
+    const BROKEN: &str = "";
+
+    fn new() -> Result<IdMapDaemon> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
         let dir = tempfile::tempdir()?;
         let sock = dir.path().join("sock");
         let questions = UnixListener::bind(&sock)?;
-        let watchers = UnixListener::bind(id_map_control_socket(&sock))?;
-        let staff = Arc::new(AtomicBool::new(true));
+        let watchers = UnixListener::bind(crate::utils::id_map_control_socket(&sock))?;
+        let says = Arc::new(Mutex::new(Self::STAFF));
         task::spawn({
-            let staff = staff.clone();
+            let says = says.clone();
             async move {
                 while let Ok((con, _)) = questions.accept().await {
                     let mut con = BufReader::new(con);
                     let _ = con.read_line(&mut String::new()).await;
-                    let staff = if staff.load(Relaxed) { ",50(staff)" } else { "" };
-                    let answer = format!("uid=1(user) gid=1(user) groups=1(user){staff}");
+                    let answer = *says.lock();
                     let _ = con.write_all(answer.as_bytes()).await;
                 }
             }
         });
-        let port = free_port();
+        Ok(IdMapDaemon { dir, says, watchers })
+    }
+
+    fn member(&self, port: u16) -> sfile::MemberServer {
+        let sock = self.dir.path().join("sock");
         let mut m = tls_member_id_map(port, ArcStr::from(sock.to_str().unwrap()));
         m.id_map_type = sfile::IdMapType::Socket;
         m.id_map_timeout = Some(3600);
-        let _server = start(for_staff(m)).await;
-        let (mut watcher, _) = watchers.accept().await?;
+        m
+    }
+
+    async fn change(
+        &self,
+        watcher: &mut tokio::net::UnixStream,
+        says: &'static str,
+    ) -> Result<()> {
+        *self.says.lock() = says;
+        Ok(tokio::io::AsyncWriteExt::write_all(watcher, b"changed\n").await?)
+    }
+}
+
+/// The same, but the id map says that it changed, long before an answer goes stale.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_group_is_revoked_once_the_id_map_says_so() -> Result<()> {
+    time::timeout(TO, async {
+        let map = IdMapDaemon::new()?;
+        let port = free_port();
+        let _server = start(for_staff(map.member(port))).await;
+        let (mut watcher, _) = map.watchers.accept().await?;
         let cfg = tls_client(&[port])?;
         let r = ResolverRead::new(cfg.clone(), TLS);
         let w = owned_writer(&cfg).await?;
         w.publish([p("/before")]).await?;
         assert!(r.resolve([p("/x")]).await?.1[0].is_ok());
-        staff.store(false, Relaxed);
-        watcher.write_all(b"1\n").await?;
+        map.change(&mut watcher, IdMapDaemon::NOT_STAFF).await?;
         while r.resolve([p("/x")]).await?.1[0].is_ok()
             || w.publish([p("/after")]).await.is_ok()
         {
             time::sleep(Duration::from_millis(100)).await
         }
-        staff.store(true, Relaxed);
-        watcher.write_all(b"2\n").await?;
+        map.change(&mut watcher, IdMapDaemon::STAFF).await?;
         while r.resolve([p("/x")]).await?.1[0].is_err() {
             time::sleep(Duration::from_millis(100)).await
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Its groups decide whether it is served, though it says nothing after they change.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_publisher_that_left_a_group_is_not_served() -> Result<()> {
+    time::timeout(TO, async {
+        let map = IdMapDaemon::new()?;
+        let port = free_port();
+        let mut server_cfg = for_staff(map.member(port));
+        let root = server_cfg.perms.0.get_mut("/").unwrap();
+        root.insert(literal!("user"), literal!("sl"));
+        let _server = start(server_cfg).await;
+        let (mut watcher, _) = map.watchers.accept().await?;
+        let cfg = tls_client(&[port])?;
+        let w = owned_writer(&cfg).await?;
+        w.publish([p("/x")]).await?;
+        drop(w);
+        let r = ResolverRead::new(cfg, TLS);
+        for (says, served) in [
+            (IdMapDaemon::NOT_STAFF, 0),
+            (IdMapDaemon::STAFF, 1),
+            (IdMapDaemon::NOT_STAFF, 0),
+            (IdMapDaemon::STAFF, 1),
+        ] {
+            map.change(&mut watcher, says).await?;
+            while publishers(&r, "/x").await.len() != served {
+                time::sleep(Duration::from_millis(50)).await
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// What a publisher has stays while the id map can't answer for it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_publisher_is_served_while_the_id_map_is_down() -> Result<()> {
+    time::timeout(TO, async {
+        let map = IdMapDaemon::new()?;
+        let port = free_port();
+        let mut server_cfg = for_staff(map.member(port));
+        // anonymous readers don't need the id map
+        let root = server_cfg.perms.0.get_mut("/").unwrap();
+        root.insert(literal!(""), literal!("sl"));
+        let _server = start(server_cfg).await;
+        let (mut watcher, _) = map.watchers.accept().await?;
+        let cfg = tls_client(&[port])?;
+        let w = owned_writer(&cfg).await?;
+        w.publish([p("/x")]).await?;
+        drop(w);
+        let r = ResolverRead::new(cfg, DesiredAuth::Anonymous);
+        map.change(&mut watcher, IdMapDaemon::BROKEN).await?;
+        time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(publishers(&r, "/x").await.len(), 1);
+        map.change(&mut watcher, IdMapDaemon::NOT_STAFF).await?;
+        while !publishers(&r, "/x").await.is_empty() {
+            time::sleep(Duration::from_millis(50)).await
         }
         Ok(())
     })

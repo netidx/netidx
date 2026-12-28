@@ -53,6 +53,8 @@
   - An entry for `/team/$[group]-x` applies to `/team/ops-x`. It used to do nothing, a
     deny included.
   - An entry for `/$[user]` or `/$[group]` works. It used to stop the server from starting.
+  - An entry with a single `\` right before a variable, such as `/users/AD\$[user]`, is
+    refused, so the server does not start. Write `/users/AD\\$[user]`.
   - **A `\` or `/` in a name is now escaped**, as `Path::escape` does, so that a name is
     always one part of the path. An entry for `/users/$[user]` applies to
     `/users/AD\\eric` for `AD\eric`, and no longer to `/users/AD\eric`, so such users have
@@ -100,7 +102,8 @@
   - A publisher that loses the right to publish a path, because its permissions or its
     groups change, is no longer given to subscribers who look the path up. The path is
     still listed. If the right comes back before the publisher is told that it was
-    refused, so does the path, at once.
+    refused, so does the path, at once. With the netidx id map a change of groups applies
+    within seconds, even to a publisher that has nothing to say.
   - A path that was refused is now published once it may be. The publisher asks again
     about some of its refused paths, a minute after a refusal by default and then less
     often, up to every 8 minutes, and about all of them once one is accepted. It used to

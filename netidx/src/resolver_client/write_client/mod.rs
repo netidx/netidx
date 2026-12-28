@@ -872,8 +872,28 @@ struct ClientReq {
     finished: GPooled<Vec<(usize, FromWrite)>>,
     remaining: usize,
     first_err: Option<Error>,
-    failed_pubs: LPooled<Vec<(usize, PubKey, u64)>>,
+    /// the index and sequence number of each failed publish of a key
+    failed_pubs: LPooled<AHashMap<PubKey, SmallVec<[(usize, u64); 1]>>>,
     has_non_pub_err: bool,
+}
+
+impl ClientReq {
+    /// `key` was accepted as it was at `seq`.
+    fn settle_failed(&mut self, key: &PubKey, seq: u64) {
+        let Some(failed) = self.failed_pubs.get_mut(key) else { return };
+        failed.retain(|&mut (idx, s)| {
+            if s <= seq {
+                self.finished.push((idx, FromWrite::Published))
+            }
+            s > seq
+        });
+        if failed.is_empty() {
+            self.failed_pubs.remove(key);
+        }
+        if self.failed_pubs.is_empty() && !self.has_non_pub_err {
+            self.first_err = None;
+        }
+    }
 }
 
 struct ClearReq {

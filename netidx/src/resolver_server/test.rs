@@ -463,8 +463,8 @@ mod review {
         assert_ne!(before.0, after.0, "{before:?} and {after:?}");
     }
 
-    fn user_db(timeout: i64, mapper: Mapper) -> UserDb {
-        UserDb::new(chrono::Duration::seconds(timeout), Duration::from_secs(1), mapper)
+    fn user_db(timeout: u64, mapper: Mapper) -> UserDb {
+        UserDb::new(Duration::from_secs(timeout), Duration::from_secs(1), mapper)
     }
 
     async fn pmap(entries: &[(&str, &str, &str)], user: &str) -> (PMap, Arc<UserInfo>) {
@@ -828,7 +828,7 @@ mod review {
     }
 
     #[tokio::test]
-    async fn a_template_for_the_wrong_entity_is_refused() {
+    async fn a_template_that_can_not_work_is_refused() {
         let db = user_db(60, Mapper::DoNotMap);
         for (path, who) in [
             ("/u/$[user]", "eric"),
@@ -839,6 +839,9 @@ mod review {
             ("/team/$[group]", "$[user]"),
             ("/team/$[group]/$[user]", "$[user]"),
             ("/team/$[group]/$[user]", "$[group]-$[user]"),
+            (r"/team/x\$[group]", "$[group]"),
+            (r"/team/$[group]/x\\\$[user]", "$[group]"),
+            (r"/u/\$[user]", "$[user]"),
         ] {
             let mut file = config::PMap::default();
             let entry = file.0.entry(ArcStr::from(path)).or_default();
@@ -885,6 +888,28 @@ mod review {
         assert!(!rows(eric));
         eric.user_info.as_mut().unwrap().primary_group = "".into();
         assert!(rows(eric));
+    }
+
+    /// A variable that isn't in the path need not have a name.
+    #[tokio::test]
+    async fn a_user_with_no_name_has_groups() {
+        let entries =
+            [("/team/$[group]", "$[group]", "l"), ("/u/$[user]", "$[user]", "l")];
+        let (map, user) = pmap(&entries, "").await;
+        let user = in_groups(&user, &["ops"]);
+        assert_eq!(map.permissions("/team/ops", &user), Permissions::LIST);
+        for path in ["/team", "/u", "/u/x"] {
+            assert_eq!(map.permissions(path, &user), Permissions::empty(), "{path}");
+        }
+    }
+
+    /// The escaped `\` before a variable stays one, whatever the name starts with.
+    #[tokio::test]
+    async fn a_variable_may_follow_an_escaped_backslash() {
+        for (name, path) in [("eric", r"/u/AD\\eric"), ("/eric", r"/u/AD\\\/eric")] {
+            let (map, user) = pmap(&[(r"/u/AD\\$[user]", "$[user]", "l")], name).await;
+            assert_eq!(map.permissions(path, &user), Permissions::LIST, "{path}");
+        }
     }
 
     /// A template is the entries that its names give when they replace the variables, and a
@@ -1212,9 +1237,9 @@ mod user_db {
             t
         }
 
-        fn db(&self, timeout: i64, ask_timeout: Duration) -> Arc<UserDb> {
+        fn db(&self, timeout: u64, ask_timeout: Duration) -> Arc<UserDb> {
             let sock = ArcStr::from(self.dir.path().join("sock").to_str().unwrap());
-            let timeout = chrono::Duration::seconds(timeout);
+            let timeout = Duration::from_secs(timeout);
             Arc::new(UserDb::new(timeout, ask_timeout, Mapper::Socket(sock)))
         }
     }
@@ -1334,7 +1359,7 @@ mod user_db {
         fs::write(&id, script).unwrap();
         fs::set_permissions(&id, fs::Permissions::from_mode(0o755)).unwrap();
         let id = Mapper::Command(ArcStr::from(id.to_str().unwrap()));
-        let db = UserDb::new(chrono::Duration::seconds(60), LONG, id);
+        let db = UserDb::new(Duration::from_secs(60), LONG, id);
         let answer = async {
             while !asked.exists() {
                 time::sleep(Duration::from_millis(10)).await
@@ -1352,7 +1377,7 @@ mod user_db {
             let r = Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output();
             r.unwrap().status.success()
         };
-        let timeout = chrono::Duration::seconds(60);
+        let timeout = Duration::from_secs(60);
         let sleep = Mapper::Command(arcstr::literal!("sleep"));
         let db = Arc::new(UserDb::new(timeout, Duration::from_secs(2), sleep));
         let asking = task::spawn({

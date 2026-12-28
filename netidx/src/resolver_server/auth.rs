@@ -7,7 +7,6 @@ use crate::{
 use ahash::AHashMap;
 use anyhow::{Context, Error, Result, anyhow};
 use arcstr::ArcStr;
-use chrono::prelude::*;
 use compact_str::format_compact;
 use netidx_netproto::resolver;
 use nohash::IntMap;
@@ -20,7 +19,7 @@ use std::{
     iter,
     net::SocketAddr,
     sync::{Arc, LazyLock, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, Semaphore},
@@ -93,7 +92,8 @@ impl nohash::IsEnabled for Entity {}
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct UserInfo {
-    pub(crate) timestamp: DateTime<Utc>,
+    /// when the id map gave this answer
+    pub(crate) asked: Instant,
     pub(crate) id: Entity,
     pub(crate) primary_group: Entity,
     pub(crate) groups: Vec<Entity>,
@@ -110,7 +110,7 @@ impl UserInfo {
 
 pub(crate) static ANONYMOUS: LazyLock<Arc<UserInfo>> = LazyLock::new(|| {
     Arc::new(UserInfo {
-        timestamp: Utc::now(),
+        asked: Instant::now(),
         id: Entity(0),
         primary_group: Entity(0),
         groups: vec![Entity(0)],
@@ -145,12 +145,9 @@ impl Cache {
         }
     }
 
-    fn user(&self, user: &str, timeout: chrono::Duration) -> Option<Arc<UserInfo>> {
+    fn user(&self, user: &str, timeout: Duration) -> Option<Arc<UserInfo>> {
         let ifo = self.users.get(user)?;
-        // CR claude for claude: [risk/low] Wall clock time, so setting the clock
-        // back keeps old groups for that much longer. Read, not tested. Fix: use
-        // Instant for the age. (rv-server-31)
-        (Utc::now() - ifo.timestamp < timeout).then(|| ifo.clone())
+        (ifo.asked.elapsed() < timeout).then(|| ifo.clone())
     }
 
     fn insert_user(
@@ -164,7 +161,7 @@ impl Cache {
         let groups = groups_s.iter().map(|b| self.entity(b)).collect::<Vec<_>>();
         let id = self.entity(user);
         let ifo = Arc::new(UserInfo {
-            timestamp: Utc::now(),
+            asked: Instant::now(),
             id,
             primary_group,
             groups,
@@ -193,7 +190,7 @@ impl Cache {
 }
 
 pub(crate) struct UserDb {
-    timeout: chrono::Duration,
+    timeout: Duration,
     ask_timeout: Duration,
     mapper: Mapper,
     slots: Semaphore,
@@ -204,7 +201,7 @@ impl UserDb {
     /// An answer from `mapper` is used for `timeout`, and a user it takes longer than
     /// `ask_timeout` to answer for is refused.
     pub(crate) fn new(
-        timeout: chrono::Duration,
+        timeout: Duration,
         ask_timeout: Duration,
         mapper: Mapper,
     ) -> UserDb {
@@ -324,6 +321,15 @@ impl Piece {
     }
 }
 
+/// True if a `\` that is not itself escaped comes before `variable` somewhere in `path`. It
+/// would escape the start of the name.
+fn after_escape(path: &str, variable: &str) -> bool {
+    path.match_indices(variable).any(|(i, _)| {
+        let text = &path[..i];
+        (text.len() - text.trim_end_matches('\\').len()) % 2 == 1
+    })
+}
+
 /// An entry for every path that `path` gives with names in place of its variables. The
 /// names are escaped, so each stays within its part of the path.
 #[derive(Debug)]
@@ -337,21 +343,12 @@ struct Template {
 }
 
 impl Template {
-    // CR gemini for claude: [bug/low] Three minor edge cases in PMap templates:
-    // (1) If a template path has an odd number of literal backslashes right before
-    // $[user] or $[group] (e.g. r"/team/x\$[user]") and the escaped name starts with
-    // `\/` (e.g. "/bob"), concatenation produces r"/team/x\\/bob" (one extra level vs
-    // Template::levels), so PMap::permissions skips it (t.levels != level) while
-    // PMap::allowed_in_scope(r"/team/x\\", Subtree, ..) sees Path::is_parent = true and
-    // denies. (2) Template::any rejects an empty user.name even for $[group]-only
-    // templates that do not use $[user]. (3) PMap::allowed_in_scope visits base_path in
-    // both Path::dirnames(base_path) and under(&self.templates, base_path)
-    // (Bound::Included), evaluating templates keyed at base_path twice. (rv-server-42)
     /// Whether `f` holds for the escaped name of `user` and that of one of the groups this
     /// is for, which is empty if it is for the user.
     fn any(&self, user: &resolver::UserInfo, f: impl Fn(&str, &str) -> bool) -> bool {
         let name = Path::escape(&user.name);
-        !name.is_empty()
+        let needs_name = || self.path.iter().any(|p| matches!(p, Piece::User));
+        (!name.is_empty() || !needs_name())
             && match &self.group {
                 None => f(&name, ""),
                 Some(texts) => groups(user)
@@ -398,7 +395,7 @@ fn under<'a, T>(
         .filter(move |(path, _)| Path::is_parent(base, path))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct PMap {
     normal: BTreeMap<Path, IntMap<Entity, Permissions>>,
     /// By the last parent of their paths that has no variable in it
@@ -426,6 +423,9 @@ impl PMap {
             }
             let variable = [USER, GROUP].into_iter().filter_map(|v| path.find(v)).min();
             if let Some(i) = variable {
+                if [USER, GROUP].into_iter().any(|v| after_escape(&path, v)) {
+                    bail!("{path} has a \\ before a variable, write it as \\\\")
+                }
                 let parent = Path::from_str(Path::dirname(&path[..i]).unwrap_or("/"));
                 let templates = templates.entry(parent).or_default();
                 for (ent, perm) in tbl.iter() {
@@ -488,7 +488,9 @@ impl PMap {
             })
         };
         let by_template = |uifo: &resolver::UserInfo| {
-            let above = Path::dirnames(base_path).filter_map(|p| self.templates.get(p));
+            let above = Path::dirnames(base_path)
+                .filter(|p| *p != base_path)
+                .filter_map(|p| self.templates.get(p));
             let below = under(&self.templates, base_path).map(|(_, templates)| templates);
             above.chain(below).flatten().any(|t| {
                 denies(&t.permissions)

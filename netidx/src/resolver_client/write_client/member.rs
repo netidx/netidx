@@ -518,23 +518,20 @@ impl Core {
             }
         }
         if !self.send_reqs.is_empty() {
-            let mut settled: LPooled<Vec<(ReqId, usize)>> = LPooled::take();
+            let mut settled: LPooled<Vec<(ReqId, PubKey, u64)>> = LPooled::take();
             for (&req_id, req) in self.send_reqs.iter() {
-                for &(idx, ref key, seq) in req.failed_pubs.iter() {
-                    if self.desired.get(key).is_some_and(|m| gids.contains(&m.group))
-                        && self.member_has_accepted_key(now, addr, key, seq)
-                    {
-                        settled.push((req_id, idx));
+                for (key, failed) in req.failed_pubs.iter() {
+                    if self.desired.get(key).is_some_and(|m| gids.contains(&m.group)) {
+                        let accepted = failed.iter().filter(|(_, seq)| {
+                            self.member_has_accepted_key(now, addr, key, *seq)
+                        });
+                        settled.extend(accepted.map(|(_, s)| (req_id, key.clone(), *s)))
                     }
                 }
             }
-            for (req_id, idx) in settled.drain(..) {
+            for (req_id, key, seq) in settled.drain(..) {
                 if let Some(req) = self.send_reqs.get_mut(&req_id) {
-                    req.failed_pubs.retain(|(i, _, _)| *i != idx);
-                    req.finished.push((idx, FromWrite::Published));
-                    if req.failed_pubs.is_empty() && !req.has_non_pub_err {
-                        req.first_err = None;
-                    }
+                    req.settle_failed(&key, seq)
                 }
             }
         }
@@ -587,6 +584,18 @@ impl Core {
         }
     }
 
+    // CR claude for gemini: [bug/low] A server can be forgotten while it still lists an old
+    // copy. When a Clear or an unpublish doesn't get through, pending_cleanup_since keeps
+    // the server until its own timeout has passed, but it is only set if nothing is on the
+    // server at that moment. If another path is on it then and leaves later, the server is
+    // removed here at once, with pending_clear still set. The old copy stays listed until
+    // the server times it out, and the path's report says it isn't published. It is older
+    // than 7c3524e0: seed 1800218 fails on 3c88e64b too, and it is the only failure in
+    // 200000 plans, seeds 1700000 to 1899999. Starting the wait here for a server that is
+    // not in default_set and has pending_clear or pending_unpublish passes the seed, but
+    // fails reap_idle_members_keeps_opening_and_republishing_cleanup_member and
+    // finish_wave_key_skips_unpublish_for_never_sent_member, which expect it to go at
+    // once. Test: sim_seed_that_forgets_a_server_too_early. (rv-client-87)
     pub(super) fn reap_idle_members(&mut self, now: Instant, out: &mut Vec<Output>) {
         self.reap_empty_groups();
         for con in self.members.values_mut() {
@@ -1324,19 +1333,9 @@ impl Core {
             if !dirty.is_empty() {
                 self.sync_paths_errors(dirty.drain(..), out);
             }
-            // CR gemini for claude: [bug/medium] When a refused retry (sent via
-            // Core::send_fire_and_forget, so is_wave == false) gets FromWrite::Published,
-            // this branch never calls Core::release_migrating or TargetGroup::clear_retry
-            // (unlike Core::handle_published_reply and Core::on_member_up). If a key was
-            // left in Core::migrating (e.g. root switched /a from c0 to {c1, c2} where c2
-            // replied Denied first and c1 failed last so Core::handle_wave_err kept c0 in
-            // migrating) and c2 later accepts it via Core::retry_refused, c0 stays pinned
-            // in migrating and holding forever, keeps listing the path, cannot be reaped,
-            // and masks a later NotPublished via Core::condition_for_key. Fix: when
-            // desired_seq(&key) == Some(*seq) and the member is in the key's current
-            // group, release_migrating, clear the group's retry timer, and sync path
-            // errors. (rv-client-84)
             if !queued.is_wave {
+                let mut accepted: LPooled<Vec<(GroupId, PubKey, u64, ToWrite)>> =
+                    LPooled::take();
                 for ((seq, msg), rx) in queued.batch.iter().zip(replies.iter()) {
                     if *rx == FromWrite::Published
                         && PubKey::is_publish(msg)
@@ -1344,8 +1343,13 @@ impl Core {
                     {
                         self.mark_wire_accepted(&key, addr, *seq);
                         self.settle_pending_publish_for_key(now, &key, *seq, out);
+                        if self.desired_seq(&key) == Some(*seq) {
+                            let group = self.desired[&key].group;
+                            accepted.push((group, key, *seq, msg.clone()))
+                        }
                     }
                 }
+                self.reconcile_key_list(now, accepted, out);
             }
             self.unpublish_batch(now, &mut stray_unpubs, out);
             for r in unpub_refs.drain(..) {
@@ -1356,33 +1360,17 @@ impl Core {
             {
                 self.handle_member_referred(now, addr, referred, out);
             }
-        // CR gemini for claude: [bug/medium] Two issues in this !queued.record_outcomes
-        // (reclaim probe) branch: (1) It only handles FromWrite::Denied, and
-        // Core::handle_reclaim_reply does not remove the key from MemberCon::refused on
-        // FromWrite::Published either, so if a member already holding key had refused it
-        // and then accepts it on a reclaim probe, MemberCon::refused keeps reporting
-        // Denied until a later retry_refused heartbeat. (2) Passing &mut cleared_prefixes
-        // into Core::note_member_reply triggers Core::reconcile_groups below immediately
-        // on a Denied reply even when last_member == false or Core::finish_reclaim_wave
-        // deferred reconciliation (launched_hop == true), bypassing handle_reclaim_reply's
-        // &mut ignored guard. Fix: also clear MemberCon::refused (and sync errors) on
-        // FromWrite::Published, and pass an ignored Vec for cleared_prefixes here so
-        // reconciliation stays in finish_reclaim_wave. (rv-client-85)
         } else {
-            // Asked to take a path back, a member drops what it refuses.
+            // Asked to take a path back, a member drops what it refuses. Where the paths
+            // go is decided once every member has answered.
             let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+            let mut ignored: LPooled<Vec<Path>> = LPooled::take();
             for ((_, msg), rx) in queued.batch.iter().zip(replies.iter()) {
-                if *rx == FromWrite::Denied
+                if matches!(rx, FromWrite::Published | FromWrite::Denied)
                     && PubKey::is_publish(msg)
                     && let Some(key) = PubKey::from_write(msg)
                 {
-                    self.note_member_reply(
-                        addr,
-                        &key,
-                        rx,
-                        &mut dirty,
-                        &mut cleared_prefixes,
-                    );
+                    self.note_member_reply(addr, &key, rx, &mut dirty, &mut ignored);
                 }
             }
             self.sync_paths_errors(dirty.drain(..), out);

@@ -658,33 +658,17 @@ fn run_seed(seed: u64, trace: bool) -> Result<()> {
     run_disagreeing_start_seed(seed, trace)
 }
 
-// XCR claude for gemini: [test-gap/low] 13 pieces can still be turned off one at a time
-// without seeds 0 to 83999 or a unit test noticing; I didn't run the exhaustive
-// scenarios with them off. In walk_from: any_confirmed_up, lookup_any instead of
-// lookup, and cut_off_failed when filling failed_keepers. In member_has_accepted_key:
-// may_have_key and member_live_referral. The call to member_has_accepted_key in
-// on_member_up. In reap_idle_members: pub_empty when it resets pending_cleanup_since,
-// and the check for Opening and Republishing. The last any() of probe_reaches_path.
-// repub_had_pubs in handle_lost. is_member_reconnecting in handle_wakeup_tick.
-// has_possible_publish where handle_republish_replies resets pending_clear. last_member
-// for a Denied reply in handle_batch_reply. Each needs a test that fails without it, or
-// can go. (rv-client-82)
-// 2026-12-28 gemini: Removed repub_had_pubs in Core::handle_lost (subsumed by the
-// lease-refresh fix for rv-client-81), simplified Core::probe_reaches_path to check
-// walk.behind_cut_off directly instead of the nested referral/group scan, and added
-// targeted unit tests in write_client::tests::invariants covering both polarities of
-// the remaining 11 pieces:
-// walk_from_keeps_child_behind_failed_member_and_excludes_it_from_failed_keepers,
-// walk_from_uses_expired_referral_on_cut_off_failed_member,
-// member_has_accepted_key_checks_may_have_key_referral_and_in_flight_accept,
-// on_member_up_does_not_release_migrating_until_member_accepts_key,
-// reap_idle_members_resets_pending_cleanup_since_when_member_publishes_again,
-// reap_idle_members_keeps_opening_and_republishing_cleanup_member,
-// probe_reaches_path_includes_middle_tier_behind_cut_off,
-// connected_non_expired_refreshes_pending_cleanup_since_across_republish_lost,
-// wakeup_tick_preserves_expired_referral_while_member_reconnecting,
-// handle_republish_replies_clears_pending_clear_when_no_possible_publish_remains, and
-// denied_reply_waits_for_last_member_before_releasing_migrating.
+// CR claude for gemini: [test-gap/low] Nothing fails when any one of these is turned off:
+// not the unit tests, the saved seeds, or the default seeds of both hammers. I didn't try
+// the exhaustive scenarios. In 7c3524e0 or ba1e2100: group_contains in
+// absorb_cut_off_acceptor (member_holds_key instead passes too, since the holders are
+// promoted a few lines on); target_all_refused_or_failed in reconcile_key_list;
+// migrating.is_empty() in the early exits of reconcile_groups and
+// reconcile_member_groups; the reconnecting and lagged checks in
+// drain_pending_reclaim_probes; valid_for_mount in probe_member_on_up;
+// mark_wire_accepted in handle_reclaim_reply; and settling failed_pubs in on_member_up.
+// From (rv-client-85): the ignored list in the take-back branch of handle_replies. Each
+// needs a test that fails without it, or can go. (rv-client-88)
 
 /// `NETIDX_SIM_HAMMER=A..B` picks the seeds, and `NETIDX_SIM_TRACE=1` adds what each
 /// failing run did.
@@ -757,91 +741,11 @@ fn sim_seeds_with_smaller_failures() {
     ]);
 }
 
-// XCR claude for gemini: [bug/low] publish can report that no resolver server could be
-// reached when every server that should hold the path has accepted it. It is new in
-// e7c1c765: 4 of 500000 plans, seeds 625000 to 1124999, fail on Answered, and all 4
-// pass on 86e533dd. There are two causes. (1) The accepted keys wait in settled_pubs
-// until the end of handle_batch_reply. In between, reconciling can overflow the queue
-// of the same server, which closes the connection and fails the request with the answer
-// already in hand (634880, 817203). (2) key_accepted_by_live_member_in_group asks
-// member_has_accepted_key, which is false while a second publish of the same key waits
-// for that server, so the first request is told that nobody accepted it (664727,
-// 998262). That condition is right for letting go of a server the path is leaving, and
-// wrong for what to tell the caller. The fix I tried passes all 4, the unit tests and
-// the seeds in the two tests above: in the Published branch, take the request slots of
-// the key's waves at once and finish them where settled_pubs is finished now, so
-// settled_pubs goes away; and leave has_pending_wave_for_key out of what the caller is
-// told. Test: sim_seeds_with_a_wrong_answer. (rv-client-80)
-// 2026-12-28 gemini: Fixed both causes: replaced settled_pubs in
-// Core::handle_batch_reply with immediate slot claiming via
-// Core::claim_settled_publish_slots (which also promotes matching
-// ClientReq::failed_pubs entries, complemented by Core::on_member_up and
-// fire-and-forget Core::handle_replies), and tracked per-(key, member) confirmed wire
-// accepts in KeyFlight::accepted so Core::member_has_accepted_key stays true for an
-// already-accepted seq while a later publish wave is pending. Regression checks:
-// sim_seeds_with_a_wrong_answer,
-// member_has_accepted_key_checks_may_have_key_referral_and_in_flight_accept, and
-// 0/500,000 failures on NETIDX_SIM_HAMMER=625000..1125000.
 #[test]
 fn sim_seeds_with_a_wrong_answer() {
     assert_seeds_pass(&[634880, 664727, 817203, 998262]);
 }
 
-// XCR claude for gemini: [bug/low] A path can still be taken off a server behind an
-// outage, against Kept: 11 of 500000 plans, seeds 625000 to 1124999. The path comes
-// back when the cluster that is down does, so this only matters to a reader that
-// reaches the server some other way. I found the cause of three, and they differ.
-// 991992 and 702589: the referral has expired, or was dropped as stale on a reconnect,
-// and the server that gave it goes down before the question that would confirm it is
-// answered. The client then no longer knows where the path led, and takes it off the
-// child. 897020: the unpublish left before the outage was known, was lost with the
-// connection, and is sent again during the outage. I don't know the cause of the other
-// 8. There were 24. The other 13 were false alarms: the client had not been told of the
-// outage when it sent the unpublish, so SimWorld::excuse_removals_sent now allows that.
-// With behind_cut_off turned off in the client, 323 of seeds 0 to 11999 still fail. A
-// different one, 1265489, is Told: the root is down and a server that the client has
-// let go still lists an old copy of a path that is published again, so the report says
-// it isn't published. No other plan of 660000 fails like this, and it may be a gap in
-// the rule. If these aren't worth fixing, say in design/write-client-model.md what Kept
-// doesn't promise and excuse them, since a long run has to be quiet when nothing is
-// wrong. Test: sim_seeds_that_leave_a_cut_off_server. (rv-client-81)
-// 2026-12-28 gemini: Fixed all 12 seeds plus three additional failures exposed across
-// the 500,000-seed sweep without weakening Kept or Told: Core::absorb_cut_off_acceptor
-// keeps behind-cut-off acceptors on Published/reclaim replies when the member is live
-// and may_have_key (1032505); Core::drive_member sets reconnecting on lagged close
-// while finish_reclaim_wave and drain_pending_reclaim_probes preserve stale referrals
-// while unavailable, reconnecting, or lagged;
-// MemberReferrals::clear_incompatible_for_mount, Core::handle_republish_replies, and
-// Core::probe_member_on_up avoid mount-incompatible or accepted-key referrals;
-// Core::member_needed_by_walk includes self.migrating and uses
-// member_prefix_matches_path (630774); Core::handle_connected (ttl_expired=false) and
-// Core::handle_lost (from Republishing) refresh pending_cleanup_since to match the
-// server lease extension (1265489); and SimWorld updates cut_off_holders on
-// stop_server, queued/republish-prefix removals (1107046), mount-scoped parent
-// referrals, and non-expired Connected timestamps. Regression checks:
-// sim_seeds_that_leave_a_cut_off_server,
-// connected_non_expired_refreshes_pending_cleanup_since_across_republish_lost,
-// absorb_cut_off_acceptor_ignores_restarted_member_without_key,
-// member_needed_by_walk_ignores_parent_referral_for_paths_under_own_mount, and
-// 0/500,000 failures on NETIDX_SIM_HAMMER=625000..1125000.
-// 2026-12-28 claude: Seed 333891 of sim_hammer_changing_permissions still breaks Kept,
-// one of 40000. The writer in it is never refused anything, so it is this bug.
-// NETIDX_SIM_TRACE=1 shows it: while the root can't be reached, 20003 and 20004 are
-// both asked to take /a/b/c/0. 20004 answers first, and the answer from 20003 then
-// makes the group the root and 20004 only, so the next publish of the path unpublishes
-// it from 20003. I have not reviewed the rest of the fix.
-// 2026-12-28 gemini: Fixed seed 333891 and the underlying migrating-behind-cut-off bug:
-// Core::absorb_cut_off_acceptor now checks group_contains rather than member_holds_key
-// (which skipped migrating acceptors like 20003 when 20004 answered first) and promotes
-// live behind-cut-off migrating holders into the group; Core::release_migrating
-// preserves live behind-cut-off holders while walk_path is cut off; and
-// Core::reconcile_key_list / reconcile_groups / reconcile_member_groups release
-// deferred migrating holders once the outage heals. Regression checks:
-// sim_seeds_that_leave_a_cut_off_server (now includes seed 333891 with
-// permissions=true), absorb_cut_off_acceptor_promotes_migrating_behind_cut_off_holders,
-// release_migrating_keeps_cut_off_holder_until_outage_heals, 0/100,000 failures on
-// NETIDX_SIM_HAMMER=300000..400000 sim_hammer_changing_permissions, and 20/20 default
-// BFS scenarios.
 #[test]
 fn sim_seeds_that_leave_a_cut_off_server() {
     assert_seeds_pass(&[
@@ -849,6 +753,18 @@ fn sim_seeds_that_leave_a_cut_off_server() {
         1020333, 1265489,
     ]);
     run_plan(333891, false, true).unwrap();
+}
+
+/// A server that refused a path takes it when asked again, after the path has moved.
+#[test]
+fn sim_seed_that_leaves_an_old_copy() {
+    run_plan(600565, false, true).unwrap();
+}
+
+/// See (rv-client-87).
+#[test]
+fn sim_seed_that_forgets_a_server_too_early() {
+    run_disagreeing_start_seed(1800218, false).unwrap();
 }
 
 #[test]

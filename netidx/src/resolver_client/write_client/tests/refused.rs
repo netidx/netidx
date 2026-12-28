@@ -158,3 +158,121 @@ fn a_lost_answer_does_not_stop_the_asking() {
     t.heartbeat();
     assert!(t.refused().is_empty());
 }
+
+/// One of the servers a path moved to refused it, and the other has yet to answer, so the
+/// server it was on kept it.
+#[test]
+fn a_path_leaves_its_old_server_once_a_refusal_is_taken_back() {
+    let (root, old, slow, refuses) = (addr(1), addr(2), addr(3), addr(4));
+    let mut h = CoreHarness::new(&[root]);
+    h.core_mut().clear_all_state();
+    h.bring_up(root, false, vec![]);
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    let msg = ToWrite::Publish(key.path.clone());
+    h.publish("/a/x", &[slow, refuses]);
+    h.run(|core, now, out| {
+        for a in [old, slow, refuses] {
+            core.ensure_member(now, a, false, out);
+        }
+    });
+    h.refer(root, "/a", refuses);
+    let to = MemberSet::from_slice(&[slow, refuses]);
+    let core = h.core_mut();
+    let ttl = Some(Instant::now() + Duration::from_secs(3600));
+    core.members.get_mut(&root).unwrap().referred.insert(Path::from("/a"), to, ttl);
+    let mut holders: LPooled<Vec<SocketAddr>> = LPooled::take();
+    holders.push(old);
+    core.migrating.insert(key.clone(), holders);
+    core.members.get_mut(&old).unwrap().holding.insert(key.clone(), (1, msg));
+    h.bring_up(old, false, vec![]);
+    h.bring_up(refuses, false, vec![(key.clone(), 1, FromWrite::Denied)]);
+    assert!(h.core().members[&refuses].refused.contains_key(&key));
+    assert!(h.core().migrating.contains_key(&key));
+
+    let mut t = Refusing { h, allows: |_: &Path| true, asked: vec![] };
+    t.h.outputs.clear();
+    t.h.now = t.h.core().members[&refuses].heartbeat_at;
+    t.h.step(Input::Tick);
+    t.answer();
+    let core = t.h.core();
+    assert!(!core.members[&refuses].refused.contains_key(&key));
+    assert!(!core.migrating.contains_key(&key), "{old} still has it");
+}
+
+/// Asked to take back one path, a server takes the one that it refused.
+#[test]
+fn a_path_that_is_taken_back_is_no_longer_refused() {
+    for reply in [FromWrite::Published, FromWrite::Denied] {
+        let mut t = Refusing::new(1, |_| true);
+        let refused = t.refused().keys().next().unwrap().clone();
+        t.h.core_mut()
+            .members
+            .get_mut(&addr(1))
+            .unwrap()
+            .referred
+            .insert_stale_if_absent(Path::from("/r"), MemberSet::from_slice(&[addr(2)]));
+        let group = t.h.core().default_group;
+        t.h.events.clear();
+        t.h.run(|core, now, out| {
+            let (at, by) = (Path::from("/r"), Some(addr(1)));
+            assert!(core.launch_reclaim_probe(now, group, at, Target::Default, by, out))
+        });
+        let asked = t.h.outputs.drain(..).find_map(|out| match out {
+            Output::Send { con, op, .. } => Some((con, op)),
+            _ => None,
+        });
+        let (con, op) = asked.unwrap();
+        let mut replies = RAWFROMWRITEPOOL.take();
+        let accepted = reply == FromWrite::Published;
+        replies.push(reply);
+        t.h.step(Input::Replies { con, op, replies });
+        assert_eq!(t.refused().is_empty(), accepted);
+        let told = t.h.events.iter().any(|e| e.path == refused.path);
+        assert_eq!(told, accepted, "{:?}", t.h.events);
+    }
+}
+
+/// A server that has too much to do is connected to again, and told everything then.
+#[test]
+fn a_server_that_lags_is_not_asked_about_the_rest() {
+    let mut t = Refusing::new(3 * EVENT_CHUNK, |_| true);
+    t.h.now = t.h.core().members[&addr(1)].heartbeat_at;
+    t.h.step(Input::Tick);
+    let (con, op, batch) = loop {
+        match t.h.outputs.remove(0) {
+            Output::Send { con, op, batch } => break (con, op, batch),
+            Output::Open { con, .. } => t.h.step(Input::Connected {
+                con,
+                ttl: TTL,
+                ttl_expired: false,
+                mount: None,
+            }),
+            _ => (),
+        }
+    };
+    t.h.core_mut().max_queue = 1;
+    let new = GPooled::orphan(vec![ToWrite::Publish(Path::from("/new"))]);
+    t.h.step(Input::Send { req: ReqId::new(), batch: new });
+    assert_eq!(t.h.core().members[&addr(1)].queued.len(), 1);
+    let mut replies = RAWFROMWRITEPOOL.take();
+    replies.extend(batch.iter().map(|_| FromWrite::Published));
+    t.h.step(Input::Replies { con, op, replies });
+    let con = &t.h.core().members[&addr(1)];
+    assert!(matches!(con.state, ConnState::Opening(_)), "{:?}", con.state);
+    assert!(con.queued.is_empty(), "{} batches queued", con.queued.len());
+}
+
+/// No server ever accepts a relative path.
+#[test]
+fn a_path_that_is_not_valid_is_not_asked_about_again() {
+    let mut t = Refusing::new(2, |_| true);
+    let con = t.h.core_mut().members.get_mut(&addr(1)).unwrap();
+    con.refused[0] = PublishError::InvalidPath;
+    let never = con.refused.get_index(0).unwrap().0.path.clone();
+    for _ in 0..40 {
+        for asked in t.heartbeat() {
+            assert!(!asked.contains(&never))
+        }
+    }
+    assert_eq!(t.refused().len(), 1);
+}

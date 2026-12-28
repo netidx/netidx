@@ -434,7 +434,10 @@ impl Core {
                         req.first_err = Some(err);
                     }
                     match pub_info {
-                        Some((key, seq)) => req.failed_pubs.push((idx, key.clone(), seq)),
+                        Some((key, seq)) => {
+                            let failed = req.failed_pubs.entry(key.clone());
+                            failed.or_default().push((idx, seq))
+                        }
                         None => req.has_non_pub_err = true,
                     }
                     req.remaining -= 1;
@@ -473,13 +476,14 @@ impl Core {
         if req.first_err.is_some()
             && !req.has_non_pub_err
             && !req.failed_pubs.is_empty()
-            && req
-                .failed_pubs
-                .iter()
-                .all(|(_, key, seq)| self.key_accepted_by_live_member(now, key, *seq))
+            && req.failed_pubs.iter().all(|(key, failed)| {
+                failed
+                    .iter()
+                    .all(|(_, seq)| self.key_accepted_by_live_member(now, key, *seq))
+            })
         {
             req.first_err = None;
-            for (idx, _, _) in req.failed_pubs.drain(..) {
+            for (idx, _) in req.failed_pubs.drain().flat_map(|(_, failed)| failed) {
                 req.finished.push((idx, FromWrite::Published));
             }
         }
@@ -698,19 +702,7 @@ impl Core {
             return;
         }
         for req in self.send_reqs.values_mut() {
-            if !req.failed_pubs.is_empty() {
-                req.failed_pubs.retain(|(idx, k, s)| {
-                    if k == key && *s <= seq {
-                        req.finished.push((*idx, FromWrite::Published));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if req.failed_pubs.is_empty() && !req.has_non_pub_err {
-                    req.first_err = None;
-                }
-            }
+            req.settle_failed(key, seq)
         }
         if self.waves.is_empty() {
             return;
