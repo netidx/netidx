@@ -3357,10 +3357,16 @@ fn bfs_frontier_rolling_remove_child_root2() {
     });
 }
 
+// CR claude for gemini: [test-gap/low] This scenario has outgrown its budget, so nobody
+// runs it to the end. It was 4.20M unique states per jitter. Now it is past 6.56M with
+// the first jitter unfinished, at 43 GB, where I stopped it. No violation up to there. It
+// is not new in rv-server-28: b55bad6e reaches as many states at each depth. Fix (not
+// tried): make it smaller, for example with one path. The other two frontier scenarios
+// pass, in up to 8 minutes and 6 GB each. (rv-client-83)
 #[test]
 #[ignore]
 fn bfs_frontier_disagreeing_parents_child_replace_two_paths() {
-    // ~4.20M unique / 14.54M total per jitter (~186s release).
+    // More than 6.56M unique / 20.66M total per jitter, and more than 43 GB.
     run_bfs_both_jitters("frontier_disagreeing_child_replace_2p", |jitter| BfsScenario {
         servers: vec![
             ServerSpec {
