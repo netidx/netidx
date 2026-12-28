@@ -10,7 +10,8 @@
   - Many heartbeats sent at once stopped all publishing until a restart.
   - While the id map was asked about one user every other request waited, for as
     long as it took. Now only that user waits, and is refused if there is no
-    answer within `hello_timeout`.
+    answer within `hello_timeout`. A user who is already known no longer waits for the
+    questions about others.
   - A group name with parentheses, which Active Directory allows, stopped its
     members from logging in. With local authentication, 32 attempts stopped
     everybody on that machine.
@@ -34,6 +35,10 @@
     an exception to such a deny has to be written differently.
   - On a server in another language, users lost every group but their primary one,
     because `id` translates its output. The id map command now runs with `LC_ALL=C`.
+  - `$[group]` entries did not apply to a user's primary group if the id map did not list
+    it with the others. They do now, and so do the ones that grant. With an id map type
+    of `DoNotMap` the primary group is the user's own name, so an entry for
+    `/team/$[group]` also applies to `/team/eric` for `eric`.
 
 - Fixed: what the id map says about a user could be misread. **If you use your own id
   map, check that it prints what `id` does**, since a user whose answer isn't clear is

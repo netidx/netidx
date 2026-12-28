@@ -639,6 +639,28 @@ mod review {
         }
     }
 
+    #[tokio::test]
+    async fn a_group_entry_applies_to_the_primary_group() {
+        let perms = [
+            ("/team", "eric", "sl"),
+            ("/team/$[group]", "$[group]", "!l"),
+            ("/play/$[group]", "$[group]", "l"),
+        ];
+        let (map, eric) = pmap(&perms, "eric").await;
+        let mut eric = in_groups(&eric, &["dev"]);
+        eric.user_info.as_mut().unwrap().primary_group = "ops".into();
+        let lists = |path: &str| map.allowed(path, Permissions::LIST, &eric);
+        assert!(lists("/team/other") && !lists("/team/dev") && !lists("/team/ops"));
+        assert!(!lists("/play/other") && lists("/play/dev") && lists("/play/ops"));
+        let eric = &mut in_groups(&eric, &[]);
+        let rows = |user: &UserInfo| {
+            map.allowed_in_scope("/team", &Scope::Finite(2), Permissions::LIST, user)
+        };
+        assert!(!rows(eric));
+        eric.user_info.as_mut().unwrap().primary_group = "".into();
+        assert!(rows(eric));
+    }
+
     /// A glob is answered only if every path in its scope may be listed.
     #[tokio::test]
     async fn a_scope_is_allowed_when_every_path_in_it_is() {
@@ -839,7 +861,7 @@ mod review {
 
 #[cfg(unix)]
 mod user_db {
-    use super::super::auth::{UserDb, UserInfo};
+    use super::super::auth::{MAX_ASKING, UserDb, UserInfo};
     use crate::os::Mapper;
     use anyhow::Result;
     use arcstr::ArcStr;
@@ -862,7 +884,7 @@ mod user_db {
     }
 
     /// An id map that puts everyone in the group it is told to, and never answers for
-    /// `stuck`.
+    /// a name that starts with `stuck`.
     struct IdMap {
         dir: TempDir,
         said: Arc<Mutex<Said>>,
@@ -887,7 +909,7 @@ mod user_db {
                             said.asked.push(user.into());
                             (said.group, said.delay, said.broken)
                         };
-                        if user == "stuck" {
+                        if user.starts_with("stuck") {
                             std::future::pending::<()>().await
                         }
                         time::sleep(delay).await;
@@ -949,6 +971,31 @@ mod user_db {
         assert!(!stuck.is_finished(), "eric waited {:?}", start.elapsed());
         let r = time::timeout(LONG, stuck).await.expect("still waiting").unwrap();
         assert!(r.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_is_shared_when_nobody_else_can_ask() {
+        let map = IdMap::new("staff");
+        map.said.lock().delay = Duration::from_secs(1);
+        let db = map.db(60, LONG);
+        let ask = |user: String| {
+            let db = db.clone();
+            task::spawn(async move { ask(&db, &user).await.map(|_| ()) })
+        };
+        let asked = async |n| {
+            while map.said.lock().asked.len() < n {
+                time::sleep(Duration::from_millis(10)).await
+            }
+        };
+        let erics = [ask("eric".into()), ask("eric".into())];
+        asked(1).await;
+        let _stuck: Vec<_> =
+            (0..MAX_ASKING * 2).map(|i| ask(format!("stuck{i}"))).collect();
+        asked(MAX_ASKING).await;
+        for eric in erics {
+            let r = time::timeout(LONG / 3, eric).await;
+            r.expect("waited for a place to ask what is known").unwrap().unwrap()
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

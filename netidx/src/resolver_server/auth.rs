@@ -117,7 +117,7 @@ pub(crate) static ANONYMOUS: LazyLock<Arc<UserInfo>> = LazyLock::new(|| {
 });
 
 /// How many users the mapper is asked about at once.
-const MAX_ASKING: usize = 32;
+pub(super) const MAX_ASKING: usize = 32;
 
 struct Cache {
     next: u32,
@@ -261,23 +261,12 @@ impl UserDb {
     async fn ask(&self, resolver: SocketAddr, user: &str) -> Result<Arc<UserInfo>> {
         let asking = self.cache.lock().asking(user);
         let _asking = asking.lock().await;
-        // CR gemini for claude: [bug/medium] Acquires a `slots` permit before checking
-        // `cache.user(user, self.timeout)`. When several connections for the same user
-        // coalesce on `asking` and the first fills the cache, the remaining waiters
-        // still queue behind `slots.acquire()` and can time out if 32 slow lookups for
-        // other users hold all permits, even though the entry is already cached (while
-        // a brand-new connection takes the fast path in UserDb::ifo and succeeds). Fix:
-        // check `cache.user` right after `asking.lock().await`, before
-        // `self.slots.acquire().await?`. (rv-server-36)
+        if let Some(ifo) = self.cache.lock().user(user, self.timeout) {
+            return Ok(ifo);
+        }
         let _slot = self.slots.acquire().await?;
         loop {
-            let flushes = {
-                let cache = self.cache.lock();
-                if let Some(ifo) = cache.user(user, self.timeout) {
-                    return Ok(ifo);
-                }
-                cache.flushes
-            };
+            let flushes = self.cache.lock().flushes;
             let (primary_group, groups) = self.mapper.groups(user).await?;
             let mut cache = self.cache.lock();
             // an answer from before a flush may be what the flush was for
@@ -286,6 +275,11 @@ impl UserDb {
             }
         }
     }
+}
+
+/// Every group `user` is in. An id map need not list the primary one with the others.
+fn groups(user: &resolver::UserInfo) -> impl Iterator<Item = &ArcStr> {
+    iter::once(&user.primary_group).chain(&user.groups)
 }
 
 const GROUP: &str = "$[group]";
@@ -448,9 +442,7 @@ impl PMap {
             under(&self.group_dynamic, base_path).any(|(parent, set)| {
                 scope.contains(Path::levels(parent) + 1)
                     && set.iter().filter(|(_, p)| denies(p)).any(|(template, _)| {
-                        uifo.groups
-                            .iter()
-                            .any(|g| name_in(template, g).is_some_and(has_path))
+                        groups(uifo).any(|g| name_in(template, g).is_some_and(has_path))
                     })
             })
         };
@@ -478,17 +470,8 @@ impl PMap {
             {
                 add(*p)
             }
-            // CR gemini for claude: [bug/low] `$[group]` entries only check
-            // `uifo.groups`, not `uifo.primary_group`, here and in `by_group` inside
-            // PMap::allowed_in_scope, whereas UserInfo::entities includes
-            // `primary_group` for normal entries. Standard unix `id` and netidx-id-map
-            // repeat the primary group in `groups=`, masking this, but IdMap::DoNotMap
-            // or a custom mapper that emits `gid=` without repeating it in `groups=`
-            // misses `$[group]` grants and denies for the primary group. Fix: check
-            // `iter::once(&uifo.primary_group).chain(uifo.groups.iter())` in both
-            // PMap::entries and PMap::allowed_in_scope. (rv-server-37)
             for (template, p) in self.group_dynamic.get(parent).into_iter().flatten() {
-                if uifo.groups.iter().any(|g| name_in(template, g) == Some(name)) {
+                if groups(uifo).any(|g| name_in(template, g) == Some(name)) {
                     add(*p)
                 }
             }
