@@ -35,6 +35,13 @@
   - On a server in another language, users lost every group but their primary one,
     because `id` translates its output. The id map command now runs with `LC_ALL=C`.
 
+- Fixed: a user removed from a group kept its rights on a resolver for as long as they
+  stayed connected and busy. Each request now uses the groups the user has at that
+  time, so a change applies to everyone within seconds with the netidx id map, and
+  within `id_map_timeout` otherwise. If a user's groups can't be looked up any more,
+  they are disconnected, as a new connection would be refused. Subscriptions that are
+  already running, and paths that are already published, are not affected.
+
 - Fixed: a parent referral (`"/"`) from a server further down the tree no
   longer overwrites the client's own root (or caches `"/"` from non-default
   servers) in the referral router for either `ResolverRead` or `ResolverWrite`.

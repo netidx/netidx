@@ -1,5 +1,5 @@
 use super::{
-    auth::{PMap, UserDb, UserInfo},
+    auth::{ANONYMOUS, PMap, UserDb, UserInfo},
     config::{self, Auth, Config, MemberServer},
 };
 use crate::{
@@ -219,14 +219,32 @@ impl SecCtx {
     /// resolver having noticed.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) async fn flush_user_cache(&self) {
-        async fn flush_one<S: 'static>(store: &RwLock<SecCtxData<S>>) {
-            store.read().await.users.flush();
+        if let Some(users) = self.users().await {
+            users.flush()
         }
+    }
+
+    async fn users(&self) -> Option<Arc<UserDb>> {
         match self {
-            SecCtx::Anonymous => (),
-            SecCtx::Krb5(a) => flush_one(&a.1).await,
-            SecCtx::Local(a) => flush_one(&a.1).await,
-            SecCtx::Tls(a) => flush_one(&a.1).await,
+            SecCtx::Anonymous => None,
+            SecCtx::Krb5(a) => Some(a.1.read().await.users.clone()),
+            SecCtx::Local(a) => Some(a.1.read().await.users.clone()),
+            SecCtx::Tls(a) => Some(a.1.read().await.users.clone()),
+        }
+    }
+
+    /// `user` with the groups they are in now, see [`UserDb::ifo`].
+    pub(super) async fn current(
+        &self,
+        resolver: SocketAddr,
+        user: &UserInfo,
+    ) -> Result<Arc<UserInfo>> {
+        match self.users().await {
+            None => Ok(ANONYMOUS.clone()),
+            Some(users) => {
+                let name = user.user_info.as_ref().map(|u| u.name.as_str());
+                users.ifo(resolver, name).await
+            }
         }
     }
 

@@ -980,6 +980,35 @@ mod user_db {
         ask(&db, "eric").await.unwrap();
     }
 
+    /// The one thread there is has to run another task for the map to answer.
+    #[tokio::test]
+    async fn asking_the_map_does_not_block_the_runtime() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let map = IdMap::new("staff");
+        ask(&map.db(60, LONG), "eric").await.unwrap();
+        let path = |name| map.dir.path().join(name);
+        let (id, asked, go) = (path("id"), path("asked"), path("go"));
+        let script = format!(
+            "#! /bin/sh\ntouch {}\nfor i in `seq 100`; do\n\
+             [ -e {} ] && echo 'uid=1(eric) gid=2(all) groups=3(staff)' && exit\n\
+             sleep 0.1\ndone\nexit 1\n",
+            asked.display(),
+            go.display()
+        );
+        fs::write(&id, script).unwrap();
+        fs::set_permissions(&id, fs::Permissions::from_mode(0o755)).unwrap();
+        let id = Mapper::Command(ArcStr::from(id.to_str().unwrap()));
+        let db = UserDb::new(chrono::Duration::seconds(60), LONG, id);
+        let answer = async {
+            while !asked.exists() {
+                time::sleep(Duration::from_millis(10)).await
+            }
+            fs::write(&go, "").unwrap()
+        };
+        let (ifo, ()) = futures::future::join(ask(&db, "eric"), answer).await;
+        assert_eq!(group(&ifo.unwrap()), "staff");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_command_that_takes_too_long_is_stopped() {
         let secs = format!("1000.{}", std::process::id());

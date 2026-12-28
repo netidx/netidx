@@ -555,7 +555,9 @@ pub mod file {
         #[builder(default = "default_id_map_type()")]
         pub id_map_type: IdMapType,
         /// How long, in seconds, an identity's group membership stays cached
-        /// before it is looked up again.
+        /// before it is looked up again. This holds for clients that stay
+        /// connected too: every request uses the cached answer, and a client
+        /// that can't be looked up any more is disconnected.
         ///
         /// Unset takes a default from [`id_map_type`](Self::id_map_type),
         /// because the two sources cost very different amounts to ask and go

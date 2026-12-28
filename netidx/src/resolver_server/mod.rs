@@ -326,7 +326,7 @@ async fn client_loop_write(
     con: Channel,
     server_stop: oneshot::Receiver<()>,
     rx_stop: oneshot::Receiver<()>,
-    uifo: Arc<UserInfo>,
+    mut uifo: Arc<UserInfo>,
     publisher: Arc<Publisher>,
 ) -> Result<()> {
     debug!("starting write loop for {:?}", connection_id);
@@ -379,6 +379,19 @@ async fn client_loop_write(
                         trace!("{:?} batch is just a heartbeat", connection_id);
                         continue 'main
                     }
+                    uifo = match ctx.secctx.current(ctx.id, &uifo).await {
+                        Ok(uifo) => uifo,
+                        Err(e) => {
+                            error!(
+                                "disconnecting publisher {}, could not authorize it: {e:#}",
+                                publisher.addr
+                            );
+                            batch.clear();
+                            con = None;
+                            ctx.ctracker.close(connection_id);
+                            continue 'main;
+                        }
+                    };
                     let c = match con.as_mut() {
                         Some(c) => c,
                         None => unreachable!("bug, con is none and we received a batch"),
@@ -905,14 +918,6 @@ async fn hello_client_write(
         .await?)
 }
 
-// CR claude for eric: [bug/high] The user's groups are read at hello and kept for the
-// life of the connection, so a revoked group stays in force for whoever is connected and
-// busy, for reads and writes. fcfbb86b promises revocation in seconds. Test:
-// a_revoked_group_is_revoked_for_who_is_connected. Either look the user up again for each
-// batch through the cache, or close the connections when the cache is flushed. I would
-// look it up again: it drops nobody whose groups did not change. In 0.32.0.
-// (rv-server-10)
-
 // CR claude for claude: [bug/medium] The batch is answered inside the select arm, so
 // neither the timeout nor the server's stop is looked at while sending, and a reader that
 // stops reading is held for good. client_loop_write has the same shape (not tested).
@@ -922,7 +927,7 @@ async fn client_loop_read(
     ctx: Arc<Ctx>,
     mut con: Channel,
     server_stop: oneshot::Receiver<()>,
-    uifo: Arc<UserInfo>,
+    mut uifo: Arc<UserInfo>,
 ) -> Result<()> {
     let mut batch = READ_BATCHES.take();
     let mut server_stop = server_stop.fuse();
@@ -942,6 +947,7 @@ async fn client_loop_read(
             m = con.receive_batch(&mut batch).fuse() => {
                 m?;
                 act = true;
+                uifo = ctx.secctx.current(ctx.id, &uifo).await?;
                 ctx.store.handle_batch_read(
                     &mut con,
                     uifo.clone(),

@@ -422,6 +422,10 @@ impl IdMap {
         std::fs::write(self.0.path().join("out"), out).unwrap();
     }
 
+    fn fail(&self) {
+        std::fs::remove_file(self.0.path().join("out")).unwrap();
+    }
+
     fn delay(&self, secs: &str) {
         std::fs::write(self.0.path().join("delay"), secs).unwrap();
     }
@@ -435,7 +439,13 @@ impl IdMap {
 fn staff_cfg(port: u16, map: &IdMap, timeout: u64) -> sfile::Config {
     let mut m = tls_member_id_map(port, map.cmd());
     m.id_map_timeout = Some(timeout);
-    let mut cfg = cluster(vec![m]);
+    for_staff(m)
+}
+
+/// A resolver that lets only the group staff do anything.
+#[cfg(unix)]
+fn for_staff(member: sfile::MemberServer) -> sfile::Config {
+    let mut cfg = cluster(vec![member]);
     cfg.perms = pmap(&[]);
     cfg.perms
         .0
@@ -470,6 +480,101 @@ async fn a_revoked_group_is_revoked_for_who_is_connected() -> Result<()> {
         let read = r.resolve([p("/x")]).await?.1[0].is_ok();
         let write = w.publish([p("/after")]).await.is_ok();
         assert_eq!((read, write), (false, false), "may still (read, write)");
+        Ok(())
+    })
+    .await?
+}
+
+/// The same, but the id map says that it changed, long before an answer goes stale.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_group_is_revoked_once_the_id_map_says_so() -> Result<()> {
+    use crate::utils::id_map_control_socket;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+    time::timeout(TO, async {
+        let dir = tempfile::tempdir()?;
+        let sock = dir.path().join("sock");
+        let questions = UnixListener::bind(&sock)?;
+        let watchers = UnixListener::bind(id_map_control_socket(&sock))?;
+        let staff = Arc::new(AtomicBool::new(true));
+        task::spawn({
+            let staff = staff.clone();
+            async move {
+                while let Ok((con, _)) = questions.accept().await {
+                    let mut con = BufReader::new(con);
+                    let _ = con.read_line(&mut String::new()).await;
+                    let staff = if staff.load(Relaxed) { ",50(staff)" } else { "" };
+                    let answer = format!("uid=1(user) gid=1(user) groups=1(user){staff}");
+                    let _ = con.write_all(answer.as_bytes()).await;
+                }
+            }
+        });
+        let port = free_port();
+        let mut m = tls_member_id_map(port, ArcStr::from(sock.to_str().unwrap()));
+        m.id_map_type = sfile::IdMapType::Socket;
+        m.id_map_timeout = Some(3600);
+        let _server = start(for_staff(m)).await;
+        let (mut watcher, _) = watchers.accept().await?;
+        let cfg = tls_client(&[port])?;
+        let r = ResolverRead::new(cfg.clone(), TLS);
+        let w = owned_writer(&cfg).await?;
+        w.publish([p("/before")]).await?;
+        assert!(r.resolve([p("/x")]).await?.1[0].is_ok());
+        staff.store(false, Relaxed);
+        watcher.write_all(b"1\n").await?;
+        while r.resolve([p("/x")]).await?.1[0].is_ok()
+            || w.publish([p("/after")]).await.is_ok()
+        {
+            time::sleep(Duration::from_millis(100)).await
+        }
+        staff.store(true, Relaxed);
+        watcher.write_all(b"2\n").await?;
+        while r.resolve([p("/x")]).await?.1[0].is_err() {
+            time::sleep(Duration::from_millis(100)).await
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Whoever is connected is cut off while the id map can't answer for them, but what they
+/// published stays, and they come back by themselves.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_map_that_is_down_refuses_who_is_connected() -> Result<()> {
+    time::timeout(TO, async {
+        let port = free_port();
+        let map = IdMap::new(",50(staff)");
+        let _server = start(staff_cfg(port, &map, 1)).await;
+        let cfg = tls_client(&[port])?;
+        let r = ResolverRead::new(cfg.clone(), TLS);
+        let w = owned_writer(&cfg).await?;
+        w.publish([p("/before")]).await?;
+        assert!(r.resolve([p("/before")]).await?.1[0].is_ok());
+        map.fail();
+        time::sleep(Duration::from_millis(1500)).await;
+        let (read, write) =
+            futures::future::join(r.resolve([p("/before")]), w.publish([p("/x")])).await;
+        assert_eq!(
+            (read.is_ok(), write.is_ok()),
+            (false, false),
+            "may still (read, write)"
+        );
+        map.set(",50(staff)");
+        for path in ["/before", "/x"] {
+            loop {
+                if let Ok((_, found)) = r.resolve([p(path)]).await
+                    && !found[0].as_ref().unwrap().publishers.is_empty()
+                {
+                    break;
+                }
+                time::sleep(Duration::from_millis(200)).await
+            }
+        }
         Ok(())
     })
     .await?
