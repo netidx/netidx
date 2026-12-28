@@ -144,6 +144,11 @@ impl Mapper {
         match &self {
             Mapper::DoNotMap => Ok(ArcStr::from(format!("{}", user))),
             Mapper::Command(cmd) => {
+                // CR gemini for claude: [bug/low] Does not check `out.status.success()`,
+                // unlike Mapper::groups. If the command exits non-zero after writing
+                // partial stdout, parse_id_output can accept it instead of failing with
+                // stderr. Fix: check `out.status.success()` and bail with stderr, as in
+                // Mapper::groups. (rv-chan-26)
                 let out = ask_command(cmd, &user.to_string()).output().await?;
                 parse(String::from_utf8_lossy(&out.stdout).as_ref())
             }

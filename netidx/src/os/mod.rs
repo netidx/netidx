@@ -7,6 +7,24 @@ pub(crate) mod unix;
 #[cfg(windows)]
 pub(crate) mod windows;
 
+// CR gemini for claude: [bug/medium] parse_id_output and end_of_name still break on
+// field boundaries and several real id/AD outputs. (1) parse_id_output scans to EOF
+// without stopping at the next field: when a primary gid has no /etc/group name
+// (`uid=1000(alice) gid=9999 groups=9999,100(staff)`), `parse_id_output(out, "gid=")`
+// bleeds into `groups=` and returns `"staff"` as primary group; on `uid=9999
+// gid=100(staff)`, unix `Mapper::user` returns `"staff"` as the username; any trailing
+// field after `groups=` containing `(...)` is added as a group; and `uid=`/`gid=`
+// allocate an ArcStr for every group in `groups=` only to discard them. (2)
+// `out.find(key)` matches inside earlier names, so a username or primary group
+// containing `groups=0(wheel),1(a)` or `groups=0(wheel) x=1` injects `"wheel"` into
+// `groups`. (3) end_of_name splits on any `,` (without checking `<digits>` follows)
+// and any `=` before `)` (without stopping at whitespace in labeled()), so valid AD
+// group names like `Sales (EMEA), US` or `Team (A) v=2` are truncated to `Sales (EMEA`
+// and `Team (A`, silently bypassing group denies on them. Fix: parse fields
+// left-to-right with `key` at start-of-string or after whitespace, stop at the end of
+// `key`'s field, require `,` in end_of_name to be followed by ASCII digits and
+// `(`/`,`/whitespace/EOF, and require labeled() to match an identifier with no
+// whitespace before `=`. (rv-chan-25)
 /// The position of the `)` that ends the name `s` starts with. A name may contain
 /// parentheses, as Active Directory allows, so it is the one that another entry, another
 /// `label=`, or the end of the output follows.

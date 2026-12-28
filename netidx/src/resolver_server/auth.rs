@@ -261,6 +261,14 @@ impl UserDb {
     async fn ask(&self, resolver: SocketAddr, user: &str) -> Result<Arc<UserInfo>> {
         let asking = self.cache.lock().asking(user);
         let _asking = asking.lock().await;
+        // CR gemini for claude: [bug/medium] Acquires a `slots` permit before checking
+        // `cache.user(user, self.timeout)`. When several connections for the same user
+        // coalesce on `asking` and the first fills the cache, the remaining waiters
+        // still queue behind `slots.acquire()` and can time out if 32 slow lookups for
+        // other users hold all permits, even though the entry is already cached (while
+        // a brand-new connection takes the fast path in UserDb::ifo and succeeds). Fix:
+        // check `cache.user` right after `asking.lock().await`, before
+        // `self.slots.acquire().await?`. (rv-server-36)
         let _slot = self.slots.acquire().await?;
         loop {
             let flushes = {
@@ -358,6 +366,11 @@ impl PMap {
                 // /$[user] or /$[group] (also in CODE_REVIEW.md). Test:
                 // a_user_dynamic_entry_at_the_root. Fix (tried): use / as the parent. In
                 // 0.32.0. (rv-server-27)
+                // 2026-12-28 gemini: PMap::allowed_in_scope already handles parent ==
+                // "/" (Path::levels("/") + 1 == 1), but PMap::entries gates on let
+                // Some(parent) = Path::dirname(path), which returns None for 1-level
+                // paths such as "/eric". Fixing this in PMap::from_file will also need
+                // Path::dirname(path).unwrap_or("/") (for path != "/") in PMap::entries.
                 let path = Path::from(ArcStr::from(Path::dirname(&path).unwrap()));
                 let mut dynamic = Permissions::empty();
                 for (ent, perm) in tbl.iter() {
@@ -465,6 +478,15 @@ impl PMap {
             {
                 add(*p)
             }
+            // CR gemini for claude: [bug/low] `$[group]` entries only check
+            // `uifo.groups`, not `uifo.primary_group`, here and in `by_group` inside
+            // PMap::allowed_in_scope, whereas UserInfo::entities includes
+            // `primary_group` for normal entries. Standard unix `id` and netidx-id-map
+            // repeat the primary group in `groups=`, masking this, but IdMap::DoNotMap
+            // or a custom mapper that emits `gid=` without repeating it in `groups=`
+            // misses `$[group]` grants and denies for the primary group. Fix: check
+            // `iter::once(&uifo.primary_group).chain(uifo.groups.iter())` in both
+            // PMap::entries and PMap::allowed_in_scope. (rv-server-37)
             for (template, p) in self.group_dynamic.get(parent).into_iter().flatten() {
                 if uifo.groups.iter().any(|g| name_in(template, g) == Some(name)) {
                     add(*p)
