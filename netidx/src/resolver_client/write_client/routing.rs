@@ -940,6 +940,8 @@ impl Core {
         }
         self.reconcile_key_list(now, keys, out);
     }
+
+    /// True if `addr` is reached by `walk_path` for some published path, or is
     /// non-failed and holds a live referral targeting a non-empty Cluster group.
     pub(super) fn member_needed_by_walk(&self, now: Instant, addr: SocketAddr) -> bool {
         if self.desired.is_empty() {

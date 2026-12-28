@@ -63,6 +63,7 @@ a restart, which the client does see.
 | **Found** | Every keeper of a path the client publishes lists it, with the right kind (value or default) and flags, unless it refused it. |
 | **Gone** | No server lists a path the client doesn't publish, unless the client has stopped sending that server heartbeats, so that it expires. |
 | **Told** | For a published path, `NotPublished` was in the last report exactly when no server the client can reach lists it. If both a value and a default are published there, it is in the report when either is missing. Any other error in it is about a server the referrals lead to, up or down, unless the path is cut off. For a path no longer published, no error remains reported. |
+| **Kept** | While a path is cut off, the servers behind the cluster that is down go on listing it if they did before, unless the client sent the unpublish before it was told of the outage. |
 | **Quiet** | The client only holds on to servers in its config, servers that list or should list one of its paths, servers that referred a prefix under which it still publishes in another cluster (a down one only if no up server referred the same prefix), and, for at most one ttl, servers that a publish may have reached and that haven't confirmed the unpublish. |
 | **Clean** | `waves`, `member_ops`, `in_flight_keys`, `send_reqs` and `clear_reqs` are empty. |
 
@@ -407,6 +408,29 @@ is what [cut off](#words) asks for, and no property checks it.
 `bench_write_client_two_clusters` and `bench_write_client_children_restart` measure
 them. 5db843b3 took 0.03 s for the second. The numbers under [Phases](#phases) haven't
 changed.
+
+### After rv-client-74 to rv-client-79
+
+Checked on 2026-12-27, on e7c1c765. All six are fixed. No path is lost in 660,000 new
+plans, seeds 625000 to 1284999. **Kept** is new, and says what [cut off](#words) asks
+for. What still fails:
+
+| Property | Plans | |
+|---|---|---|
+| Answered | 4 | rv-client-80, new in e7c1c765 |
+| Kept | 11 | rv-client-81 |
+| Told | 1 | rv-client-81 |
+
+All 4 of the first row pass with the fix described in rv-client-80, and nothing new
+fails with it. Kept failed 13 more until it allowed for an unpublish that was sent
+before the client could know of the outage.
+
+**The code's parts, turned off.** Of 33 pieces, 12 of them from the 19 that nothing
+noticed before, 13 can still be turned off without seeds 0 to 83999 or a unit test
+noticing (rv-client-82).
+
+**Speed.** On a busy machine, two batches of 40,000 paths took 1.0 s, and a publish in
+each of 100 children after they restart took 0.09 s.
 
 ### Why Stateright
 

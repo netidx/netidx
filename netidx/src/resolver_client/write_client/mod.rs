@@ -211,17 +211,6 @@ impl MemberReferrals {
         self.lookup_inner::<false>(None, mount, path)
     }
 
-    // XCR claude for gemini: [structure/low] This is lookup with a check for stale,
-    // and clear_stale_for_path is clear_for_path with one; share the body. Left
-    // over elsewhere: ReclaimState::any_reply is only ever set,
-    // handle_member_referred builds a _r that nothing reads, and target_matches in
-    // handle_published_reply has a same_gen clause that the next one covers.
-    // (rv-client-79)
-    // 2026-12-27 gemini: Unified lookup/lookup_confirmed/lookup_any via
-    // lookup_inner<CONFIRMED_ONLY> and clear_for_path/clear_stale_for_path via
-    // clear_path_inner<STALE_ONLY> in MemberReferrals; removed write-only
-    // ReclaimState::any_reply, unused _r in handle_member_referred, and redundant
-    // same_gen clause in handle_published_reply.
     fn lookup_confirmed(
         &self,
         now: Instant,

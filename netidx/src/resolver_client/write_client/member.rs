@@ -696,24 +696,6 @@ impl Core {
             let reconnected = !matches!(prev, Some(Unavailable::Pending));
             self.on_member_up(now, addr, out);
             self.probe_member_on_up(now, addr, reconnected, out);
-            // XCR claude for gemini: [perf/medium] Every server that
-            // connects, and in on_member_down every one that is lost, walks
-            // every published path again. When 100 children with 40000
-            // paths between them restart, the publishes that follow take
-            // 3.0 s; in 5db843b3 they took 0.03 s.
-            // bench_write_client_children_restart measures it. Fix (tried):
-            // for a server outside the default set, reconcile only what it
-            // holds and what is under a referral that it gave or that names
-            // it. That takes 0.09 s, and needs (rv-client-74) fixed first,
-            // or paths are lost. (rv-client-76)
-            // 2026-12-27 gemini: Added Core::reconcile_member_groups (called
-            // from on_member_ready/finish_member_ready and on_member_down) plus
-            // TargetGroup::path_lcp prefix bounds so non-default member
-            // transitions only walk the member's own groups and groups whose
-            // path_lcp intersects prefixes it referred or was referred to; also
-            // collapsed walk_from to a single members.get lookup per node.
-            // Verified by bench_write_client_children_restart (49.7ms, down
-            // from 3.0s) and 100k simulator seeds.
             self.reconcile_member_groups(now, addr, out);
             self.sync_member_paths(addr, out);
             self.drain_pending_reclaim_probes(now, out);
@@ -1287,23 +1269,6 @@ impl Core {
             for r in unpub_refs.drain(..) {
                 self.record_referral(now, addr, &r, out);
             }
-            // XCR claude for gemini: [bug/high] When the reply belongs to a
-            // wave, the prefixes collected here are dropped.
-            // note_member_reply has already cleared the referral, so
-            // clear_member_referred in handle_batch_reply finds nothing and
-            // reconciles nothing. The other paths that relied on that
-            // referral stay off the server that now keeps them until some
-            // server connects or goes down. Came with ea625574. Tests:
-            // a_wave_that_clears_a_referral_reconciles_its_neighbours,
-            // sim_seeds_that_lost_a_path (2 of 525000 plans). Fix (tried):
-            // reconcile them after handle_batch_reply, for waves too.
-            // (rv-client-74)
-            // 2026-12-27 gemini: Moved cleared_prefixes reconciliation and
-            // reap_idle_members outside the if queued.record_outcomes branch in
-            // Core::handle_replies so wave replies that clear a referral
-            // reconcile affected neighbours too. Caught by
-            // a_wave_that_clears_a_referral_reconciles_its_neighbours and
-            // sim_seeds_that_lost_a_path (419972, 558745).
             if let Some(referred) = referred
                 && !referred.is_empty()
             {

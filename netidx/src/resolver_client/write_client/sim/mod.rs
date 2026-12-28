@@ -386,6 +386,42 @@ impl SimWriter {
         }
     }
 
+    /// Where `server` last told this writer to go for `path`.
+    fn told_referral(&self, server: SocketAddr, path: &Path) -> Option<Vec<SocketAddr>> {
+        let refs = self.server_referrals.get(&server)?;
+        refs.iter()
+            .filter(|((p, is_parent), _)| !*is_parent && Path::is_parent(p, path))
+            .max_by_key(|((p, _), _)| Path::levels(p))
+            .or_else(|| {
+                refs.iter()
+                    .find(|((p, is_parent), _)| *is_parent && !Path::is_parent(p, path))
+            })
+            .map(|(_, (targets, _, _))| targets.clone())
+    }
+
+    /// Whether this writer has been told that every server of a cluster on the way to
+    /// `path` is down.
+    fn told_cut_off(&self, path: &Path) -> bool {
+        let mut visited: BTreeSet<SocketAddr> = BTreeSet::new();
+        let mut queue: VecDeque<Vec<SocketAddr>> = [self.default_addrs.clone()].into();
+        while let Some(cluster) = queue.pop_front() {
+            let down = |a: &SocketAddr| {
+                self.core.is_member_failed(*a) || self.core.is_member_reconnecting(*a)
+            };
+            if cluster.iter().all(down) {
+                return true;
+            }
+            for addr in cluster.iter().filter(|a| !down(a)) {
+                if visited.insert(*addr)
+                    && let Some(next) = self.told_referral(*addr, path)
+                {
+                    queue.push_back(next);
+                }
+            }
+        }
+        false
+    }
+
     fn all_published_keys(&self) -> Vec<PubKey> {
         let mut keys = Vec::with_capacity(self.values.len() + self.defaults.len());
         for p in self.values.keys() {
@@ -518,6 +554,9 @@ impl SimWorld {
                 }
                 Output::Send { con, op, batch } => {
                     let msgs: Vec<(u64, ToWrite)> = batch.iter().cloned().collect();
+                    if let Some(srv) = self.conns.get(&con).map(|c| c.server) {
+                        self.excuse_removals_sent(w_idx, srv, &msgs);
+                    }
                     if let Some(c) = self.conns.get_mut(&con) {
                         let srv = c.server;
                         let w = &mut self.writers[w_idx];
@@ -931,6 +970,40 @@ impl SimWorld {
                 c.to_client.push_back(ToClientMsg::Lost {
                     reason: PublishError::ResolverUnreachable,
                 });
+            }
+        }
+    }
+
+    /// The client may take a path off `srv` as long as it hasn't been told that a whole
+    /// cluster on the way there is down.
+    fn excuse_removals_sent(
+        &mut self,
+        w_idx: usize,
+        srv: SocketAddr,
+        msgs: &[(u64, ToWrite)],
+    ) {
+        let clears = msgs.iter().any(|(_, m)| matches!(m, ToWrite::Clear));
+        let mut removed: Vec<PubKey> = self.writers[w_idx]
+            .cut_off_holders
+            .iter()
+            .filter(|(k, hs)| {
+                hs.contains(&srv)
+                    && (clears
+                        || msgs.iter().any(|(_, m)| {
+                            PubKey::is_unpublish(m)
+                                && PubKey::from_write(m).as_ref() == Some(*k)
+                        }))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in removed.drain(..) {
+            let told = self.writers[w_idx].told_cut_off(&key.path)
+                && self.walk_referrals(w_idx, &key.path).behind_cut_off.contains(&srv);
+            if !told && let Some(hs) = self.writers[w_idx].cut_off_holders.get_mut(&key) {
+                hs.remove(&srv);
+                if hs.is_empty() {
+                    self.writers[w_idx].cut_off_holders.remove(&key);
+                }
             }
         }
     }
@@ -1669,22 +1742,7 @@ impl SimWorld {
                             .check_referral(path)
                             .map(|r| r.addrs.iter().map(|(a, _)| *a).collect())
                     } else {
-                        w.server_referrals.get(&u).and_then(|refs| {
-                            let child = refs
-                                .iter()
-                                .filter(|((p, is_parent), _)| {
-                                    !*is_parent && Path::is_parent(p, path)
-                                })
-                                .max_by_key(|((p, _), _)| Path::levels(p))
-                                .map(|(_, (targets, _, _))| targets.clone());
-                            child.or_else(|| {
-                                refs.iter()
-                                    .find(|((p, is_parent), _)| {
-                                        *is_parent && !Path::is_parent(p, path)
-                                    })
-                                    .map(|(_, (targets, _, _))| targets.clone())
-                            })
-                        })
+                        w.told_referral(u, path)
                     };
                     if let Some(targets) = next_addrs {
                         for &m in &targets {
