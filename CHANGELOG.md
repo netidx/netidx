@@ -70,6 +70,11 @@
     glob used to match nothing, so `/users/AD\\eric/*` did not list what is in
     `/users/AD\\eric`.
 
+- Fixed: a path was misread if a name in it has a `/` that another `/` or a `\` follows,
+  or that is the last of the name. `Path::from` could change such a path, so the name `//`
+  could not be published, and it could be listed at the wrong level. The cause was in the
+  `escaping` crate, and 0.2.4 fixes it.
+
 - Fixed: what the id map says about a user could be misread. **If you use your own id
   map, check that it prints what `id` does**, since a user whose answer isn't clear is
   now refused.

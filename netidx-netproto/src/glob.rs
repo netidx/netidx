@@ -448,11 +448,9 @@ mod test {
         }
     }
 
-    /// `Path::from` misreads a separator that follows an escaped one, so a `/` in a name
-    /// has one of the other characters after it. globset does not match a last name that
-    /// is `..`.
+    /// globset does not match a last name that is `..`
     fn name() -> impl Strategy<Value = String> {
-        "([ab\\\\*?.é-]|/[ab*?.é-]){1,4}".prop_filter("is ..", |n| n != "..")
+        "[ab/\\\\*?.é-]{1,4}".prop_filter("is ..", |n| n != "..")
     }
 
     fn path(names: &[String]) -> String {
