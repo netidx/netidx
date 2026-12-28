@@ -841,7 +841,7 @@ impl Apply for Events {
         if let Invocation::Bottom(tag) = invocation {
             return self.out.set_bottom_as(tag);
         }
-        if invocation == Invocation::Fired {
+        if let Invocation::Fired(_) = invocation {
             let at = crate::sig::netidx_admin_events::index::c;
             if let Some(c) = self.cached.get::<CeremonyValue>(at) {
                 if self.bind_id != Some(c.bind_id) {
