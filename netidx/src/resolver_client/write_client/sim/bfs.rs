@@ -175,11 +175,13 @@ struct CanonicalMemberCon {
     queued: Vec<CanonicalQueuedOp>,
     in_flight_op: Option<CanonicalInFlightOp>,
     unavailable: Option<CanonicalUnavailable>,
+    reconnecting: bool,
     refused: BTreeMap<PubKey, u64>,
     referred: CanonicalMemberReferrals,
     in_flight: usize,
     sent_keys: SentKeys,
     repub_sent_keys: SentKeys,
+    repub_unpub_keys: Vec<PubKey>,
     pending_cleanup_age: Option<Duration>,
 }
 
@@ -197,7 +199,6 @@ struct CanonicalTargetGroup {
 struct CanonicalReclaimState {
     from_group: usize,
     prefix: Path,
-    any_reply: bool,
     served: bool,
     replied_members: Vec<SocketAddr>,
     accepted_by: Vec<SocketAddr>,
@@ -385,6 +386,7 @@ struct CanonicalWriter {
     >,
     ever_referred: BTreeMap<(Path, bool), BTreeSet<SocketAddr>>,
     may_have_published: BTreeMap<SocketAddr, BTreeMap<PubKey, Option<Duration>>>,
+    cut_off_holders: BTreeMap<PubKey, BTreeSet<SocketAddr>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -510,6 +512,7 @@ impl SimWorld {
                 server_referrals,
                 ever_referred,
                 may_have_published,
+                cut_off_holders,
             } = w;
 
             let Core {
@@ -776,8 +779,14 @@ impl SimWorld {
             let canon_groups: Vec<CanonicalTargetGroup> = target_to_group
                 .values()
                 .map(|gid| {
-                    let TargetGroup { id, target, published, retry_at, retry_backoff } =
-                        &groups[gid];
+                    let TargetGroup {
+                        id,
+                        target,
+                        published,
+                        path_lcp: _,
+                        retry_at,
+                        retry_backoff,
+                    } = &groups[gid];
                     let pub_vec = published
                         .iter()
                         .map(|(k, (seq, msg))| {
@@ -813,39 +822,47 @@ impl SimWorld {
             let canon_in_flight_keys: BTreeMap<PubKey, CanonicalKeyFlight> =
                 in_flight_keys
                     .iter()
-                    .map(|(k, KeyFlight { active_waves, last_counted_op, wire })| {
-                        let mut w_vec: Vec<(SocketAddr, CanonicalWireState)> = wire
-                            .iter()
-                            .map(|&(a, ws)| {
-                                let cws = match ws {
-                                    WireState::Published { seq, op } => {
-                                        CanonicalWireState::Published {
-                                            seq: norm_seq(&seq_ranks, seq),
-                                            op: norm_u64(&op_ranks, op),
+                    .map(
+                        |(
+                            k,
+                            KeyFlight { active_waves, last_counted_op, wire, waves: _ },
+                        )| {
+                            let mut w_vec: Vec<(SocketAddr, CanonicalWireState)> = wire
+                                .iter()
+                                .map(|&(a, ws)| {
+                                    let cws = match ws {
+                                        WireState::Published { seq, op } => {
+                                            CanonicalWireState::Published {
+                                                seq: norm_seq(&seq_ranks, seq),
+                                                op: norm_u64(&op_ranks, op),
+                                            }
                                         }
-                                    }
-                                    WireState::Rejected { op } => {
-                                        CanonicalWireState::Rejected {
-                                            op: norm_u64(&op_ranks, op),
+                                        WireState::Rejected { op } => {
+                                            CanonicalWireState::Rejected {
+                                                op: norm_u64(&op_ranks, op),
+                                            }
                                         }
-                                    }
-                                    WireState::Unpublished => {
-                                        CanonicalWireState::Unpublished
-                                    }
-                                };
-                                (a, cws)
-                            })
-                            .collect();
-                        w_vec.sort_unstable_by_key(|(a, _)| *a);
-                        (
-                            k.clone(),
-                            CanonicalKeyFlight {
-                                active_waves: *active_waves,
-                                last_counted_op: norm_u64(&op_ranks, *last_counted_op),
-                                wire: w_vec,
-                            },
-                        )
-                    })
+                                        WireState::Unpublished => {
+                                            CanonicalWireState::Unpublished
+                                        }
+                                    };
+                                    (a, cws)
+                                })
+                                .collect();
+                            w_vec.sort_unstable_by_key(|(a, _)| *a);
+                            (
+                                k.clone(),
+                                CanonicalKeyFlight {
+                                    active_waves: *active_waves,
+                                    last_counted_op: norm_u64(
+                                        &op_ranks,
+                                        *last_counted_op,
+                                    ),
+                                    wire: w_vec,
+                                },
+                            )
+                        },
+                    )
                     .collect();
 
             let norm_queued = |q: &QueuedOp| {
@@ -885,11 +902,13 @@ impl SimWorld {
                         queued,
                         in_flight_op,
                         unavailable,
+                        reconnecting,
                         refused,
                         referred,
                         in_flight,
                         sent_keys,
                         repub_sent_keys,
+                        repub_unpub_keys,
                         pending_cleanup_since,
                     } = mc;
                     let published_groups: Vec<usize> =
@@ -962,6 +981,7 @@ impl SimWorld {
                                 }
                             }),
                             unavailable: unavailable.map(CanonicalUnavailable::from),
+                            reconnecting: *reconnecting,
                             refused: refused
                                 .iter()
                                 .map(|(k, &e)| (k.clone(), e as u64))
@@ -970,6 +990,7 @@ impl SimWorld {
                             in_flight: *in_flight,
                             sent_keys: sent_keys.clone(),
                             repub_sent_keys: repub_sent_keys.clone(),
+                            repub_unpub_keys: repub_unpub_keys.clone(),
                             pending_cleanup_age: pending_cleanup_since
                                 .map(|t| cleanup_age(now, t)),
                         },
@@ -1073,7 +1094,6 @@ impl SimWorld {
                         let ReclaimState {
                             from_group,
                             prefix,
-                            any_reply,
                             served,
                             replied_members,
                             accepted_by,
@@ -1082,7 +1102,6 @@ impl SimWorld {
                         CanonicalReclaimState {
                             from_group: group_ranks[from_group],
                             prefix: prefix.clone(),
-                            any_reply: *any_reply,
                             served: *served,
                             replied_members: replied_members.iter().copied().collect(),
                             accepted_by: accepted_by.iter().copied().collect(),
@@ -1232,6 +1251,7 @@ impl SimWorld {
                 server_referrals: canon_server_referrals,
                 ever_referred: ever_referred.clone(),
                 may_have_published: canon_may_have,
+                cut_off_holders: cut_off_holders.clone(),
             });
             writer_wave_ranks.push(wave_ranks);
             writer_seq_ranks.push(seq_ranks);

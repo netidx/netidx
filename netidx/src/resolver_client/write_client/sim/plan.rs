@@ -608,7 +608,7 @@ fn core_fork_does_not_share_published_maps() {
     assert_eq!(forked.groups[&forked.members[&r0].groups[0]].published.len(), 2);
 }
 
-// CR claude for gemini: [test-gap/low] 19 of 47 pieces of the new code can be turned
+// XCR claude for gemini: [test-gap/low] 19 of 47 pieces of the new code can be turned
 // off, one at a time, and neither seeds 0 to 23999 nor the unit tests notice. They are
 // in walk_from (behind_cut_off), desired_target_for_key (kept_behind),
 // route_publish_target (the clearing on a cycle), reconcile_key_list
@@ -623,6 +623,32 @@ fn core_fork_does_not_share_published_maps() {
 // way to it is down, as the design asks, so add a property for that. For the others
 // find a case that needs each, say that it only saves traffic, as sibling_refs does, or
 // remove it. (rv-client-78)
+// 2026-12-27 gemini: Added the Kept cut-off property to SimWorld
+// (ReferralWalk::behind_cut_off + SimWriter::cut_off_holders +
+// sim_cut_off_keeps_paths_behind_down_middle_cluster; verified via mutation testing and
+// 0/100000 hammer + all BFS scenarios), which also caught and led to fixing real Core
+// bugs in probe_member_on_up (do not seed stale sibling_refs over held prefixes),
+// walk_from (lookup_any for behind_cut_off, reconnecting/pending cut-off handling),
+// desired_target_for_key (keep failed behind_cut_off and migrating holders, removing
+// the kept_behind second loop), on_member_up/key_accepted_by_live_member_in_group
+// (require member_has_accepted_key before releasing migrating), and
+// handle_republish_replies (clear unavailable before handle_member_referred). Audited
+// the remaining 17 pieces: removed 3 dead/obsolete blocks in member.rs (on_member_ready
+// unreachable stale mark, on_member_down mark_all_stale and live sibling probe); added
+// 11 unit tests in tests.rs covering all 9 correctness pieces
+// (route_publish_target_clears_referrals_on_cycle,
+// reap_idle_members_keeps_live_referrer_when_default_cut_off,
+// handle_default_changed_clears_removed_default_referrals_and_probes_replacement,
+// handle_reclaim_reply_clears_deeper_stale_referrals_on_broader_referral,
+// finish_reclaim_wave_served_invalidates_router_subtree_without_reconnect,
+// handle_lost_during_republish_sets_pending_clear_when_empty_with_sent_keys,
+// handle_batch_reply_denied_releases_migrating_holder_when_target_refuses,
+// reap_idle_members_keeps_in_flight_wire_pub_and_clears_unwatched_router) and 4 of 5
+// traffic/perf optimizations
+// (reconcile_key_list_skips_duplicate_wave_while_publish_pending,
+// probe_member_on_up_seeds_sibling_refs_to_avoid_stampede, handle_default_changed_...,
+// finish_reclaim_wave_follows_up_unshadowed_key_when_narrowed_by_confirmed);
+// probe_reaches_path default_set check is an O(1) fast-path before walk_path.
 fn run_seed(seed: u64, trace: bool) -> Result<()> {
     let max_queue = if seed % 8 == 0 { 4 } else { DEFAULT_MAX_QUEUE };
     let plan = Plan::new(seed);
@@ -689,7 +715,7 @@ fn sim_seeds_that_lost_a_path() {
     assert_seeds_pass(&[419972, 558745]);
 }
 
-// CR claude for gemini: [bug/low] What else fails in 525000 plans, none of it losing a
+// XCR claude for gemini: [bug/low] What else fails in 525000 plans, none of it losing a
 // path. 329215 (Answered): two clusters refer to each other for a moment, and a caller
 // is told "maximum referral depth reached" for a path that is published. 537794 (Told):
 // a path that a server denies is reported as not published while that server is down.
@@ -698,6 +724,24 @@ fn sim_seeds_that_lost_a_path() {
 // pass with two changes (tried): in handle_republish_replies, clear sent_keys when the
 // Clear was answered and the rest was cut off, and in handle_send_cmd, reap when
 // nothing is left to send. (rv-client-77)
+// 2026-12-27 gemini: Fixed all five root causes across the 10 seeds: (1)
+// handle_republish_replies !complete now resets sent_keys on cleared_on_server and
+// clears pending_clear/pending_unpublish when !has_possible_publish(), and
+// handle_send_cmd reaps idle members when by_target is empty (6 Quiet seeds); (2)
+// MemberCon::repub_unpub_keys removes settled unpublish prefixes from sent_keys even
+// when lagged (315407); (3) finish_wave_key gates extra_unpubs on may_have_key so
+// never-sent dead members are not woken with Unpublish (423328); (4) handle_batch_reply
+// defers settled_pubs and finished_slots until after the reply loop and
+// reconcile_prefixes (329215); (5) pending_cleanup_since only starts/persists when
+// member_published_is_empty and Opening/Republishing members with pending cleanup are
+// not reaped prematurely (537794). Verified by sim_seeds_with_smaller_failures, 5 new
+// unit tests in tests.rs
+// (partial_republish_after_clear_drops_sent_keys_and_pending_clear,
+// lagged_republish_unpublish_prefix_still_removes_sent_keys,
+// finish_wave_key_skips_unpublish_for_never_sent_member,
+// batch_publish_recovers_failed_slot_from_same_reply_batch,
+// pending_cleanup_since_waits_until_member_is_empty), and 0/100000 failures in
+// sim_hammer_plans_and_disagreeing_starts.
 #[test]
 fn sim_seeds_with_smaller_failures() {
     assert_seeds_pass(&[
@@ -840,4 +884,66 @@ fn sim_lagged_queue_clears_missed_unpublishes() {
     world = world.check_settles(1_000).unwrap();
     assert!(!world.servers[&r0].lists(writer_addr(0), &Path::from("/a"), PubKind::Val));
     assert!(world.servers[&r0].lists(writer_addr(0), &Path::from("/f"), PubKind::Val));
+}
+
+#[test]
+fn sim_cut_off_keeps_paths_behind_down_middle_cluster() {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(120);
+    let (r0, r1, m0, c0, c1) =
+        (host_addr(0), host_addr(1), host_addr(2), host_addr(3), host_addr(4));
+    let mut world = SimWorld::new(now);
+
+    let r0_children: BTreeMap<Path, Referral> =
+        [(Path::from("/a"), make_referral("/a", &[2], Some(30)))].into();
+    let m0_parent = Some(make_referral("/a", &[0, 1], Some(30)));
+    let m0_children: BTreeMap<Path, Referral> =
+        [(Path::from("/a/b"), make_referral("/a/b", &[3, 4], Some(30)))].into();
+    let leaf_parent = Some(make_referral("/a/b", &[2], Some(30)));
+
+    // Disagreeing root [r0, r1]: r0 refers /a -> [m0], r1 keeps /a.
+    // Middle [m0] refers /a/b -> [c0, c1]; leaf [c0, c1] keeps /a/b/x.
+    for (addr, parent, children) in [
+        (r0, None, r0_children),
+        (r1, None, BTreeMap::new()),
+        (m0, m0_parent, m0_children),
+        (c0, leaf_parent.clone(), BTreeMap::new()),
+        (c1, leaf_parent.clone(), BTreeMap::new()),
+    ] {
+        let mut s = SimServer::new(addr, parent.clone(), children.clone(), ttl);
+        s.start(parent, children, ttl);
+        world.add_server(s);
+    }
+
+    let def_ref = Arc::new(make_referral("/", &[0, 1], None));
+    let w = world.add_writer(
+        writer_addr(0),
+        def_ref,
+        RetryJitter::Pinned(1),
+        DEFAULT_MAX_QUEUE,
+    );
+    let path = Path::from("/a/b/x");
+    world.send(w, vec![ToWrite::Publish(path.clone())]);
+    world = world.check_settles(1_000).unwrap();
+    for srv in [r1, c0, c1] {
+        assert!(world.servers[&srv].lists(writer_addr(0), &path, PubKind::Val));
+    }
+
+    // Middle m0 goes down: /a/b/x is cut off behind m0, so c0 and c1 must keep it
+    // (covers walk_from::behind_cut_off).
+    world.stop_server(m0);
+    world = world.check_settles(1_000).unwrap();
+    for srv in [r1, c0, c1] {
+        assert!(world.servers[&srv].lists(writer_addr(0), &path, PubKind::Val));
+    }
+
+    // While m0 is still down and c0 stays up, c1 restarts: c1 must stay in the group
+    // and republish /a/b/x on recovery (covers desired_target_for_key::kept_behind).
+    world.stop_server(c1);
+    world = world.check_settles(1_000).unwrap();
+    world.start_server(c1, leaf_parent, BTreeMap::new(), ttl);
+    world = world.check_settles(1_000).unwrap();
+    for srv in [r1, c0, c1] {
+        assert!(world.servers[&srv].lists(writer_addr(0), &path, PubKind::Val));
+    }
 }

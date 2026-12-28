@@ -32,6 +32,10 @@ impl Core {
             .is_some_and(|c| matches!(c.unavailable, Some(Unavailable::Failed(_))))
     }
 
+    pub(super) fn is_member_reconnecting(&self, addr: SocketAddr) -> bool {
+        self.members.get(&addr).is_some_and(|c| c.reconnecting)
+    }
+
     pub(super) fn member_mount(&self, addr: SocketAddr) -> &Path {
         self.members
             .get(&addr)
@@ -167,22 +171,19 @@ impl Core {
                 self.groups
                     .get_mut(&new_group)
                     .unwrap()
-                    .published
-                    .insert(key.clone(), pair.clone());
+                    .insert_published(key.clone(), pair.clone());
                 Some(pair)
             } else {
                 None
             }
         } else {
-            let removed =
-                self.groups.get_mut(&old_group).unwrap().published.swap_remove(key);
+            let removed = self.groups.get_mut(&old_group).unwrap().remove_published(key);
             let pair = override_entry.or(removed);
             if let Some((s, m)) = &pair {
                 self.groups
                     .get_mut(&new_group)
                     .unwrap()
-                    .published
-                    .insert(key.clone(), (*s, m.clone()));
+                    .insert_published(key.clone(), (*s, m.clone()));
                 self.desired.get_mut(key).unwrap().group = new_group;
             }
             pair
@@ -312,24 +313,41 @@ impl Core {
 
         queue.push_back((start, true));
         while let Some((cluster, is_default)) = queue.pop_front() {
-            let mut cluster_failed: SmallVec<[SocketAddr; 4]> = SmallVec::new();
-            let mut any_not_failed = false;
+            let mut cluster_members: SmallVec<[(SocketAddr, Option<&MemberCon>); 4]> =
+                SmallVec::new();
+            let mut cluster_failed: SmallVec<[(SocketAddr, &MemberCon); 4]> =
+                SmallVec::new();
+            let mut any_not_down = false;
+            let mut any_confirmed_up = false;
             for &addr in cluster.iter() {
                 if !reached.contains(&addr) {
                     reached.push(addr);
                 }
-                if self.is_member_failed(addr) {
-                    cluster_failed.push(addr);
-                } else {
-                    any_not_failed = true;
+                match self.members.get(&addr) {
+                    Some(c) if matches!(c.unavailable, Some(Unavailable::Failed(_))) => {
+                        cluster_failed.push((addr, c));
+                    }
+                    Some(c) => {
+                        cluster_members.push((addr, Some(c)));
+                        if !c.reconnecting {
+                            any_not_down = true;
+                            if c.unavailable.is_none() {
+                                any_confirmed_up = true;
+                            }
+                        }
+                    }
+                    None => {
+                        cluster_members.push((addr, None));
+                        any_not_down = true;
+                    }
                 }
             }
-            if !any_not_failed {
+            if !any_not_down {
                 cut_off = true;
                 if is_default {
                     default_cut_off = true;
                 } else {
-                    for &addr in cluster_failed.iter() {
+                    for &addr in cluster.iter() {
                         if !cut_off_failed.contains(&addr) {
                             cut_off_failed.push(addr);
                         }
@@ -338,10 +356,7 @@ impl Core {
                 continue;
             }
             let mut cluster_has_keeper = false;
-            for &addr in cluster.iter() {
-                if self.is_member_failed(addr) {
-                    continue;
-                }
+            for (addr, con) in cluster_members {
                 if visited.contains(&addr) {
                     if up_keepers.contains(&addr) {
                         cluster_has_keeper = true;
@@ -349,7 +364,11 @@ impl Core {
                     continue;
                 }
                 visited.push(addr);
-                match self.member_live_referral(now, addr, path) {
+                let referral = con.and_then(|c| {
+                    let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
+                    c.referred.lookup(now, mount, path)
+                });
+                match referral {
                     None => {
                         if !up_keepers.contains(&addr) {
                             up_keepers.push(addr);
@@ -364,9 +383,21 @@ impl Core {
                     }
                 }
             }
+            if !any_confirmed_up {
+                for &(addr, c) in cluster_failed.iter() {
+                    let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
+                    if c.referred.lookup_any(mount, path).is_some() {
+                        cut_off = true;
+                        if !cut_off_failed.contains(&addr) {
+                            cut_off_failed.push(addr);
+                        }
+                    }
+                }
+            }
             if cluster_has_keeper {
-                for &addr in cluster_failed.iter() {
-                    if !failed_keepers.contains(&addr) {
+                for &(addr, _) in cluster_failed.iter() {
+                    if !cut_off_failed.contains(&addr) && !failed_keepers.contains(&addr)
+                    {
                         failed_keepers.push(addr);
                     }
                 }
@@ -383,7 +414,7 @@ impl Core {
             while let Some(u) = bq.pop_front() {
                 let Some(con) = self.members.get(&u) else { continue };
                 let mount = con.mount.as_ref().unwrap_or(&self.default_ref.path);
-                if let Some((_, next_set)) = con.referred.lookup(now, mount, path) {
+                if let Some((_, next_set)) = con.referred.lookup_any(mount, path) {
                     for &m in next_set.iter() {
                         if !behind_cut_off.contains(&m) {
                             behind_cut_off.push(m);
@@ -432,29 +463,18 @@ impl Core {
             }
         }
         if walk.cut_off {
-            let mut kept_behind = false;
-            if let Some(cur_set) = cur_members.as_ref() {
-                for &m in cur_set.iter() {
-                    let behind = walk.behind_cut_off.contains(&m)
-                        && !self.is_member_failed(m)
-                        && self.member_live_referral(now, m, &key.path).is_none();
-                    let same_cut_off = walk.cut_off_failed.contains(&m);
-                    if (behind || same_cut_off) && !next.contains(&m) {
-                        next.push(m);
-                        if behind {
-                            kept_behind = true;
-                        }
-                    }
-                }
-                if kept_behind {
-                    for &m in cur_set.iter() {
-                        if walk.behind_cut_off.contains(&m)
-                            && self.is_member_failed(m)
-                            && !next.contains(&m)
-                        {
-                            next.push(m);
-                        }
-                    }
+            let migrating = self.migrating.get(key);
+            for &m in cur_members
+                .iter()
+                .flat_map(|s| s.iter())
+                .chain(migrating.iter().flat_map(|h| h.iter()))
+            {
+                let behind = walk.behind_cut_off.contains(&m)
+                    && self.member_live_referral(now, m, &key.path).is_none();
+                let same_cut_off = cur_members.as_ref().is_some_and(|s| s.contains(&m))
+                    && walk.cut_off_failed.contains(&m);
+                if (behind || same_cut_off) && !next.contains(&m) {
+                    next.push(m);
                 }
             }
             if next.is_empty() {
@@ -624,7 +644,7 @@ impl Core {
                         if g.retry_at.is_none() {
                             g.schedule_retry(now);
                         }
-                    } else if self.key_accepted_by_live_member_in_group(key, seq) {
+                    } else if self.key_accepted_by_live_member_in_group(now, key, seq) {
                         self.release_migrating(key, seq, extra_unpubs);
                     }
                     (None, false)
@@ -642,14 +662,17 @@ impl Core {
         key: &PubKey,
         seq: u64,
     ) -> bool {
-        self.waves.values().any(|w| {
-            w.reclaim.is_none()
-                && w.pending_members.contains(&addr)
-                && w.items.iter().any(|it| {
-                    PubKey::is_publish(&it.msg)
-                        && it.key.as_ref() == Some(key)
-                        && it.seq == seq
-                })
+        let Some(kf) = self.in_flight_keys.get(key) else { return false };
+        kf.waves.iter().any(|&(wid, idx)| {
+            self.waves.get(&wid).is_some_and(|w| {
+                w.reclaim.is_none()
+                    && w.pending_members.contains(&addr)
+                    && w.items.get(idx).is_some_and(|it| {
+                        PubKey::is_publish(&it.msg)
+                            && it.key.as_ref() == Some(key)
+                            && it.seq >= seq
+                    })
+            })
         })
     }
 
@@ -772,7 +795,7 @@ impl Core {
                         if g.retry_at.is_none() {
                             g.schedule_retry(now);
                         }
-                    } else if self.key_accepted_by_live_member_in_group(&key, seq) {
+                    } else if self.key_accepted_by_live_member_in_group(now, &key, seq) {
                         self.release_migrating(&key, seq, &mut extra_unpubs);
                     }
                 }
@@ -823,6 +846,11 @@ impl Core {
             if g.id == self.default_group && !default_has_referrals {
                 continue;
             }
+            if let Some(p) = prefix
+                && !g.may_match_prefix(p)
+            {
+                continue;
+            }
             for (k, (seq, msg)) in g.published.iter() {
                 if prefix.is_none_or(|p| self.referral_prefix_matches_path(p, &k.path)) {
                     keys.push((g.id, k.clone(), *seq, msg.clone()));
@@ -832,7 +860,86 @@ impl Core {
         self.reconcile_key_list(now, keys, out);
     }
 
-    /// True if `addr` is reached by `walk_path` for some published path, or is
+    pub(super) fn reconcile_member_groups(
+        &mut self,
+        now: Instant,
+        addr: SocketAddr,
+        out: &mut Vec<Output>,
+    ) {
+        if self.desired.is_empty() {
+            return;
+        }
+        if self.default_set.contains(&addr) {
+            self.reconcile_groups(now, None, out);
+            return;
+        }
+        let mut prefixes: LPooled<Vec<Path>> = LPooled::take();
+        if let Some(ps) = self.referred_by.get(&addr) {
+            for p in ps.iter() {
+                if !prefixes.contains(p) {
+                    prefixes.push(p.clone());
+                }
+            }
+        }
+        if let Some(con) = self.members.get(&addr) {
+            for (p, _) in con.referred.live_entries(now) {
+                if !prefixes.contains(&p) {
+                    prefixes.push(p);
+                }
+            }
+        }
+        for con in self.members.values() {
+            for (p, set) in con.referred.live_entries(now) {
+                if set.contains(&addr) && !prefixes.contains(&p) {
+                    prefixes.push(p);
+                }
+            }
+        }
+        for (p, r) in self.router.live_entries(now) {
+            if r.addrs.iter().any(|(a, _)| *a == addr) && !prefixes.contains(p) {
+                prefixes.push(p.clone());
+            }
+        }
+        if prefixes.iter().any(|p| &**p == "/") {
+            self.reconcile_groups(now, None, out);
+            return;
+        }
+        let mut addr_groups: LPooled<Vec<GroupId>> = LPooled::take();
+        if let Some(con) = self.members.get(&addr) {
+            addr_groups.extend_from_slice(&con.groups);
+        }
+        if addr_groups.is_empty() && prefixes.is_empty() {
+            return;
+        }
+        let default_has_referrals = self
+            .default_set
+            .iter()
+            .any(|m| self.members.get(m).is_some_and(|c| !c.referred.is_empty()));
+        let mut keys: LPooled<Vec<(GroupId, PubKey, u64, ToWrite)>> = LPooled::take();
+        for g in self.ordered_groups() {
+            if g.published.is_empty() {
+                continue;
+            }
+            if addr_groups.contains(&g.id) {
+                for (k, (seq, msg)) in g.published.iter() {
+                    keys.push((g.id, k.clone(), *seq, msg.clone()));
+                }
+                continue;
+            }
+            if prefixes.is_empty()
+                || (g.id == self.default_group && !default_has_referrals)
+                || !prefixes.iter().any(|p| g.may_match_prefix(p))
+            {
+                continue;
+            }
+            for (k, (seq, msg)) in g.published.iter() {
+                if prefixes.iter().any(|p| Path::is_parent(p, &k.path)) {
+                    keys.push((g.id, k.clone(), *seq, msg.clone()));
+                }
+            }
+        }
+        self.reconcile_key_list(now, keys, out);
+    }
     /// non-failed and holds a live referral targeting a non-empty Cluster group.
     pub(super) fn member_needed_by_walk(&self, now: Instant, addr: SocketAddr) -> bool {
         if self.desired.is_empty() {
@@ -1181,7 +1288,20 @@ impl Core {
             return true;
         }
         let walk = self.walk_path(now, path);
-        walk.default_cut_off || probe_members.iter().any(|m| walk.reached.contains(m))
+        if walk.default_cut_off || probe_members.iter().any(|m| walk.reached.contains(m))
+        {
+            return true;
+        }
+        probe_members.iter().any(|m| {
+            self.members.get(m).is_some_and(|con| {
+                let mount = con.mount.as_ref().unwrap_or(&self.default_ref.path);
+                con.referred.lookup_any(mount, path).is_some_and(|(_, ref_set)| {
+                    self.groups.values().any(|g| {
+                        matches!(&g.target, Target::Cluster(set) if !g.published.is_empty() && set.shares_member(ref_set))
+                    })
+                })
+            })
+        })
     }
 
     pub(super) fn launch_reclaim_probe(
@@ -1299,7 +1419,6 @@ impl Core {
         let reclaim = ReclaimState {
             from_group,
             prefix,
-            any_reply: false,
             served: false,
             replied_members: LPooled::take(),
             accepted_by: LPooled::take(),
@@ -1563,7 +1682,17 @@ impl Core {
             }
         }
         for (p, set) in sibling_refs.drain(..) {
-            if self.has_any_reclaim_probe_for_member(addr, &p)
+            let holds_under_p = self.members.get(&addr).is_some_and(|con| {
+                con.groups.iter().any(|gid| {
+                    self.groups.get(gid).is_some_and(|g| {
+                        g.published
+                            .keys()
+                            .any(|k| self.member_prefix_matches_path(addr, &p, &k.path))
+                    })
+                })
+            });
+            if !holds_under_p
+                && self.has_any_reclaim_probe_for_member(addr, &p)
                 && let Some(con) = self.members.get_mut(&addr)
             {
                 con.referred.insert_stale_if_absent(p, set);
@@ -1619,13 +1748,13 @@ impl Core {
             for (k, (s, m)) in old_g.published.drain(..) {
                 moved.push((k, s, m));
             }
-            let def_map = &mut self.groups.get_mut(&default_gid).unwrap().published;
+            let def_g = self.groups.get_mut(&default_gid).unwrap();
             for (k, s, m) in moved.drain(..) {
                 if let Some(meta) = self.desired.get_mut(&k)
                     && meta.group == old_gid
                 {
                     meta.group = default_gid;
-                    def_map.insert(k, (s, m));
+                    def_g.insert_published(k, (s, m));
                 }
             }
         }
@@ -1802,27 +1931,28 @@ impl Core {
             if r.addrs.iter().any(|(a, _)| *a == addr) {
                 continue;
             }
-            let _r = match seen_refs.iter().find(|prev| referral_same(prev, &r)) {
-                Some(existing) => existing.clone(),
-                None => {
-                    let arc = Arc::new(r);
-                    if self.record_referral_no_reconcile(now, addr, &arc, out)
-                        && !changed_prefixes.contains(&arc.path)
-                    {
-                        changed_prefixes.push(arc.path.clone());
-                    }
-                    seen_refs.push(arc.clone());
-                    arc
+            if !seen_refs.iter().any(|prev| referral_same(prev, &r)) {
+                let arc = Arc::new(r);
+                if self.record_referral_no_reconcile(now, addr, &arc, out)
+                    && !changed_prefixes.contains(&arc.path)
+                {
+                    changed_prefixes.push(arc.path.clone());
                 }
-            };
+                seen_refs.push(arc);
+            }
             if self.remove_from_holding(addr, &key) {
                 dirty.push(key.path.clone());
             }
-            let pending_on_addr = self.waves.values().any(|w| {
-                w.pending_members.contains(&addr)
-                    && w.items.iter().any(|it| {
-                        PubKey::is_publish(&it.msg) && it.key.as_ref() == Some(&key)
+            let pending_on_addr = self.in_flight_keys.get(&key).is_some_and(|kf| {
+                kf.waves.iter().any(|&(wid, idx)| {
+                    self.waves.get(&wid).is_some_and(|w| {
+                        w.pending_members.contains(&addr)
+                            && w.items.get(idx).is_some_and(|it| {
+                                PubKey::is_publish(&it.msg)
+                                    && it.key.as_ref() == Some(&key)
+                            })
                     })
+                })
             });
             if !pending_on_addr
                 && let Some(kf) = self.in_flight_keys.get_mut(&key)
@@ -1845,14 +1975,19 @@ impl Core {
             let mut key_excluded: LPooled<Vec<SocketAddr>> = LPooled::take();
             key_excluded.push(addr);
             let mut key_hops = 1_usize;
-            for w in self.waves.values() {
-                if w.pending_members.contains(&addr)
-                    && w.items.iter().any(|it| it.key.as_ref() == Some(&key))
-                {
-                    key_hops = key_hops.max(w.hops + 1);
-                    for &ex in w.excluded.iter() {
-                        if !key_excluded.contains(&ex) {
-                            key_excluded.push(ex);
+            if let Some(kf) = self.in_flight_keys.get(&key) {
+                for &(wid, idx) in kf.waves.iter() {
+                    if let Some(w) = self.waves.get(&wid)
+                        && w.pending_members.contains(&addr)
+                        && w.items
+                            .get(idx)
+                            .is_some_and(|it| it.key.as_ref() == Some(&key))
+                    {
+                        key_hops = key_hops.max(w.hops + 1);
+                        for &ex in w.excluded.iter() {
+                            if !key_excluded.contains(&ex) {
+                                key_excluded.push(ex);
+                            }
                         }
                     }
                 }
@@ -1916,7 +2051,6 @@ impl Core {
     ) {
         {
             let rc = wave.reclaim.as_mut().unwrap();
-            rc.any_reply = true;
             if !rc.replied_members.contains(&member_addr) {
                 rc.replied_members.push(member_addr);
             }
@@ -1955,7 +2089,7 @@ impl Core {
                     let mut ignored: LPooled<Vec<Path>> = LPooled::take();
                     self.clear_member_referred(member_addr, &key.path, &mut ignored);
                     if let Some(seq) = wave.items.first().map(|it| it.seq) {
-                        self.settle_pending_publish_for_key(key, seq, out);
+                        self.settle_pending_publish_for_key(now, key, seq, out);
                     }
                 }
                 let rc = wave.reclaim.as_mut().unwrap();
@@ -1983,11 +2117,12 @@ impl Core {
     pub(super) fn finish_reclaim_wave(
         &mut self,
         now: Instant,
+        wave_id: WaveId,
         mut wave: Wave,
         out: &mut Vec<Output>,
     ) {
         let Some(mut rc) = wave.reclaim.take() else {
-            self.finish_wave_items(now, wave.wire_op, &wave.items, out);
+            self.finish_wave_items(now, wave_id, wave.wire_op, &wave.items, out);
             return;
         };
         let Some(item) = wave.items.drain(..).next() else {
@@ -2116,7 +2251,6 @@ impl Core {
                 let next_rc = ReclaimState {
                     from_group: rc.from_group,
                     prefix: rc.prefix.clone(),
-                    any_reply: false,
                     served: false,
                     replied_members: LPooled::take(),
                     accepted_by: LPooled::take(),
@@ -2138,7 +2272,7 @@ impl Core {
         if !launched_hop {
             self.reconcile_groups(now, Some(&rc.prefix), out);
         }
-        self.finish_wave_keys(now, wave.wire_op, sample_key.as_ref(), out);
+        self.finish_wave_keys(now, wave_id, wave.wire_op, sample_key.as_ref(), out);
         self.drain_pending_reclaim_probes(now, out);
         self.reap_idle_members(now, out);
     }

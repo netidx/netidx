@@ -67,7 +67,6 @@ fn clone_reclaim_state(src: &ReclaimState) -> ReclaimState {
     ReclaimState {
         from_group: src.from_group,
         prefix: src.prefix.clone(),
-        any_reply: src.any_reply,
         served: src.served,
         replied_members: clone_lpooled_vec(&src.replied_members),
         accepted_by: clone_lpooled_vec(&src.accepted_by),
@@ -91,6 +90,7 @@ fn clone_key_flight(src: &KeyFlight) -> KeyFlight {
         active_waves: src.active_waves,
         last_counted_op: src.last_counted_op,
         wire: src.wire.clone(),
+        waves: src.waves.clone(),
     }
 }
 
@@ -104,6 +104,7 @@ impl Core {
                     id: g.id,
                     target: g.target.clone(),
                     published: g.published.clone(),
+                    path_lcp: g.path_lcp.clone(),
                     retry_at: g.retry_at,
                     retry_backoff: g.retry_backoff,
                 },
@@ -133,11 +134,13 @@ impl Core {
                     queued: con.queued.iter().map(clone_queued_op).collect(),
                     in_flight_op: con.in_flight_op.as_ref().map(clone_in_flight_op),
                     unavailable: con.unavailable,
+                    reconnecting: con.reconnecting,
                     refused: con.refused.clone(),
                     referred: clone_member_referrals(&con.referred),
                     in_flight: con.in_flight,
                     sent_keys: con.sent_keys.clone(),
                     repub_sent_keys: con.repub_sent_keys.clone(),
+                    repub_unpub_keys: con.repub_unpub_keys.clone(),
                     pending_cleanup_since: con.pending_cleanup_since,
                 },
             );
@@ -350,6 +353,10 @@ pub(super) struct SimWriter {
     /// `server -> key -> None (still published) | Some(unpub_started_at)`.
     pub(super) may_have_published:
         BTreeMap<SocketAddr, BTreeMap<PubKey, Option<Instant>>>,
+    /// Servers that have confirmed listing each published key since it was last
+    /// published and have not been legitimately migrated away while reachable.
+    /// Used to verify the cut-off property ("leave it where it was").
+    pub(super) cut_off_holders: BTreeMap<PubKey, BTreeSet<SocketAddr>>,
 }
 
 impl SimWriter {
@@ -368,6 +375,7 @@ impl SimWriter {
             server_referrals: self.server_referrals.clone(),
             ever_referred: self.ever_referred.clone(),
             may_have_published: self.may_have_published.clone(),
+            cut_off_holders: self.cut_off_holders.clone(),
         }
     }
 
@@ -393,6 +401,7 @@ impl SimWriter {
 pub(super) struct ReferralWalk {
     pub(super) keepers: BTreeSet<SocketAddr>,
     pub(super) referred_servers: BTreeSet<SocketAddr>,
+    pub(super) behind_cut_off: BTreeSet<SocketAddr>,
     pub(super) leads_to_down: bool,
     pub(super) cut_off: bool,
     pub(super) cycle: bool,
@@ -468,6 +477,7 @@ impl SimWorld {
             server_referrals: BTreeMap::new(),
             ever_referred,
             may_have_published: BTreeMap::new(),
+            cut_off_holders: BTreeMap::new(),
         });
         idx
     }
@@ -757,6 +767,7 @@ impl SimWorld {
                         all_publish_valid = false;
                         w.values.remove(p);
                         let key = PubKey { path: p.clone(), kind: PubKind::Val };
+                        w.cut_off_holders.remove(&key);
                         for map in w.may_have_published.values_mut() {
                             if let Some(slot) = map.get_mut(&key)
                                 && slot.is_none()
@@ -769,6 +780,7 @@ impl SimWorld {
                         all_publish_valid = false;
                         w.defaults.remove(p);
                         let key = PubKey { path: p.clone(), kind: PubKind::Default };
+                        w.cut_off_holders.remove(&key);
                         for map in w.may_have_published.values_mut() {
                             if let Some(slot) = map.get_mut(&key)
                                 && slot.is_none()
@@ -781,6 +793,7 @@ impl SimWorld {
                         all_publish_valid = false;
                         w.values.clear();
                         w.defaults.clear();
+                        w.cut_off_holders.clear();
                         for map in w.may_have_published.values_mut() {
                             for slot in map.values_mut() {
                                 if slot.is_none() {
@@ -818,6 +831,7 @@ impl SimWorld {
             let w = &mut self.writers[w_idx];
             w.values.clear();
             w.defaults.clear();
+            w.cut_off_holders.clear();
             for map in w.may_have_published.values_mut() {
                 for slot in map.values_mut() {
                     if slot.is_none() {
@@ -835,6 +849,7 @@ impl SimWorld {
         let w = &mut self.writers[w_idx];
         w.default_addrs = new_ref.addrs.iter().map(|(a, _)| *a).collect();
         w.default_path = new_ref.path.clone();
+        w.cut_off_holders.clear();
         w.ever_referred
             .entry((w.default_path.clone(), false))
             .or_default()
@@ -883,6 +898,7 @@ impl SimWorld {
             server_referrals: BTreeMap::new(),
             ever_referred,
             may_have_published: BTreeMap::new(),
+            cut_off_holders: BTreeMap::new(),
         };
     }
 
@@ -919,11 +935,64 @@ impl SimWorld {
         }
     }
 
+    fn prune_cut_off_holders_before_down(&mut self) {
+        for w_idx in 0..self.writers.len() {
+            let keys: Vec<PubKey> =
+                self.writers[w_idx].cut_off_holders.keys().cloned().collect();
+            for key in keys {
+                let walk = self.walk_referrals(w_idx, &key.path);
+                if !walk.cut_off
+                    && let Some(hs) = self.writers[w_idx].cut_off_holders.get_mut(&key)
+                {
+                    hs.retain(|h| walk.keepers.contains(h));
+                    if hs.is_empty() {
+                        self.writers[w_idx].cut_off_holders.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn prune_cut_off_holders_on_down(&mut self) {
+        for w_idx in 0..self.writers.len() {
+            let keys: Vec<PubKey> =
+                self.writers[w_idx].cut_off_holders.keys().cloned().collect();
+            for key in keys {
+                let walk = self.walk_referrals(w_idx, &key.path);
+                if !walk.cut_off {
+                    continue;
+                }
+                let is_def = key.kind == PubKind::Default;
+                let any_reachable_behind =
+                    self.writers[w_idx].cut_off_holders.get(&key).is_some_and(|hs| {
+                        hs.iter().any(|&h| {
+                            walk.behind_cut_off.contains(&h)
+                                && self.server_reachable(h)
+                                && self.servers.get(&h).is_some_and(|s| {
+                                    s.check_referral(&key.path).is_none()
+                                        && !s.is_denied(&key.path, is_def)
+                                })
+                        })
+                    });
+                if !any_reachable_behind
+                    && let Some(hs) = self.writers[w_idx].cut_off_holders.get_mut(&key)
+                {
+                    hs.retain(|h| !walk.behind_cut_off.contains(h));
+                    if hs.is_empty() {
+                        self.writers[w_idx].cut_off_holders.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn stop_server(&mut self, addr: SocketAddr) {
+        self.prune_cut_off_holders_before_down();
         if let Some(s) = self.servers.get_mut(&addr) {
             s.stop();
         }
         self.kill_conns_for_server(addr);
+        self.prune_cut_off_holders_on_down();
     }
 
     pub(super) fn start_server(
@@ -942,6 +1011,19 @@ impl SimWorld {
             s.start(parent, children, writer_ttl);
             self.servers.insert(addr, s);
         }
+        self.prune_cut_off_holders_before_down();
+        for w in self.writers.iter_mut() {
+            w.cut_off_holders.retain(|key, hs| {
+                let is_def = key.kind == PubKind::Default;
+                if self.servers.get(&addr).is_some_and(|s| {
+                    s.check_referral(&key.path).is_some()
+                        || s.is_denied(&key.path, is_def)
+                }) {
+                    hs.remove(&addr);
+                }
+                !hs.is_empty()
+            });
+        }
     }
 
     pub(super) fn reload_server(
@@ -953,14 +1035,19 @@ impl SimWorld {
         if let Some(s) = self.servers.get_mut(&addr) {
             s.reload(parent, children);
         }
+        self.prune_cut_off_holders_before_down();
     }
 
     pub(super) fn set_link(&mut self, addr: SocketAddr, cut: bool) {
+        if cut {
+            self.prune_cut_off_holders_before_down();
+        }
         if let Some(s) = self.servers.get_mut(&addr) {
             s.link_cut = cut;
         }
         if cut {
             self.kill_conns_for_server(addr);
+            self.prune_cut_off_holders_on_down();
         }
     }
 
@@ -1131,32 +1218,77 @@ impl SimWorld {
         msg: &ToWrite,
         reply: &FromWrite,
     ) {
-        let w = &mut self.writers[w_idx];
         match msg {
             ToWrite::Clear => {
                 if matches!(reply, FromWrite::Unpublished | FromWrite::Referral(_)) {
-                    w.may_have_published.remove(&srv_addr);
+                    self.writers[w_idx].may_have_published.remove(&srv_addr);
+                    let keys: Vec<PubKey> = self.writers[w_idx]
+                        .cut_off_holders
+                        .iter()
+                        .filter_map(|(k, hs)| hs.contains(&srv_addr).then(|| k.clone()))
+                        .collect();
+                    for k in keys {
+                        let walk = self.walk_referrals(w_idx, &k.path);
+                        if !walk.cut_off || !walk.behind_cut_off.contains(&srv_addr) {
+                            if let Some(hs) =
+                                self.writers[w_idx].cut_off_holders.get_mut(&k)
+                            {
+                                hs.remove(&srv_addr);
+                                if hs.is_empty() {
+                                    self.writers[w_idx].cut_off_holders.remove(&k);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
                 if matches!(reply, FromWrite::Unpublished | FromWrite::Referral(_))
                     && let Some(key) = PubKey::from_write(msg)
-                    && let Some(map) = w.may_have_published.get_mut(&srv_addr)
                 {
-                    map.remove(&key);
-                    if map.is_empty() {
-                        w.may_have_published.remove(&srv_addr);
+                    if let Some(map) =
+                        self.writers[w_idx].may_have_published.get_mut(&srv_addr)
+                    {
+                        map.remove(&key);
+                        if map.is_empty() {
+                            self.writers[w_idx].may_have_published.remove(&srv_addr);
+                        }
+                    }
+                    if self.writers[w_idx]
+                        .cut_off_holders
+                        .get(&key)
+                        .is_some_and(|hs| hs.contains(&srv_addr))
+                    {
+                        let walk = self.walk_referrals(w_idx, &key.path);
+                        if !walk.cut_off || !walk.behind_cut_off.contains(&srv_addr) {
+                            if let Some(hs) =
+                                self.writers[w_idx].cut_off_holders.get_mut(&key)
+                            {
+                                hs.remove(&srv_addr);
+                                if hs.is_empty() {
+                                    self.writers[w_idx].cut_off_holders.remove(&key);
+                                }
+                            }
+                        }
                     }
                 }
             }
             _ => {
                 if matches!(reply, FromWrite::Referral(_) | FromWrite::Denied)
                     && let Some(key) = PubKey::from_write(msg)
-                    && let Some(map) = w.may_have_published.get_mut(&srv_addr)
                 {
-                    map.remove(&key);
-                    if map.is_empty() {
-                        w.may_have_published.remove(&srv_addr);
+                    let w = &mut self.writers[w_idx];
+                    if let Some(map) = w.may_have_published.get_mut(&srv_addr) {
+                        map.remove(&key);
+                        if map.is_empty() {
+                            w.may_have_published.remove(&srv_addr);
+                        }
+                    }
+                    if let Some(hs) = w.cut_off_holders.get_mut(&key) {
+                        hs.remove(&srv_addr);
+                        if hs.is_empty() {
+                            w.cut_off_holders.remove(&key);
+                        }
                     }
                 }
             }
@@ -1209,6 +1341,7 @@ impl SimWorld {
                         && matches!(r, FromWrite::Published)
                         && let Some(k) = PubKey::from_write(m)
                     {
+                        let cut_off = self.walk_referrals(w_idx, &k.path).cut_off;
                         let w = &mut self.writers[w_idx];
                         for p in w.pending_sends.values_mut() {
                             if *seq >= p.min_seq && p.publishes.contains(&k) {
@@ -1219,6 +1352,12 @@ impl SimWorld {
                             }
                         }
                         let status = if w.publishes(&k.path, k.kind) {
+                            if !cut_off && w.core.desired_seq(&k) == Some(*seq) {
+                                w.cut_off_holders
+                                    .entry(k.clone())
+                                    .or_default()
+                                    .insert(srv_addr);
+                            }
                             None
                         } else {
                             Some(self.now)
@@ -1268,8 +1407,24 @@ impl SimWorld {
                 }
                 // Entries in `sent_keys` were sent AFTER `prefix` (including any `Clear`).
                 let now = self.now;
+                let mut record_repub_holders: Vec<PubKey> = Vec::new();
+                if complete {
+                    for key in &sent_keys {
+                        if self.writers[w_idx].publishes(&key.path, key.kind)
+                            && !replies.iter().any(|(rk, _, rr)| {
+                                rk == key && !matches!(rr, FromWrite::Published)
+                            })
+                            && !self.walk_referrals(w_idx, &key.path).cut_off
+                        {
+                            record_repub_holders.push(key.clone());
+                        }
+                    }
+                }
                 {
                     let w = &mut self.writers[w_idx];
+                    for key in record_repub_holders {
+                        w.cut_off_holders.entry(key).or_default().insert(srv_addr);
+                    }
                     for key in &sent_keys {
                         let status = if w.publishes(&key.path, key.kind) {
                             None
@@ -1292,13 +1447,19 @@ impl SimWorld {
                             server_gen,
                         );
                     }
-                    if matches!(r, FromWrite::Referral(_) | FromWrite::Denied)
-                        && let Some(map) =
-                            self.writers[w_idx].may_have_published.get_mut(&srv_addr)
-                    {
-                        map.remove(key);
-                        if map.is_empty() {
-                            self.writers[w_idx].may_have_published.remove(&srv_addr);
+                    if matches!(r, FromWrite::Referral(_) | FromWrite::Denied) {
+                        let w = &mut self.writers[w_idx];
+                        if let Some(map) = w.may_have_published.get_mut(&srv_addr) {
+                            map.remove(key);
+                            if map.is_empty() {
+                                w.may_have_published.remove(&srv_addr);
+                            }
+                        }
+                        if let Some(hs) = w.cut_off_holders.get_mut(key) {
+                            hs.remove(&srv_addr);
+                            if hs.is_empty() {
+                                w.cut_off_holders.remove(key);
+                            }
                         }
                     }
                 }
@@ -1322,6 +1483,20 @@ impl SimWorld {
                 if self.record_trace {
                     self.output_trace
                         .push(format!("  <- w{w_idx}@{srv_addr} Lost({reason:?})"));
+                }
+                // Delivering Lost for a reachable server (a transient socket drop)
+                // makes Core view it as Failed even though SimServer still sees it as up,
+                // which can legitimately end a cut-off or drop a disagreeing sibling.
+                if self.server_reachable(srv_addr) {
+                    let w = &mut self.writers[w_idx];
+                    if w.server_referrals.get(&srv_addr).is_some_and(|m| !m.is_empty()) {
+                        w.cut_off_holders.clear();
+                    } else {
+                        w.cut_off_holders.retain(|_, hs| {
+                            hs.remove(&srv_addr);
+                            !hs.is_empty()
+                        });
+                    }
                 }
                 self.conns.remove(&con_id);
                 self.step_core(w_idx, Input::Lost { con: con_id, reason });
@@ -1436,6 +1611,8 @@ impl SimWorld {
         let w = &self.writers[w_idx];
         let mut keepers = BTreeSet::new();
         let mut referred_servers = BTreeSet::new();
+        let mut behind_cut_off = BTreeSet::new();
+        let mut cut_off_clusters: Vec<Vec<SocketAddr>> = Vec::new();
         let mut visited = BTreeSet::new();
         let mut queue: VecDeque<Vec<SocketAddr>> = VecDeque::new();
         let mut leads_to_down = false;
@@ -1455,6 +1632,7 @@ impl SimWorld {
             }
             if !any_up {
                 cut_off = true;
+                cut_off_clusters.push(cluster);
                 continue;
             }
             for addr in cluster {
@@ -1474,8 +1652,58 @@ impl SimWorld {
                 }
             }
         }
+        if !cut_off_clusters.is_empty() {
+            let mut bq: VecDeque<Vec<SocketAddr>> = cut_off_clusters.into();
+            let mut bvis: BTreeSet<SocketAddr> = visited.clone();
+            while let Some(cluster) = bq.pop_front() {
+                let any_up = cluster.iter().any(|&a| self.server_reachable(a));
+                for u in cluster {
+                    if any_up && !self.server_reachable(u) {
+                        continue;
+                    }
+                    if !bvis.insert(u) {
+                        continue;
+                    }
+                    let next_addrs: Option<Vec<SocketAddr>> = if any_up {
+                        self.servers[&u]
+                            .check_referral(path)
+                            .map(|r| r.addrs.iter().map(|(a, _)| *a).collect())
+                    } else {
+                        w.server_referrals.get(&u).and_then(|refs| {
+                            let child = refs
+                                .iter()
+                                .filter(|((p, is_parent), _)| {
+                                    !*is_parent && Path::is_parent(p, path)
+                                })
+                                .max_by_key(|((p, _), _)| Path::levels(p))
+                                .map(|(_, (targets, _, _))| targets.clone());
+                            child.or_else(|| {
+                                refs.iter()
+                                    .find(|((p, is_parent), _)| {
+                                        *is_parent && !Path::is_parent(p, path)
+                                    })
+                                    .map(|(_, (targets, _, _))| targets.clone())
+                            })
+                        })
+                    };
+                    if let Some(targets) = next_addrs {
+                        for &m in &targets {
+                            behind_cut_off.insert(m);
+                        }
+                        bq.push_back(targets);
+                    }
+                }
+            }
+        }
         let cycle = saw_referral && keepers.is_empty() && !cut_off;
-        ReferralWalk { keepers, referred_servers, leads_to_down, cut_off, cycle }
+        ReferralWalk {
+            keepers,
+            referred_servers,
+            behind_cut_off,
+            leads_to_down,
+            cut_off,
+            cycle,
+        }
     }
 
     pub(super) fn is_settled(&self) -> bool {
@@ -1799,6 +2027,37 @@ impl SimWorld {
                             errs.push(format!(
                                 "Found: writer {w_idx} keeper {keeper} has {} with flags {got}, expected {want_flags} (written {written:?})",
                                 key.path
+                            ));
+                        }
+                    }
+                }
+                // Kept (cut-off): while a cluster on the way to `key` is down, leave
+                // `key` on the reachable servers behind that cut-off that already held it.
+                if walk.cut_off
+                    && Path::is_absolute(&*key.path)
+                    && let Some(holders) = w.cut_off_holders.get(key)
+                {
+                    for &holder in holders {
+                        if !walk.behind_cut_off.contains(&holder)
+                            || !self.server_reachable(holder)
+                        {
+                            continue;
+                        }
+                        let srv = &self.servers[&holder];
+                        if srv.check_referral(&key.path).is_some()
+                            || srv.is_denied(&key.path, is_def)
+                        {
+                            continue;
+                        }
+                        if !srv.lists(w.write_addr, &key.path, key.kind) {
+                            let grp = w
+                                .core
+                                .desired
+                                .get(key)
+                                .map(|m| &w.core.groups[&m.group].target);
+                            errs.push(format!(
+                                "Kept: writer {w_idx} cut-off holder {holder} no longer lists {:?} {} (grp={grp:?}, behind={:?})",
+                                key.kind, key.path, walk.behind_cut_off
                             ));
                         }
                     }

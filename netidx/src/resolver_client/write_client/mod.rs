@@ -172,23 +172,25 @@ impl MemberReferrals {
         }
     }
 
-    fn lookup(
+    fn lookup_inner<const CONFIRMED_ONLY: bool>(
         &self,
-        now: Instant,
+        now: Option<Instant>,
         mount: &Path,
         path: &Path,
     ) -> Option<(&str, &MemberSet)> {
         if !self.children.is_empty() {
             for anc in path_ancestors(path) {
                 if let Some((k, e)) = self.children.get_key_value(anc)
-                    && e.exp.is_none_or(|t| t > now)
+                    && (!CONFIRMED_ONLY || !e.stale)
+                    && now.is_none_or(|now| e.exp.is_none_or(|t| t > now))
                 {
                     return Some((&**k, &e.target));
                 }
             }
         }
         if let Some(e) = &self.parent
-            && e.exp.is_none_or(|t| t > now)
+            && (!CONFIRMED_ONLY || !e.stale)
+            && now.is_none_or(|now| e.exp.is_none_or(|t| t > now))
             && (&**mount == "/" || !Path::is_parent(mount, path))
         {
             return Some(("/", &e.target));
@@ -196,36 +198,37 @@ impl MemberReferrals {
         None
     }
 
-    // CR claude for gemini: [structure/low] This is lookup with a check for stale,
+    fn lookup(
+        &self,
+        now: Instant,
+        mount: &Path,
+        path: &Path,
+    ) -> Option<(&str, &MemberSet)> {
+        self.lookup_inner::<false>(Some(now), mount, path)
+    }
+
+    fn lookup_any(&self, mount: &Path, path: &Path) -> Option<(&str, &MemberSet)> {
+        self.lookup_inner::<false>(None, mount, path)
+    }
+
+    // XCR claude for gemini: [structure/low] This is lookup with a check for stale,
     // and clear_stale_for_path is clear_for_path with one; share the body. Left
     // over elsewhere: ReclaimState::any_reply is only ever set,
     // handle_member_referred builds a _r that nothing reads, and target_matches in
     // handle_published_reply has a same_gen clause that the next one covers.
     // (rv-client-79)
+    // 2026-12-27 gemini: Unified lookup/lookup_confirmed/lookup_any via
+    // lookup_inner<CONFIRMED_ONLY> and clear_for_path/clear_stale_for_path via
+    // clear_path_inner<STALE_ONLY> in MemberReferrals; removed write-only
+    // ReclaimState::any_reply, unused _r in handle_member_referred, and redundant
+    // same_gen clause in handle_published_reply.
     fn lookup_confirmed(
         &self,
         now: Instant,
         mount: &Path,
         path: &Path,
     ) -> Option<(&str, &MemberSet)> {
-        if !self.children.is_empty() {
-            for anc in path_ancestors(path) {
-                if let Some((k, e)) = self.children.get_key_value(anc)
-                    && !e.stale
-                    && e.exp.is_none_or(|t| t > now)
-                {
-                    return Some((&**k, &e.target));
-                }
-            }
-        }
-        if let Some(e) = &self.parent
-            && !e.stale
-            && e.exp.is_none_or(|t| t > now)
-            && (&**mount == "/" || !Path::is_parent(mount, path))
-        {
-            return Some(("/", &e.target));
-        }
-        None
+        self.lookup_inner::<true>(Some(now), mount, path)
     }
 
     fn matches_exact_confirmed(
@@ -245,36 +248,7 @@ impl MemberReferrals {
         }
     }
 
-    fn clear_for_path(
-        &mut self,
-        mount: &Path,
-        path: &Path,
-        cleared: &mut LPooled<Vec<Path>>,
-    ) {
-        if !self.children.is_empty() {
-            let mut to_rm: LPooled<Vec<Path>> = LPooled::take();
-            for anc in path_ancestors(path) {
-                if let Some((k, _)) = self.children.get_key_value(anc) {
-                    to_rm.push(k.clone());
-                }
-            }
-            for k in to_rm.drain(..) {
-                self.children.remove(&k);
-                if !cleared.contains(&k) {
-                    cleared.push(k);
-                }
-            }
-        }
-        if self.parent.is_some() && (&**mount == "/" || !Path::is_parent(mount, path)) {
-            self.parent = None;
-            let root = Path::from(literal!("/"));
-            if !cleared.contains(&root) {
-                cleared.push(root);
-            }
-        }
-    }
-
-    fn clear_stale_for_path(
+    fn clear_path_inner<const STALE_ONLY: bool>(
         &mut self,
         mount: &Path,
         path: &Path,
@@ -284,7 +258,7 @@ impl MemberReferrals {
             let mut to_rm: LPooled<Vec<Path>> = LPooled::take();
             for anc in path_ancestors(path) {
                 if let Some((k, e)) = self.children.get_key_value(anc)
-                    && e.stale
+                    && (!STALE_ONLY || e.stale)
                 {
                     to_rm.push(k.clone());
                 }
@@ -296,7 +270,7 @@ impl MemberReferrals {
                 }
             }
         }
-        if self.parent.as_ref().is_some_and(|e| e.stale)
+        if self.parent.as_ref().is_some_and(|e| !STALE_ONLY || e.stale)
             && (&**mount == "/" || !Path::is_parent(mount, path))
         {
             self.parent = None;
@@ -305,6 +279,24 @@ impl MemberReferrals {
                 cleared.push(root);
             }
         }
+    }
+
+    fn clear_for_path(
+        &mut self,
+        mount: &Path,
+        path: &Path,
+        cleared: &mut LPooled<Vec<Path>>,
+    ) {
+        self.clear_path_inner::<false>(mount, path, cleared);
+    }
+
+    fn clear_stale_for_path(
+        &mut self,
+        mount: &Path,
+        path: &Path,
+        cleared: &mut LPooled<Vec<Path>>,
+    ) {
+        self.clear_path_inner::<true>(mount, path, cleared);
     }
 
     fn next_expiry(&self) -> Option<Instant> {
@@ -760,11 +752,13 @@ struct MemberCon {
     queued: VecDeque<QueuedOp>,
     in_flight_op: Option<InFlightOp>,
     unavailable: Option<Unavailable>,
+    reconnecting: bool,
     refused: BTreeMap<PubKey, PublishError>,
     referred: MemberReferrals,
     in_flight: usize,
     sent_keys: SentKeys,
     repub_sent_keys: SentKeys,
+    repub_unpub_keys: Vec<PubKey>,
     pending_cleanup_since: Option<Instant>,
 }
 
@@ -803,11 +797,51 @@ struct TargetGroup {
     id: GroupId,
     target: Target,
     published: PublishedMap,
+    /// Common path ancestor of keys inserted into `published` since it was last empty,
+    /// or `None` when unknown/root (meaning every prefix may match).
+    path_lcp: Option<Path>,
     retry_at: Option<Instant>,
     retry_backoff: Duration,
 }
 
 impl TargetGroup {
+    fn insert_published(&mut self, key: PubKey, val: (u64, ToWrite)) {
+        if self.published.is_empty() {
+            self.path_lcp = Path::is_absolute(&*key.path).then(|| key.path.clone());
+        } else if let Some(lcp) = &self.path_lcp
+            && !Path::is_parent(lcp, &key.path)
+        {
+            let next = path_ancestors(lcp)
+                .find(|anc| Path::is_parent(anc, &key.path))
+                .map(|anc| Path::from(ArcStr::from(anc)));
+            self.path_lcp = next;
+        }
+        self.published.insert(key, val);
+    }
+
+    fn remove_published(&mut self, key: &PubKey) -> Option<(u64, ToWrite)> {
+        let removed = self.published.swap_remove(key);
+        if self.published.is_empty() {
+            self.path_lcp = None;
+        }
+        removed
+    }
+
+    fn clear_published(&mut self) {
+        self.published.clear();
+        self.path_lcp = None;
+    }
+
+    fn may_match_prefix(&self, prefix: &Path) -> bool {
+        if &**prefix == "/" {
+            return true;
+        }
+        match &self.path_lcp {
+            None => true,
+            Some(lcp) => Path::is_parent(prefix, lcp) || Path::is_parent(lcp, prefix),
+        }
+    }
+
     fn clear_retry(&mut self) {
         self.retry_at = None;
         self.retry_backoff = RETRY_DELAY;
@@ -848,7 +882,6 @@ enum ReqSlot {
 struct ReclaimState {
     from_group: GroupId,
     prefix: Path,
-    any_reply: bool,
     served: bool,
     replied_members: LPooled<Vec<SocketAddr>>,
     accepted_by: LPooled<Vec<SocketAddr>>,
@@ -883,6 +916,7 @@ struct KeyFlight {
     active_waves: usize,
     last_counted_op: u64,
     wire: SmallVec<[(SocketAddr, WireState); 2]>,
+    waves: SmallVec<[(WaveId, usize); 2]>,
 }
 
 struct Wave {
@@ -958,6 +992,7 @@ impl Core {
                 id: default_group,
                 target: Target::Default,
                 published: PublishedMap::default(),
+                path_lcp: None,
                 retry_at: None,
                 retry_backoff: RETRY_DELAY,
             },
@@ -969,6 +1004,7 @@ impl Core {
                 id: stranded_group,
                 target: Target::Stranded,
                 published: PublishedMap::default(),
+                path_lcp: None,
                 retry_at: None,
                 retry_backoff: RETRY_DELAY,
             },
@@ -1092,6 +1128,7 @@ impl Core {
                 id: gid,
                 target: target.clone(),
                 published: PublishedMap::default(),
+                path_lcp: None,
                 retry_at: None,
                 retry_backoff: RETRY_DELAY,
             },

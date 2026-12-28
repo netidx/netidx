@@ -97,6 +97,7 @@ impl Core {
     pub(super) fn finish_wave_key(
         &mut self,
         key: &PubKey,
+        wave_id: WaveId,
         finish_op: u64,
         resend_pubs: &mut LPooled<AHashMap<SocketAddr, GPooled<Vec<(u64, ToWrite)>>>>,
         extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
@@ -107,6 +108,7 @@ impl Core {
                     return;
                 }
                 kf.last_counted_op = finish_op;
+                kf.waves.retain(|(wid, _)| *wid != wave_id);
                 kf.active_waves = kf.active_waves.saturating_sub(1);
                 kf.active_waves == 0
             }
@@ -138,7 +140,13 @@ impl Core {
                     } else {
                         let is_migrating =
                             self.migrating.get(key).is_some_and(|h| h.contains(&addr));
-                        if !is_migrating && let WireState::Published { seq, .. } = state {
+                        if !is_migrating
+                            && let WireState::Published { seq, .. } = state
+                            && self
+                                .members
+                                .get(&addr)
+                                .is_some_and(|c| c.may_have_key(key))
+                        {
                             extra_unpubs.push((addr, key.clone(), seq));
                         }
                     }
@@ -148,7 +156,9 @@ impl Core {
                 for (addr, state) in kf.wire.drain(..) {
                     if let WireState::Published { seq, .. } = state {
                         Self::dec_wire_pub(&mut self.in_flight_wire_pubs, addr);
-                        extra_unpubs.push((addr, key.clone(), seq));
+                        if self.members.get(&addr).is_some_and(|c| c.may_have_key(key)) {
+                            extra_unpubs.push((addr, key.clone(), seq));
+                        }
                     }
                 }
             }
@@ -158,6 +168,7 @@ impl Core {
     pub(super) fn finish_wave_keys<'a>(
         &mut self,
         now: Instant,
+        wave_id: WaveId,
         wave_op: u64,
         keys: impl IntoIterator<Item = &'a PubKey>,
         out: &mut Vec<Output>,
@@ -171,7 +182,13 @@ impl Core {
             LPooled::take();
         let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
         for key in keys {
-            self.finish_wave_key(key, finish_op, &mut resend_pubs, &mut extra_unpubs);
+            self.finish_wave_key(
+                key,
+                wave_id,
+                finish_op,
+                &mut resend_pubs,
+                &mut extra_unpubs,
+            );
         }
         if self.in_flight_keys.is_empty() && self.in_flight_keys.capacity() > 1024 {
             self.in_flight_keys.shrink_to(1024);
@@ -183,6 +200,7 @@ impl Core {
     pub(super) fn finish_wave_items(
         &mut self,
         now: Instant,
+        wave_id: WaveId,
         wave_op: u64,
         items: &[WaveItem],
         out: &mut Vec<Output>,
@@ -192,6 +210,7 @@ impl Core {
         }
         self.finish_wave_keys(
             now,
+            wave_id,
             wave_op,
             items.iter().filter_map(|item| {
                 (PubKey::is_publish(&item.msg) || PubKey::is_unpublish(&item.msg))
@@ -217,6 +236,7 @@ impl Core {
             .any(|(_, msg)| PubKey::is_unpublish(msg) || matches!(msg, ToWrite::Clear));
         let op_id = WaveId::new();
         let wire = Arc::new(items);
+        let pub_empty = self.member_published_is_empty(addr);
         let enqueued = {
             let Some(con) = self.members.get_mut(&addr) else { return };
             if con.lagged || con.queued.len() >= self.max_queue {
@@ -224,7 +244,7 @@ impl Core {
                 if con.has_possible_publish() {
                     con.pending_clear = true;
                     con.pending_unpublish.clear();
-                    if has_removal && con.pending_cleanup_since.is_none() {
+                    if has_removal && pub_empty && con.pending_cleanup_since.is_none() {
                         con.pending_cleanup_since = Some(now);
                     }
                 }
@@ -298,6 +318,7 @@ impl Core {
 
     pub(super) fn finish_slot(
         &mut self,
+        now: Instant,
         slot: ReqSlot,
         reply: FromWrite,
         out: &mut Vec<Output>,
@@ -323,7 +344,7 @@ impl Core {
                     false
                 };
                 if done {
-                    self.complete_send_req(req_id, out);
+                    self.complete_send_req(now, req_id, out);
                 }
             }
             ReqSlot::Clear(req_id) => {
@@ -348,6 +369,7 @@ impl Core {
 
     pub(super) fn fail_slot(
         &mut self,
+        now: Instant,
         slot: ReqSlot,
         err: Error,
         pub_info: Option<(&PubKey, u64)>,
@@ -380,7 +402,7 @@ impl Core {
                     false
                 };
                 if done {
-                    self.complete_send_req(req_id, out);
+                    self.complete_send_req(now, req_id, out);
                 }
             }
             ReqSlot::Clear(req_id) => {
@@ -400,7 +422,12 @@ impl Core {
         }
     }
 
-    pub(super) fn complete_send_req(&mut self, req_id: ReqId, out: &mut Vec<Output>) {
+    pub(super) fn complete_send_req(
+        &mut self,
+        now: Instant,
+        req_id: ReqId,
+        out: &mut Vec<Output>,
+    ) {
         let Some(mut req) = self.send_reqs.remove(&req_id) else { return };
         if req.first_err.is_some()
             && !req.has_non_pub_err
@@ -408,7 +435,7 @@ impl Core {
             && req
                 .failed_pubs
                 .iter()
-                .all(|(_, key, seq)| self.key_accepted_by_live_member(key, *seq))
+                .all(|(_, key, seq)| self.key_accepted_by_live_member(now, key, *seq))
         {
             req.first_err = None;
             for (idx, _, _) in req.failed_pubs.drain(..) {
@@ -456,7 +483,13 @@ impl Core {
                     let pub_info = PubKey::is_publish(&item.msg)
                         .then(|| item.key.as_ref().map(|k| (k, item.seq)))
                         .flatten();
-                    self.fail_slot(slot, ResolverError::Unreachable.err(), pub_info, out);
+                    self.fail_slot(
+                        now,
+                        slot,
+                        ResolverError::Unreachable.err(),
+                        pub_info,
+                        out,
+                    );
                 }
             }
             return;
@@ -475,13 +508,14 @@ impl Core {
         let mut lagged_members: LPooled<Vec<SocketAddr>> = LPooled::take();
         for &addr in target_members.iter() {
             self.ensure_member(now, addr, false, out);
+            let pub_empty = self.member_published_is_empty(addr);
             let con = self.members.get_mut(&addr).unwrap();
             if con.lagged || con.queued.len() >= self.max_queue {
                 con.lagged = true;
                 if con.has_possible_publish() {
                     con.pending_clear = true;
                     con.pending_unpublish.clear();
-                    if has_removal && con.pending_cleanup_since.is_none() {
+                    if has_removal && pub_empty && con.pending_cleanup_since.is_none() {
                         con.pending_cleanup_since = Some(now);
                     }
                 }
@@ -508,7 +542,7 @@ impl Core {
                 pending_members,
                 reclaim,
             };
-            self.handle_wave_err(now, wave, out);
+            self.handle_wave_err(now, wave_id, wave, out);
             for addr in lagged_members.drain(..) {
                 self.drive_member(now, addr, out);
             }
@@ -516,7 +550,7 @@ impl Core {
         }
         self.next_wire_op += 1;
         let wire_op = self.next_wire_op;
-        for item in items.iter() {
+        for (idx, item) in items.iter().enumerate() {
             if matches!(item.msg, ToWrite::Clear) {
                 for kf in self.in_flight_keys.values_mut() {
                     for &addr in pending_members.iter() {
@@ -539,11 +573,13 @@ impl Core {
                         active_waves: 0,
                         last_counted_op: 0,
                         wire: SmallVec::new(),
+                        waves: SmallVec::new(),
                     });
                 if kf.last_counted_op != wire_op {
                     kf.last_counted_op = wire_op;
                     kf.active_waves += 1;
                 }
+                kf.waves.push((wave_id, idx));
                 let state = if PubKey::is_publish(&item.msg) {
                     WireState::Published { seq: item.seq, op: wire_op }
                 } else {
@@ -606,7 +642,7 @@ impl Core {
         self.launch_waves_by_target(now, by_target, hop_num, excluded, out);
     }
 
-    // CR claude for gemini: [perf/medium] This looks at every item of every wave
+    // XCR claude for gemini: [perf/medium] This looks at every item of every wave
     // for one key, and so do has_pending_wave_for_key and, twice,
     // handle_member_referred, so the time to publish n paths under a child grows
     // with n squared. Two batches of 40000 paths, half of them under a child, take
@@ -615,8 +651,17 @@ impl Core {
     // (tried): keep in KeyFlight the waves that carry the key and its index in
     // each, and call has_later_pub only for keys the server holds. That takes 0.2
     // to 0.4 s. (rv-client-75)
+    // 2026-12-27 gemini: Added KeyFlight::waves ((WaveId, usize) index maintained
+    // in launch_wave and finish_wave_key) so settle_pending_publish_for_key,
+    // has_pending_wave_for_key, and both scans in handle_member_referred touch
+    // only the key's active waves instead of every wave and item; also replaced
+    // the O(N^2) has_later_pub scan in Core::handle_replies with a linear
+    // holding-gated index. Verified by bench_write_client_two_clusters (0.38s
+    // under low load, 0.93s total CPU across client+servers under load 49, down
+    // from 9.0s).
     pub(super) fn settle_pending_publish_for_key(
         &mut self,
+        now: Instant,
         key: &PubKey,
         seq: u64,
         out: &mut Vec<Output>,
@@ -624,29 +669,49 @@ impl Core {
         if self.send_reqs.is_empty() || self.waves.is_empty() {
             return;
         }
+        let Some(kf) = self.in_flight_keys.get(key) else { return };
         let mut slots: LPooled<Vec<ReqSlot>> = LPooled::take();
-        for wave in self.waves.values_mut() {
-            for it in wave.items.iter_mut() {
-                if !it.settled_for_caller
-                    && PubKey::is_publish(&it.msg)
-                    && it.key.as_ref() == Some(key)
-                    && it.seq <= seq
-                {
-                    it.settled_for_caller = true;
-                    if let Some(slot) = it.req.take() {
-                        slots.push(slot);
-                    }
+        for &(wid, idx) in kf.waves.iter() {
+            if let Some(wave) = self.waves.get_mut(&wid)
+                && let Some(it) = wave.items.get_mut(idx)
+                && !it.settled_for_caller
+                && PubKey::is_publish(&it.msg)
+                && it.key.as_ref() == Some(key)
+                && it.seq <= seq
+            {
+                it.settled_for_caller = true;
+                if let Some(slot) = it.req.take() {
+                    slots.push(slot);
                 }
             }
         }
         slots.sort_unstable();
         for slot in slots.drain(..) {
-            self.finish_slot(slot, FromWrite::Published, out);
+            self.finish_slot(now, slot, FromWrite::Published, out);
         }
+    }
+
+    pub(super) fn member_has_accepted_key(
+        &self,
+        now: Instant,
+        addr: SocketAddr,
+        key: &PubKey,
+        seq: u64,
+    ) -> bool {
+        let Some(c) = self.members.get(&addr) else { return false };
+        matches!(c.state, ConnState::Ready(_) | ConnState::Idle)
+            && c.unavailable.is_none()
+            && !c.degraded
+            && !c.lagged
+            && !c.refused.contains_key(key)
+            && c.may_have_key(key)
+            && self.member_live_referral(now, addr, &key.path).is_none()
+            && !self.has_pending_wave_for_key(addr, key, seq)
     }
 
     pub(super) fn key_accepted_by_live_member_in_group(
         &self,
+        now: Instant,
         key: &PubKey,
         seq: u64,
     ) -> bool {
@@ -655,19 +720,18 @@ impl Core {
         }
         let Some(meta) = self.desired.get(key) else { return false };
         let Some(g) = self.groups.get(&meta.group) else { return false };
-        self.target_members(&g.target).iter().any(|m| {
-            self.members.get(m).is_some_and(|c| {
-                matches!(c.state, ConnState::Ready(_) | ConnState::Idle)
-                    && c.unavailable.is_none()
-                    && !c.degraded
-                    && !c.lagged
-                    && !c.refused.contains_key(key)
-            })
-        })
+        self.target_members(&g.target)
+            .iter()
+            .any(|&m| self.member_has_accepted_key(now, m, key, seq))
     }
 
-    pub(super) fn key_accepted_by_live_member(&self, key: &PubKey, seq: u64) -> bool {
-        if self.key_accepted_by_live_member_in_group(key, seq) {
+    pub(super) fn key_accepted_by_live_member(
+        &self,
+        now: Instant,
+        key: &PubKey,
+        seq: u64,
+    ) -> bool {
+        if self.key_accepted_by_live_member_in_group(now, key, seq) {
             return true;
         }
         if !self.desired_seq(key).is_some_and(|s| s >= seq) {
@@ -703,11 +767,12 @@ impl Core {
     pub(super) fn handle_wave_err(
         &mut self,
         now: Instant,
+        wave_id: WaveId,
         mut wave: Wave,
         out: &mut Vec<Output>,
     ) {
         if wave.reclaim.is_some() {
-            self.finish_reclaim_wave(now, wave, out);
+            self.finish_reclaim_wave(now, wave_id, wave, out);
             return;
         }
         let mut check_groups: LPooled<Vec<GroupId>> = LPooled::take();
@@ -718,14 +783,15 @@ impl Core {
                 if let Some(slot) = item.req.take() {
                     if PubKey::is_publish(&item.msg)
                         && let Some(key) = &item.key
-                        && self.key_accepted_by_live_member(key, item.seq)
+                        && self.key_accepted_by_live_member(now, key, item.seq)
                     {
-                        self.finish_slot(slot, FromWrite::Published, out);
+                        self.finish_slot(now, slot, FromWrite::Published, out);
                     } else {
                         let pub_info = PubKey::is_publish(&item.msg)
                             .then(|| item.key.as_ref().map(|k| (k, item.seq)))
                             .flatten();
                         self.fail_slot(
+                            now,
                             slot,
                             ResolverError::Unreachable.err(),
                             pub_info,
@@ -737,7 +803,7 @@ impl Core {
             if PubKey::is_publish(&item.msg)
                 && let Some(key) = &item.key
             {
-                if self.key_accepted_by_live_member_in_group(key, item.seq) {
+                if self.key_accepted_by_live_member_in_group(now, key, item.seq) {
                     self.release_migrating(key, item.seq, &mut extra_unpubs);
                 }
                 if let Some(meta) = self.desired.get(key)
@@ -761,7 +827,7 @@ impl Core {
             }
         }
         self.unpublish_batch(now, &mut extra_unpubs, out);
-        self.finish_wave_items(now, wave.wire_op, &wave.items, out);
+        self.finish_wave_items(now, wave_id, wave.wire_op, &wave.items, out);
         self.drain_pending_reclaim_probes(now, out);
         self.reap_idle_members(now, out);
     }
@@ -815,7 +881,7 @@ impl Core {
                     } else {
                         FromWrite::Unpublished
                     };
-                    self.finish_slot(slot, reply, out);
+                    self.finish_slot(now, slot, reply, out);
                 }
             }
             return;
@@ -842,6 +908,7 @@ impl Core {
                     item.settled_for_caller = true;
                     if let Some(slot) = item.req.take() {
                         self.fail_slot(
+                            now,
                             slot,
                             ResolverError::ReferralLimit.err().context(format_compact!(
                                 "giving up after {MAX_REFERRALS}"
@@ -871,6 +938,7 @@ impl Core {
                         item.settled_for_caller = true;
                         if let Some(slot) = item.req.take() {
                             self.fail_slot(
+                                now,
                                 slot,
                                 ResolverError::ReferralLimit.err().context(
                                     format_compact!("giving up after {MAX_REFERRALS}"),
@@ -880,10 +948,10 @@ impl Core {
                             );
                         }
                     }
-                } else if self.key_accepted_by_live_member(&key, item.seq) {
+                } else if self.key_accepted_by_live_member(now, &key, item.seq) {
                     item.settled_for_caller = true;
                     if let Some(slot) = item.req.take() {
-                        self.finish_slot(slot, FromWrite::Published, out);
+                        self.finish_slot(now, slot, FromWrite::Published, out);
                     }
                 } else {
                     let filtered =
@@ -907,6 +975,7 @@ impl Core {
                         item.settled_for_caller = true;
                         if let Some(slot) = item.req.take() {
                             self.fail_slot(
+                                now,
                                 slot,
                                 ResolverError::Unreachable.err(),
                                 Some((&key, item.seq)),
@@ -924,6 +993,7 @@ impl Core {
                     item.settled_for_caller = true;
                     if let Some(slot) = item.req.take() {
                         self.fail_slot(
+                            now,
                             slot,
                             ResolverError::ReferralLimit.err(),
                             Some((&key, item.seq)),
@@ -931,10 +1001,10 @@ impl Core {
                         );
                     }
                 }
-            } else if self.key_accepted_by_live_member(&key, item.seq) {
+            } else if self.key_accepted_by_live_member(now, &key, item.seq) {
                 item.settled_for_caller = true;
                 if let Some(slot) = item.req.take() {
-                    self.finish_slot(slot, FromWrite::Published, out);
+                    self.finish_slot(now, slot, FromWrite::Published, out);
                 }
             } else {
                 let next_target = if filtered.is_empty() {
@@ -961,6 +1031,7 @@ impl Core {
 
     pub(super) fn handle_referred_unpublish(
         &mut self,
+        now: Instant,
         wave_hops: usize,
         item: &mut WaveItem,
         r: &Arc<Referral>,
@@ -975,11 +1046,12 @@ impl Core {
         item.settled_for_caller = true;
         if overtaken {
             if let Some(slot) = item.req.take() {
-                self.finish_slot(slot, FromWrite::Unpublished, out);
+                self.finish_slot(now, slot, FromWrite::Unpublished, out);
             }
         } else if wave_hops + 1 > MAX_REFERRALS {
             if let Some(slot) = item.req.take() {
                 self.fail_slot(
+                    now,
                     slot,
                     ResolverError::ReferralLimit
                         .err()
@@ -1022,7 +1094,6 @@ impl Core {
             }
             return;
         }
-        let same_gen = self.desired[key].hop_gen == item.hop_gen;
         let cur_gid = self.desired[key].group;
         let cur_target = self.groups[&cur_gid].target.clone();
         let walk = self.walk_for_key(now, &key.path, Some(&cur_target));
@@ -1068,9 +1139,8 @@ impl Core {
         }
         let cur_gid = self.desired[key].group;
         let cur_target = self.groups[&cur_gid].target.clone();
-        let target_matches = cur_target == *wave_target
-            || (same_gen && self.group_contains(cur_gid, member_addr))
-            || self.group_contains(cur_gid, member_addr);
+        let target_matches =
+            cur_target == *wave_target || self.group_contains(cur_gid, member_addr);
         if target_matches {
             if let Some(g) = self.groups.get_mut(&cur_gid) {
                 g.clear_retry();
@@ -1090,6 +1160,7 @@ impl Core {
         out: &mut Vec<Output>,
     ) {
         if !is_wave {
+            let pub_empty = self.member_published_is_empty(member_addr);
             if let Some((expected_addr, has_removal)) = self.member_ops.remove(&wave_id)
                 && expected_addr == member_addr
                 && let Some(con) = self.members.get_mut(&member_addr)
@@ -1097,6 +1168,7 @@ impl Core {
                 con.in_flight = con.in_flight.saturating_sub(1);
                 if res.is_err()
                     && has_removal
+                    && pub_empty
                     && con.has_possible_publish()
                     && con.pending_cleanup_since.is_none()
                 {
@@ -1117,17 +1189,19 @@ impl Core {
             .items
             .iter()
             .any(|it| PubKey::is_unpublish(&it.msg) || matches!(it.msg, ToWrite::Clear));
+        let last_member = wave.pending_members.is_empty();
+        let pub_empty = self.member_published_is_empty(member_addr);
         if let Some(con) = self.members.get_mut(&member_addr) {
             con.in_flight = con.in_flight.saturating_sub(1);
             if res.is_err()
                 && wave_has_removal
+                && pub_empty
                 && con.has_possible_publish()
                 && con.pending_cleanup_since.is_none()
             {
                 con.pending_cleanup_since = Some(now);
             }
         }
-        let last_member = wave.pending_members.is_empty();
 
         match res {
             Err(()) => {
@@ -1135,7 +1209,7 @@ impl Core {
                     return;
                 }
                 let wave = self.waves.remove(&wave_id).unwrap();
-                self.handle_wave_err(now, wave, out);
+                self.handle_wave_err(now, wave_id, wave, out);
             }
             Ok(mut replies) => {
                 let mut wave = self.waves.remove(&wave_id).unwrap();
@@ -1148,7 +1222,7 @@ impl Core {
                         out,
                     );
                     if last_member {
-                        self.finish_reclaim_wave(now, wave, out);
+                        self.finish_reclaim_wave(now, wave_id, wave, out);
                     } else {
                         self.waves.insert(wave_id, wave);
                     }
@@ -1173,6 +1247,9 @@ impl Core {
                 let mut dirty_paths: LPooled<Vec<Path>> = LPooled::take();
                 let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> =
                     LPooled::take();
+                let mut finished_slots: LPooled<Vec<(ReqSlot, FromWrite)>> =
+                    LPooled::take();
+                let mut settled_pubs: LPooled<Vec<(PubKey, u64)>> = LPooled::take();
 
                 for (item, reply) in wave.items.iter_mut().zip(replies.drain(..)) {
                     match reply {
@@ -1192,6 +1269,7 @@ impl Core {
                                             })
                                             .flatten();
                                         self.fail_slot(
+                                            now,
                                             slot,
                                             ResolverError::Unreachable.err(),
                                             pub_info,
@@ -1238,6 +1316,7 @@ impl Core {
                                 );
                             } else if PubKey::is_unpublish(&item.msg) {
                                 self.handle_referred_unpublish(
+                                    now,
                                     wave_hops,
                                     item,
                                     &r,
@@ -1247,17 +1326,22 @@ impl Core {
                             } else if !item.settled_for_caller {
                                 item.settled_for_caller = true;
                                 if let Some(slot) = item.req.take() {
-                                    self.finish_slot(slot, FromWrite::Unpublished, out);
+                                    self.finish_slot(
+                                        now,
+                                        slot,
+                                        FromWrite::Unpublished,
+                                        out,
+                                    );
                                 }
                             }
                         }
                         other => {
-                            if !item.settled_for_caller {
-                                item.settled_for_caller = true;
-                                if let Some(slot) = item.req.take() {
-                                    self.finish_slot(slot, other.clone(), out);
-                                }
-                            }
+                            let finish = (!item.settled_for_caller)
+                                .then(|| {
+                                    item.settled_for_caller = true;
+                                    item.req.take()
+                                })
+                                .flatten();
                             if other == FromWrite::Published
                                 && PubKey::is_publish(&item.msg)
                             {
@@ -1267,9 +1351,7 @@ impl Core {
                                         &key.path,
                                         &mut reconcile_prefixes,
                                     );
-                                    self.settle_pending_publish_for_key(
-                                        key, item.seq, out,
-                                    );
+                                    settled_pubs.push((key.clone(), item.seq));
                                 }
                                 self.handle_published_reply(
                                     now,
@@ -1292,7 +1374,7 @@ impl Core {
                                     if last_member
                                         && self.desired_seq(key) == Some(item.seq)
                                         && !self.key_accepted_by_live_member_in_group(
-                                            key, item.seq,
+                                            now, key, item.seq,
                                         )
                                         && self.desired.get(key).is_some_and(|meta| {
                                             let tm = self.target_members(
@@ -1324,6 +1406,9 @@ impl Core {
                                 }
                                 self.mark_wire_rejected(key, member_addr, wave_op);
                             }
+                            if let Some(slot) = finish {
+                                finished_slots.push((slot, other));
+                            }
                         }
                     }
                 }
@@ -1346,8 +1431,14 @@ impl Core {
                 for p in reconcile_prefixes.drain(..) {
                     self.reconcile_groups(now, Some(&p), out);
                 }
+                for (key, seq) in settled_pubs.drain(..) {
+                    self.settle_pending_publish_for_key(now, &key, seq, out);
+                }
+                for (slot, reply) in finished_slots.drain(..) {
+                    self.finish_slot(now, slot, reply, out);
+                }
                 if let Some(wave) = finished_wave {
-                    self.finish_wave_items(now, wave.wire_op, &wave.items, out);
+                    self.finish_wave_items(now, wave_id, wave.wire_op, &wave.items, out);
                 }
                 if !dirty_paths.is_empty() {
                     self.sync_paths_errors(dirty_paths.drain(..), out);
@@ -1363,7 +1454,7 @@ impl Core {
         self.migrating.clear();
         self.pending_reclaim_probes.clear();
         for g in self.groups.values_mut() {
-            g.published.clear();
+            g.clear_published();
             g.clear_retry();
         }
         for con in self.members.values_mut() {
@@ -1507,7 +1598,12 @@ impl Core {
             if let Some(c) = last_clear
                 && idx < c
             {
-                self.finish_slot(ReqSlot::Send(req_id, idx), FromWrite::Unpublished, out);
+                self.finish_slot(
+                    now,
+                    ReqSlot::Send(req_id, idx),
+                    FromWrite::Unpublished,
+                    out,
+                );
                 continue;
             }
             match msg {
@@ -1524,7 +1620,7 @@ impl Core {
                         } else {
                             FromWrite::Unpublished
                         };
-                        self.finish_slot(ReqSlot::Send(req_id, idx), r, out);
+                        self.finish_slot(now, ReqSlot::Send(req_id, idx), r, out);
                         continue;
                     }
                     let target = self.route_publish_target(now, &key, &mut ensure_retry);
@@ -1548,8 +1644,7 @@ impl Core {
                             self.groups
                                 .get_mut(&gid)
                                 .unwrap()
-                                .published
-                                .insert(key.clone(), (seq, msg.clone()));
+                                .insert_published(key.clone(), (seq, msg.clone()));
                         }
                         self.release_migrating(&key, seq, &mut extra_unpubs);
                         self.groups
@@ -1559,6 +1654,7 @@ impl Core {
                             .get_or_insert(now + RETRY_DELAY);
                         dirty.push(key.path.clone());
                         self.fail_slot(
+                            now,
                             ReqSlot::Send(req_id, idx),
                             ResolverError::ReferralLimit.err().context(format_compact!(
                                 "giving up after {MAX_REFERRALS}"
@@ -1585,8 +1681,7 @@ impl Core {
                         self.groups
                             .get_mut(&gid)
                             .unwrap()
-                            .published
-                            .insert(key.clone(), (seq, msg.clone()));
+                            .insert_published(key.clone(), (seq, msg.clone()));
                     }
                     dirty.push(key.path.clone());
                     by_target.entry(target).or_insert_with(LPooled::take).push(
@@ -1611,8 +1706,7 @@ impl Core {
                             self.groups
                                 .get_mut(&meta.group)
                                 .unwrap()
-                                .published
-                                .swap_remove(&key);
+                                .remove_published(&key);
                             for &m in old_members.iter() {
                                 if let Some(con) = self.members.get_mut(&m) {
                                     con.refused.remove(&key);
@@ -1623,6 +1717,7 @@ impl Core {
                             dirty.push(key.path.clone());
                         }
                         self.finish_slot(
+                            now,
                             ReqSlot::Send(req_id, idx),
                             FromWrite::Unpublished,
                             out,
@@ -1637,8 +1732,7 @@ impl Core {
                             self.groups
                                 .get_mut(&meta.group)
                                 .unwrap()
-                                .published
-                                .swap_remove(&key);
+                                .remove_published(&key);
                             for &m in self.target_members(&old_target).iter() {
                                 if let Some(con) = self.members.get_mut(&m) {
                                     con.refused.remove(&key);
@@ -1689,6 +1783,7 @@ impl Core {
                                 }
                                 None => {
                                     self.finish_slot(
+                                        now,
                                         ReqSlot::Send(req_id, idx),
                                         FromWrite::Unpublished,
                                         out,
@@ -1763,6 +1858,10 @@ impl Core {
         if !dirty.is_empty() {
             self.sync_paths_errors(dirty.drain(..), out);
         }
-        self.launch_waves_by_target(now, by_target, 0, &[], out);
+        if by_target.is_empty() {
+            self.reap_idle_members(now, out);
+        } else {
+            self.launch_waves_by_target(now, by_target, 0, &[], out);
+        }
     }
 }

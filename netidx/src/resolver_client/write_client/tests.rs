@@ -3116,3 +3116,875 @@ fn a_wave_that_clears_a_referral_reconciles_its_neighbours() {
     core.step(now, Input::Replies { con, op, replies }, &mut out);
     assert_eq!(core.groups[&core.desired[&k2].group].target, Target::Default);
 }
+
+#[test]
+fn partial_republish_after_clear_drops_sent_keys_and_pending_clear() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, c0, false, &mut out);
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.sent_keys.insert(PubKey { path: Path::from("/a/x"), kind: PubKind::Val });
+        con.pending_clear = true;
+        con.degraded = true;
+    }
+    core.open_member(c0, &mut out);
+    let con_id = core.members[&c0].state.active_con().unwrap();
+    core.step(
+        now,
+        Input::Connected { con: con_id, ttl: TTL, ttl_expired: false, mount: None },
+        &mut out,
+    );
+    let op = match core.members[&c0].state {
+        ConnState::Republishing { op, sent_clear: true, .. } => op,
+        other => panic!("expected Republishing with sent_clear, got {other:?}"),
+    };
+    let mut prefix_replies = RAWFROMWRITEPOOL.take();
+    prefix_replies.push(FromWrite::Unpublished);
+    core.step(
+        now,
+        Input::RepublishReplies {
+            con: con_id,
+            op,
+            prefix_replies,
+            replies: REPUBLISH_REPLIES.take(),
+            accepted: false,
+            complete: false,
+        },
+        &mut out,
+    );
+    let con = &core.members[&c0];
+    assert!(
+        con.sent_keys.is_empty(),
+        "answered Clear must clear sent_keys even on !complete"
+    );
+    assert!(!con.pending_clear);
+}
+
+#[test]
+fn lagged_republish_unpublish_prefix_still_removes_sent_keys() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    core.ensure_member(now, c0, false, &mut out);
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.sent_keys.insert(key.clone());
+        con.pending_clear = false;
+        con.pending_unpublish.insert(key.clone(), ToWrite::Unpublish(key.path.clone()));
+        con.degraded = true;
+    }
+    core.open_member(c0, &mut out);
+    let con_id = core.members[&c0].state.active_con().unwrap();
+    core.step(
+        now,
+        Input::Connected { con: con_id, ttl: TTL, ttl_expired: false, mount: None },
+        &mut out,
+    );
+    let op = match core.members[&c0].state {
+        ConnState::Republishing { op, sent_clear: false, n_prefix: 1, .. } => op,
+        other => panic!("expected Republishing with unpublish prefix, got {other:?}"),
+    };
+    // Member lags mid-republish (e.g. a Clear wave overflows max_queue), wiping pending_unpublish.
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.lagged = true;
+        con.pending_clear = true;
+        con.pending_unpublish.clear();
+    }
+    let mut prefix_replies = RAWFROMWRITEPOOL.take();
+    prefix_replies.push(FromWrite::Unpublished);
+    core.step(
+        now,
+        Input::RepublishReplies {
+            con: con_id,
+            op,
+            prefix_replies,
+            replies: REPUBLISH_REPLIES.take(),
+            accepted: false,
+            complete: true,
+        },
+        &mut out,
+    );
+    assert!(
+        !core.members.contains_key(&c0),
+        "settled republish unpublish prefix must remove sent_keys even when lagged so c0 reaps"
+    );
+}
+
+#[test]
+fn finish_wave_key_skips_unpublish_for_never_sent_member() {
+    let (r0, c0, c1) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    let old_key = PubKey { path: Path::from("/a/old"), kind: PubKind::Val };
+    core.ensure_member(now, c0, false, &mut out);
+    core.ensure_member(now, c1, false, &mut out);
+    // c0 already failed long ago with stale sent_keys and expired pending_cleanup_since.
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.sent_keys.insert(old_key);
+        con.pending_clear = true;
+        con.unavailable = Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+        con.pending_cleanup_since = None;
+    }
+    let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
+    items.push(WaveItem {
+        req: None,
+        seq: 1,
+        msg: ToWrite::Publish(key.path.clone()),
+        key: Some(key.clone()),
+        hop_gen: 1,
+        settled_for_caller: true,
+    });
+    let target = Target::Cluster(MemberSet::from_slice(&[c0, c1]));
+    core.launch_wave(now, target, 0, LPooled::take(), items, None, &mut out);
+    // c0 never sent /a/x on the wire (still Opening), then fails before reply.
+    let con_c0 = core.members[&c0].state.active_con().unwrap();
+    core.step(
+        now,
+        Input::Lost { con: con_c0, reason: PublishError::ResolverUnreachable },
+        &mut out,
+    );
+    // Wave finishes on c1 with Referral away from c0; finish_wave_keys must NOT send
+    // Unpublish(/a/x) to c0 since c0 never had /a/x in sent_keys.
+    out.clear();
+    let con_c1 = core.members[&c1].state.active_con().unwrap();
+    connect_empty(&mut core, now, c1, &mut out);
+    let op_c1 = match &core.members[&c1].in_flight_op {
+        Some(InFlightOp::Batch(q)) => q.op,
+        _ => panic!("expected wave on c1"),
+    };
+    let mut replies = RAWFROMWRITEPOOL.take();
+    replies.push(FromWrite::Referral(raw_referral("/a", &[r0])));
+    core.step(now, Input::Replies { con: con_c1, op: op_c1, replies }, &mut out);
+    assert!(
+        core.members.get(&c0).is_none_or(|c| c.pending_cleanup_since.is_none()),
+        "never-sent key must not trigger unpublish or re-arm pending_cleanup_since on dead c0"
+    );
+}
+
+#[test]
+fn batch_publish_recovers_failed_slot_from_same_reply_batch() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let k1 = PubKey { path: Path::from("/d/0"), kind: PubKind::Val };
+    let k2 = PubKey { path: Path::from("/t/1"), kind: PubKind::Val };
+    let req = ReqId::new();
+    let batch = GPooled::orphan(vec![
+        ToWrite::Publish(k1.path.clone()),
+        ToWrite::Publish(k2.path.clone()),
+    ]);
+    core.step(now, Input::Send { req, batch }, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    core.members.get_mut(&r0).unwrap().mount = Some(Path::from("/a"));
+    core.record_referral_no_reconcile(
+        now,
+        r0,
+        &Arc::new(Referral::from(raw_referral("/", &[c0]))),
+        &mut out,
+    );
+    let seq1 = core.desired_seq(&k1).unwrap();
+    let seq2 = core.desired_seq(&k2).unwrap();
+
+    // Simulate k2's caller slot already failed with ReferralLimit while both keys sit in
+    // Stranded, and k1's slot is still pending on r0's wave.
+    let stranded = core.stranded_group;
+    let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+    core.move_desired_to_group(now, &k1, stranded, None, None, &mut unpubs);
+    core.move_desired_to_group(now, &k2, stranded, None, None, &mut unpubs);
+    if let Some(w) = core.waves.values_mut().next() {
+        let slot2 = w.items[1].req.take().unwrap();
+        w.items[1].settled_for_caller = true;
+        core.fail_slot(
+            now,
+            slot2,
+            ResolverError::ReferralLimit.err(),
+            Some((&k2, seq2)),
+            &mut out,
+        );
+    }
+
+    // A background wave to c0 carries both k1 and k2 and replies [Published, Published].
+    let mut bg: LPooled<Vec<WaveItem>> = LPooled::take();
+    bg.push(WaveItem {
+        req: None,
+        seq: seq1,
+        msg: ToWrite::Publish(k1.path.clone()),
+        key: Some(k1),
+        hop_gen: 0,
+        settled_for_caller: true,
+    });
+    bg.push(WaveItem {
+        req: None,
+        seq: seq2,
+        msg: ToWrite::Publish(k2.path.clone()),
+        key: Some(k2),
+        hop_gen: 0,
+        settled_for_caller: true,
+    });
+    core.launch_wave(
+        now,
+        Target::Cluster(MemberSet::from_slice(&[c0])),
+        0,
+        LPooled::take(),
+        bg,
+        None,
+        &mut out,
+    );
+    connect_empty(&mut core, now, c0, &mut out);
+    let op_c0 = match &core.members[&c0].in_flight_op {
+        Some(InFlightOp::Batch(q)) => q.op,
+        _ => panic!("expected background wave on c0"),
+    };
+    let con_c0 = core.members[&c0].state.active_con().unwrap();
+    out.clear();
+    let mut replies = RAWFROMWRITEPOOL.take();
+    replies.push(FromWrite::Published);
+    replies.push(FromWrite::Published);
+    core.step(now, Input::Replies { con: con_c0, op: op_c0, replies }, &mut out);
+    let finished = out.iter().find_map(|ev| match ev {
+        Output::FinishSend { req: r, result } if *r == req => Some(result.is_ok()),
+        _ => None,
+    });
+    assert_eq!(
+        finished,
+        Some(true),
+        "k1 settling req must wait until k2's Published reply in the same batch moves k2 out of Stranded"
+    );
+}
+
+#[test]
+fn pending_cleanup_since_waits_until_member_is_empty() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), 1);
+    let mut out = Vec::new();
+    let k1 = PubKey { path: Path::from("/a/1"), kind: PubKind::Val };
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    core.desired.insert(k1.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
+        .published
+        .insert(k1.clone(), (1, ToWrite::Publish(k1.path.clone())));
+    core.ensure_member(now, c0, true, &mut out);
+    connect_empty(&mut core, now, c0, &mut out);
+    core.members.get_mut(&c0).unwrap().sent_keys.insert(k1);
+
+    // Queue an unpublish while c0 still holds /a/1, then overflow max_queue = 1.
+    let mut b1 = TOWRITEPOOL.take();
+    b1.push((2, ToWrite::Unpublish(Path::from("/a/0"))));
+    core.send_fire_and_forget(now, c0, b1, &mut out);
+    let mut b2 = TOWRITEPOOL.take();
+    b2.push((3, ToWrite::Unpublish(Path::from("/a/2"))));
+    core.send_fire_and_forget(now, c0, b2, &mut out);
+    let mut b3 = TOWRITEPOOL.take();
+    b3.push((4, ToWrite::Unpublish(Path::from("/a/3"))));
+    core.send_fire_and_forget(now, c0, b3, &mut out);
+
+    assert!(
+        core.members[&c0].pending_cleanup_since.is_none(),
+        "pending_cleanup_since must not start ticking while c0 still holds published keys"
+    );
+}
+
+#[test]
+fn route_publish_target_clears_referrals_on_cycle() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    let r_a = Arc::new(Referral::from(raw_referral("/a", &[c0])));
+    core.record_referral_no_reconcile(now, r0, &r_a, &mut out);
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
+        .published
+        .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+    core.ensure_member(now, c0, false, &mut out);
+    core.open_member(c0, &mut out);
+    connect_empty(&mut core, now, c0, &mut out);
+    core.members.get_mut(&c0).unwrap().mount = Some(Path::from("/a"));
+    core.members.get_mut(&c0).unwrap().referred.insert(
+        Path::from("/a"),
+        MemberSet::from_slice(&[r0]),
+        None,
+    );
+
+    assert!(core.walk_path(now, &key.path).cycle);
+    let mut ensure_retry: LPooled<Vec<SocketAddr>> = LPooled::take();
+    let target = core.route_publish_target(now, &key, &mut ensure_retry);
+    assert_eq!(target, Target::Default);
+    assert!(core.members[&r0].referred.is_empty());
+    assert!(core.members[&c0].referred.is_empty());
+}
+
+#[test]
+fn reconcile_key_list_skips_duplicate_wave_while_publish_pending() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    core.ensure_member(now, c0, false, &mut out);
+    core.open_member(c0, &mut out);
+    connect_empty(&mut core, now, c0, &mut out);
+
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    let def = core.default_group;
+    core.desired.insert(key.clone(), DesiredMeta { group: def, hop_gen: 1 });
+    core.groups
+        .get_mut(&def)
+        .unwrap()
+        .published
+        .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+
+    // Launch a publish wave for (key, seq=1) already in flight to c0.
+    let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
+    items.push(WaveItem {
+        req: None,
+        seq: 1,
+        msg: ToWrite::Publish(key.path.clone()),
+        key: Some(key.clone()),
+        hop_gen: 1,
+        settled_for_caller: true,
+    });
+    core.launch_wave(
+        now,
+        Target::Cluster(MemberSet::from_slice(&[c0])),
+        0,
+        LPooled::take(),
+        items,
+        None,
+        &mut out,
+    );
+    let waves_before = core.waves.len();
+    // Now r0 refers /a -> [c0] and reconcile runs: it must move key to [c0] without
+    // launching a duplicate wave to c0.
+    let r_a = Arc::new(Referral::from(raw_referral("/a", &[c0])));
+    core.record_referral(now, r0, &r_a, &mut out);
+    assert_eq!(
+        core.groups[&core.desired[&key].group].target,
+        Target::Cluster(MemberSet::from_slice(&[c0]))
+    );
+    assert_eq!(
+        core.waves.len(),
+        waves_before,
+        "reconcile_key_list must not launch a duplicate wave while (key, seq) is already pending on c0"
+    );
+}
+
+#[test]
+fn reap_idle_members_keeps_live_referrer_when_default_cut_off() {
+    let (r0, m0, c0) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    // r0 is Failed (default_cut_off), so walk_path does not reach m0; yet live m0 holds
+    // /a/b -> [c0] for published /a/b/x in Cluster([c0]) and must not be reaped.
+    core.ensure_member(now, r0, false, &mut out);
+    core.members.get_mut(&r0).unwrap().unavailable =
+        Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+    let key = PubKey { path: Path::from("/a/b/x"), kind: PubKind::Val };
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
+        .published
+        .insert(key, (1, ToWrite::Publish(Path::from("/a/b/x"))));
+    core.ensure_member(now, c0, false, &mut out);
+    core.open_member(c0, &mut out);
+    connect_empty(&mut core, now, c0, &mut out);
+    core.ensure_member(now, m0, false, &mut out);
+    let r_ab = Arc::new(Referral::from(raw_referral("/a/b", &[c0])));
+    core.record_referral_no_reconcile(now, m0, &r_ab, &mut out);
+    core.open_member(m0, &mut out);
+    connect_empty(&mut core, now, m0, &mut out);
+
+    core.reap_idle_members(now, &mut out);
+    assert!(
+        core.members.contains_key(&m0),
+        "live referrer m0 for a published Cluster must survive reap_idle_members even while root r0 is down"
+    );
+}
+
+#[test]
+fn probe_member_on_up_seeds_sibling_refs_to_avoid_stampede() {
+    let (r0, r1, c0) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core =
+        Core::new(referral(&[r0, r1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    let r_a = Arc::new(Referral::from(raw_referral("/a", &[c0])));
+    core.record_referral_no_reconcile(now, r0, &r_a, &mut out);
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    for i in 0..5 {
+        let p = Path::from(format!("/a/{i}"));
+        let k = PubKey { path: p.clone(), kind: PubKind::Val };
+        core.desired.insert(k.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+        core.groups
+            .get_mut(&gid)
+            .unwrap()
+            .published
+            .insert(k, (i as u64 + 1, ToWrite::Publish(p)));
+    }
+    // r1 connects for the first time while r0 refers /a -> [c0]: r1 must receive only a
+    // 1-path reclaim probe and seed stale /a -> [c0], NOT a 5-path reconcile wave.
+    core.ensure_member(now, r1, false, &mut out);
+    core.open_member(r1, &mut out);
+    out.clear();
+    connect_empty(&mut core, now, r1, &mut out);
+    let con_r1 = core.members[&r1].state.active_con().unwrap();
+    let sent_sizes: Vec<usize> = out
+        .iter()
+        .filter_map(|ev| match ev {
+            Output::Send { con, batch, .. } if *con == con_r1 => Some(batch.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent_sizes, vec![1], "only 1-path reclaim probe should be sent to r1");
+    assert!(core.members[&r1].referred.has_stale(&Path::from("/a")));
+}
+
+#[test]
+fn handle_default_changed_clears_removed_default_referrals_and_probes_replacement() {
+    let (r0, r1, c0) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    let r_a = Arc::new(Referral::from(raw_referral("/a", &[c0])));
+    core.record_referral_no_reconcile(now, r0, &r_a, &mut out);
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    for i in 0..4 {
+        let p = Path::from(format!("/a/{i}"));
+        let k = PubKey { path: p.clone(), kind: PubKind::Val };
+        core.desired.insert(k.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+        core.groups
+            .get_mut(&gid)
+            .unwrap()
+            .published
+            .insert(k, (i as u64 + 1, ToWrite::Publish(p)));
+    }
+    // Replace default [r0] -> [r1]: r0 must lose its referrals and be reaped, while r1
+    // inherits /a as a stale referral with a 1-path reclaim probe instead of moving all 4
+    // paths immediately.
+    out.clear();
+    core.step(now, Input::Default(referral(&[r1])), &mut out);
+    assert!(!core.members.contains_key(&r0), "removed default r0 must be reaped");
+    assert!(
+        core.members[&r1].referred.has_stale(&Path::from("/a")),
+        "replacement default r1 must seed stale /a while 1-path reclaim probe is in flight"
+    );
+    assert_eq!(core.groups[&gid].published.len(), 4);
+}
+
+#[test]
+fn handle_reclaim_reply_clears_deeper_stale_referrals_on_broader_referral() {
+    let (r0, c0, c1, c2) = (addr(1), addr(2), addr(3), addr(4));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    // r0 has two stale referrals: /a/b -> [c1] and /a/b/c -> [c2].
+    {
+        let con = core.members.get_mut(&r0).unwrap();
+        con.referred
+            .insert_stale_if_absent(Path::from("/a/b"), MemberSet::from_slice(&[c1]));
+        con.referred
+            .insert_stale_if_absent(Path::from("/a/b/c"), MemberSet::from_slice(&[c2]));
+    }
+    let key = PubKey { path: Path::from("/a/b/c/x"), kind: PubKind::Val };
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c2])));
+    core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
+        .published
+        .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+
+    core.launch_reclaim_probe(
+        now,
+        gid,
+        Path::from("/a/b"),
+        Target::Default,
+        Some(r0),
+        &mut out,
+    );
+    let op_r0 = match &core.members[&r0].in_flight_op {
+        Some(InFlightOp::Batch(q)) => q.op,
+        _ => panic!("expected reclaim probe on r0"),
+    };
+    let con_r0 = core.members[&r0].state.active_con().unwrap();
+    // r0 replies with a broader referral /a -> [c0]: clear_stale_for_path must clear both
+    // stale /a/b and deeper stale /a/b/c so lookup resolves to confirmed /a -> [c0].
+    let mut rep = RAWFROMWRITEPOOL.take();
+    rep.push(FromWrite::Referral(raw_referral("/a", &[c0])));
+    core.step(now, Input::Replies { con: con_r0, op: op_r0, replies: rep }, &mut out);
+    assert!(!core.members[&r0].referred.has_stale(&Path::from("/a/b/c")));
+    assert_eq!(core.member_live_referral(now, r0, &key.path).map(|(p, _)| p), Some("/a"));
+}
+
+#[test]
+fn finish_reclaim_wave_follows_up_unshadowed_key_when_narrowed_by_confirmed() {
+    let (r0, c0, c1) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    core.members
+        .get_mut(&r0)
+        .unwrap()
+        .referred
+        .insert_stale_if_absent(Path::from("/a"), MemberSet::from_slice(&[c0]));
+
+    let k_deep = PubKey { path: Path::from("/a/b/x"), kind: PubKind::Val };
+    let k_other = PubKey { path: Path::from("/a/other"), kind: PubKind::Val };
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    for (seq, k) in [(1, &k_deep), (2, &k_other)] {
+        core.desired.insert(k.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+        core.groups
+            .get_mut(&gid)
+            .unwrap()
+            .published
+            .insert(k.clone(), (seq, ToWrite::Publish(k.path.clone())));
+    }
+    // Probe /a using /a/b/x; r0 replies with narrower confirmed /a/b -> [c1].
+    core.launch_reclaim_probe(
+        now,
+        gid,
+        Path::from("/a"),
+        Target::Default,
+        Some(r0),
+        &mut out,
+    );
+    let op_r0 = match &core.members[&r0].in_flight_op {
+        Some(InFlightOp::Batch(q)) => q.op,
+        _ => panic!("expected reclaim probe on r0"),
+    };
+    let con_r0 = core.members[&r0].state.active_con().unwrap();
+    out.clear();
+    let mut rep = RAWFROMWRITEPOOL.take();
+    rep.push(FromWrite::Referral(raw_referral("/a/b", &[c1])));
+    core.step(now, Input::Replies { con: con_r0, op: op_r0, replies: rep }, &mut out);
+
+    // Stale /a stays while a 1-path follow-up probe for /a/other is dispatched to r0.
+    assert!(core.members[&r0].referred.has_stale(&Path::from("/a")));
+    let probed_other = out.iter().any(|ev| {
+        matches!(ev, Output::Send { con, batch, .. }
+            if *con == con_r0
+                && batch.len() == 1
+                && batch[0].1 == ToWrite::Publish(k_other.path.clone()))
+    });
+    assert!(probed_other, "must launch 1-path follow-up probe for unshadowed /a/other");
+}
+
+#[test]
+fn finish_reclaim_wave_served_invalidates_router_subtree_without_reconnect() {
+    let (r0, c0, c1) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    let r_a = Arc::new(Referral::from(raw_referral("/a", &[c0])));
+    core.record_referral_no_reconcile(now, r0, &r_a, &mut out);
+    core.router.add_referral(
+        now,
+        &core.default_ref.path,
+        false,
+        Arc::new(Referral::from(raw_referral("/a/b", &[c1]))),
+    );
+    assert!(core.router.live_entries(now).any(|(p, _)| &**p == "/a"));
+    assert!(core.router.live_entries(now).any(|(p, _)| &**p == "/a/b"));
+
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
+        .published
+        .insert(key, (1, ToWrite::Publish(Path::from("/a/x"))));
+
+    // Reclaim probe on already-connected r0 (not a reconnect) gets Published: rc.served
+    // must clear /a and /a/b from core.router so brand-new /a/b/new routes to Default.
+    core.launch_reclaim_probe(
+        now,
+        gid,
+        Path::from("/a"),
+        Target::Default,
+        None,
+        &mut out,
+    );
+    let op_r0 = match &core.members[&r0].in_flight_op {
+        Some(InFlightOp::Batch(q)) => q.op,
+        _ => panic!("expected reclaim probe on r0"),
+    };
+    let con_r0 = core.members[&r0].state.active_con().unwrap();
+    let mut rep = RAWFROMWRITEPOOL.take();
+    rep.push(FromWrite::Published);
+    core.step(now, Input::Replies { con: con_r0, op: op_r0, replies: rep }, &mut out);
+
+    assert!(!core.router.live_entries(now).any(|(p, _)| &**p == "/a"));
+    assert!(!core.router.live_entries(now).any(|(p, _)| &**p == "/a/b"));
+    assert_eq!(core.route_path(now, &Path::from("/a/b/new")), Target::Default);
+}
+
+#[test]
+fn handle_lost_during_republish_sets_pending_clear_when_empty_with_sent_keys() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, c0, false, &mut out);
+    let key = PubKey { path: Path::from("/a/last"), kind: PubKind::Val };
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.sent_keys = SentKeys::Many;
+        con.pending_clear = false;
+        con.pending_unpublish.insert(key.clone(), ToWrite::Unpublish(key.path.clone()));
+        con.degraded = true;
+    }
+    core.open_member(c0, &mut out);
+    let con_id = core.members[&c0].state.active_con().unwrap();
+    core.step(
+        now,
+        Input::Connected { con: con_id, ttl: TTL, ttl_expired: false, mount: None },
+        &mut out,
+    );
+    let op = match core.members[&c0].state {
+        ConnState::Republishing { op, .. } => op,
+        other => panic!("expected Republishing, got {other:?}"),
+    };
+    // Partial reply settles the unpublish prefix (clearing pending_unpublish) while
+    // sent_keys stays SentKeys::Many, then the socket drops before complete.
+    let mut prefix_replies = RAWFROMWRITEPOOL.take();
+    prefix_replies.push(FromWrite::Unpublished);
+    core.step(
+        now,
+        Input::RepublishReplies {
+            con: con_id,
+            op,
+            prefix_replies,
+            replies: REPUBLISH_REPLIES.take(),
+            accepted: false,
+            complete: false,
+        },
+        &mut out,
+    );
+    core.step(
+        now,
+        Input::Lost { con: con_id, reason: PublishError::ResolverUnreachable },
+        &mut out,
+    );
+    let con = core.members.get(&c0).expect(
+        "empty member with SentKeys::Many lost during republish must stay for Clear",
+    );
+    assert!(con.pending_clear);
+    assert!(con.pending_cleanup_since.is_some());
+}
+
+#[test]
+fn handle_batch_reply_denied_releases_migrating_holder_when_target_refuses() {
+    let (r0, old_c0, new_c0) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/denied"), kind: PubKind::Val };
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+    let r_old = Arc::new(Referral::from(raw_referral("/a", &[old_c0])));
+    core.record_referral_no_reconcile(now, r0, &r_old, &mut out);
+    let old_gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[old_c0])));
+    core.desired.insert(key.clone(), DesiredMeta { group: old_gid, hop_gen: 1 });
+    core.groups
+        .get_mut(&old_gid)
+        .unwrap()
+        .published
+        .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+    core.ensure_member(now, old_c0, false, &mut out);
+    core.open_member(old_c0, &mut out);
+    connect_empty(&mut core, now, old_c0, &mut out);
+    core.members.get_mut(&old_c0).unwrap().sent_keys.insert(key.clone());
+
+    // r0 switches /a -> [new_c0]; bring new_c0 Ready first (before moving /a/denied) so
+    // the migration goes via a normal wave and new_c0 replies Denied.
+    let r_new = Arc::new(Referral::from(raw_referral("/a", &[new_c0])));
+    core.record_referral_no_reconcile(now, r0, &r_new, &mut out);
+    core.ensure_member(now, new_c0, false, &mut out);
+    core.members.get_mut(&new_c0).unwrap().in_flight = 1;
+    core.open_member(new_c0, &mut out);
+    connect_empty(&mut core, now, new_c0, &mut out);
+    core.members.get_mut(&new_c0).unwrap().in_flight = 0;
+
+    let new_gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[new_c0])));
+    let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+    core.move_desired_to_group(now, &key, new_gid, None, None, &mut unpubs);
+    assert!(core.migrating.get(&key).is_some_and(|h| h.contains(&old_c0)));
+    let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
+    items.push(WaveItem {
+        req: None,
+        seq: 1,
+        msg: ToWrite::Publish(key.path.clone()),
+        key: Some(key.clone()),
+        hop_gen: 1,
+        settled_for_caller: true,
+    });
+    core.launch_wave(
+        now,
+        Target::Cluster(MemberSet::from_slice(&[new_c0])),
+        0,
+        LPooled::take(),
+        items,
+        None,
+        &mut out,
+    );
+    let op_new = match &core.members[&new_c0].in_flight_op {
+        Some(InFlightOp::Batch(q)) => q.op,
+        _ => panic!("expected wave on new_c0"),
+    };
+    let con_new = core.members[&new_c0].state.active_con().unwrap();
+    let con_old = core.members[&old_c0].state.active_con().unwrap();
+    out.clear();
+    let mut rep = RAWFROMWRITEPOOL.take();
+    rep.push(FromWrite::Denied);
+    core.step(now, Input::Replies { con: con_new, op: op_new, replies: rep }, &mut out);
+
+    assert!(!core.migrating.contains_key(&key), "old_c0 must be released from migrating");
+    let unpub_old = out.iter().any(|ev| {
+        matches!(ev, Output::Send { con, batch, .. }
+            if *con == con_old
+                && batch.iter().any(|(_, m)| *m == ToWrite::Unpublish(key.path.clone())))
+    });
+    assert!(unpub_old, "old_c0 must receive Unpublish once new target refuses");
+    let cond = core.condition_for_path(&key.path);
+    assert!(
+        cond.contains(PublishError::Denied) && cond.contains(PublishError::NotPublished)
+    );
+}
+
+#[test]
+fn reap_idle_members_keeps_in_flight_wire_pub_and_clears_unwatched_router() {
+    let (r0, m0, m1, c0, c1) = (addr(1), addr(2), addr(3), addr(4), addr(5));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    core.ensure_member(now, r0, false, &mut out);
+    core.open_member(r0, &mut out);
+    connect_empty(&mut core, now, r0, &mut out);
+
+    // Part 1: in_flight_wire_pubs keeps idle c0 alive while c1's reply in the same wave
+    // is still pending, so finishing c1 can still unpublish c0 after the key is removed.
+    let r_c = Arc::new(Referral::from(raw_referral("/a", &[c0, c1])));
+    core.record_referral_no_reconcile(now, r0, &r_c, &mut out);
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    let gid = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0, c1])));
+    core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 1 });
+    core.groups
+        .get_mut(&gid)
+        .unwrap()
+        .published
+        .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+    for a in [c0, c1] {
+        core.ensure_member(now, a, false, &mut out);
+        core.open_member(a, &mut out);
+        connect_empty(&mut core, now, a, &mut out);
+    }
+    let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
+    items.push(WaveItem {
+        req: None,
+        seq: 1,
+        msg: ToWrite::Publish(key.path.clone()),
+        key: Some(key.clone()),
+        hop_gen: 1,
+        settled_for_caller: true,
+    });
+    core.launch_wave(
+        now,
+        Target::Cluster(MemberSet::from_slice(&[c0, c1])),
+        0,
+        LPooled::take(),
+        items,
+        None,
+        &mut out,
+    );
+    let op_c0 = match &core.members[&c0].in_flight_op {
+        Some(InFlightOp::Batch(q)) => q.op,
+        _ => panic!("expected wave on c0"),
+    };
+    let con_c0 = core.members[&c0].state.active_con().unwrap();
+    let mut rep = RAWFROMWRITEPOOL.take();
+    rep.push(FromWrite::Published);
+    core.step(now, Input::Replies { con: con_c0, op: op_c0, replies: rep }, &mut out);
+    // Remove /a/x from desired and shrink wave target so c0 is idle except in_flight_wire_pubs.
+    core.desired.remove(&key);
+    core.groups.get_mut(&gid).unwrap().published.swap_remove(&key);
+    for w in core.waves.values_mut() {
+        w.target = Target::Cluster(MemberSet::from_slice(&[c1]));
+    }
+    core.reap_idle_members(now, &mut out);
+    assert!(
+        core.members.contains_key(&c0),
+        "c0 must stay alive while in_flight_wire_pubs holds a pending wire publish on it"
+    );
+
+    // Part 2: still_watched keeps router[/a/b] when m1 still watches it, then clears it
+    // once m1 is also reaped.
+    let r_a = Arc::new(Referral::from(raw_referral("/a", &[m0, m1])));
+    core.record_referral_no_reconcile(now, r0, &r_a, &mut out);
+    for a in [m0, m1] {
+        core.ensure_member(now, a, false, &mut out);
+        core.members.get_mut(&a).unwrap().unavailable = None;
+    }
+    let r_ab = Arc::new(Referral::from(raw_referral("/a/b", &[c0])));
+    core.record_referral_no_reconcile(now, m0, &r_ab, &mut out);
+    core.record_referral_no_reconcile(now, m1, &r_ab, &mut out);
+    assert!(core.router.live_entries(now).any(|(p, _)| &**p == "/a/b"));
+    // Reap m0 while m1 still watches /a/b -> router keeps /a/b.
+    core.members.get_mut(&r0).unwrap().referred.clear();
+    core.members.get_mut(&m1).unwrap().in_flight = 1;
+    core.reap_idle_members(now, &mut out);
+    assert!(!core.members.contains_key(&m0));
+    assert!(
+        core.router.live_entries(now).any(|(p, _)| &**p == "/a/b"),
+        "router must keep /a/b while live m1 still watches it"
+    );
+    // Now allow m1 to be reaped -> router must drop unwatched /a/b.
+    core.members.get_mut(&m1).unwrap().in_flight = 0;
+    core.reap_idle_members(now, &mut out);
+    assert!(!core.members.contains_key(&m1));
+    assert!(
+        !core.router.live_entries(now).any(|(p, _)| &**p == "/a/b"),
+        "router must remove /a/b once its last watching referrer m1 is reaped"
+    );
+}
