@@ -1,4 +1,4 @@
-use super::parse_id_output;
+use super::ask_command;
 use crate::resolver_server::config::{Config, IdMap, MemberServer};
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
@@ -7,7 +7,6 @@ use std::{
     iter,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
 };
-use tokio::process::Command;
 use windows::{
     Win32::{
         Foundation::{HANDLE, HLOCAL, LocalFree},
@@ -241,28 +240,11 @@ impl Mapper {
     }
 
     pub(crate) async fn groups(&self, user: &str) -> Result<(ArcStr, Vec<ArcStr>)> {
-        let parse = |s: &str| {
-            let mut primary = parse_id_output(s, "gid=")?;
-            let groups = parse_id_output(s, "groups=")?;
-            let primary = if primary.is_empty() {
-                bail!("missing primary group")
-            } else {
-                primary.swap_remove(0)
-            };
-            Ok((primary, groups))
-        };
         match &self {
             Mapper::DoNotMap => Ok((user.into(), vec![])),
             Mapper::Command(cmd) => {
-                // CR gemini for claude: [bug/low] Does not set `LC_ALL=C` or check
-                // `out.status.success()`, unlike unix Mapper::groups. An `id.exe` from
-                // MSYS2/Cygwin/Git-for-Windows is GNU coreutils `id` and translates
-                // `groups=` under non-C locales, and a failing command with partial
-                // stdout is not rejected before parsing. Fix: set `.env("LC_ALL", "C")`
-                // and check `out.status.success()`. (rv-chan-27)
-                let out =
-                    Command::new(&**cmd).arg(user).kill_on_drop(true).output().await?;
-                parse(String::from_utf8_lossy(&out.stdout).as_ref())
+                let id = ask_command(cmd, user).await?;
+                Ok((id.primary_group.context("missing primary group")?, id.groups))
             }
             Mapper::Native => {
                 let u = user.to_string();

@@ -550,7 +550,7 @@ async fn handle_one(mut client: UnixStream, map: Arc<IdMap>) -> Result<()> {
     // unknown-name fallback echoes the query into the `uid=N(<query>)`
     // field; without this guard, a query like `evil) gid=0(root`
     // would inject a fake `gid=0(root)` token that the resolver's
-    // `Mapper::parse_output` would happily treat as the identity's
+    // `IdOutput::parse` would happily treat as the identity's
     // primary group. We have to defend against the wire-side input
     // here — `IdMap::validate` only covers what's *stored* in the
     // map.
@@ -800,7 +800,7 @@ mod tests {
         // gets its SAN passed verbatim as a query. Without filtering,
         // the unknown-name fallback would echo it into
         // `uid=65534(evil) gid=0(root) gid=65534(...)` and the
-        // resolver's `Mapper::parse_output` would read the injected
+        // resolver's `IdOutput::parse` would read the injected
         // `gid=0(root)` as the primary group. The daemon must refuse
         // any query containing delimiter characters.
         let dir = tempfile::tempdir().unwrap();

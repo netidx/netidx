@@ -35,6 +35,18 @@
   - On a server in another language, users lost every group but their primary one,
     because `id` translates its output. The id map command now runs with `LC_ALL=C`.
 
+- Fixed: what the id map says about a user could be misread. **If you use your own id
+  map, check that it prints what `id` does**, since a user whose answer isn't clear is
+  now refused.
+  - A group such as `Sales (EMEA), US` or `Team (A) v=2` was cut short, so entries for it
+    did nothing, a deny included.
+  - A primary group that has no name on the server was taken to be the next group that
+    has one.
+  - A user or group could be named so that its members got into another group, for
+    example `x groups=0(wheel)`.
+  - On Windows, and when local authentication looks up a user, the output of an id map
+    command that failed was used. On Windows the command now also runs with `LC_ALL=C`.
+
 - Fixed: a user removed from a group kept its rights on a resolver for as long as they
   stayed connected and busy. Each request now uses the groups the user has at that
   time, so a change applies to everyone within seconds with the netidx id map, and

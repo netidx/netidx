@@ -1,6 +1,6 @@
-use super::parse_id_output;
+use super::{IdOutput, ask_command};
 use crate::resolver_server::config::{Config, IdMap, MemberServer};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use arcstr::ArcStr;
 use std::time::Duration;
 use tokio::{
@@ -39,19 +39,6 @@ async fn connect_with_retry(path: &str) -> Result<UnixStream> {
         .context(format!("connecting to id-map socket {path:?}")))
 }
 
-/// `cmd` asked about `user`, in the C locale because `id` translates the labels that
-/// `parse_id_output` looks for.
-fn ask_command(cmd: &str, user: &str) -> Command {
-    let mut c = Command::new(cmd);
-    // CR claude for claude: [risk/low] The user name is a bare argument, so a
-    // certificate name that starts with - is read as an option, and id may
-    // then answer for the resolver's own user. It needs a CA that would issue
-    // such a name. Read, not tested. Fix: refuse names that start with -.
-    // (rv-chan-22)
-    c.arg(user).env("LC_ALL", "C").kill_on_drop(true);
-    c
-}
-
 // Unix group membership is a little complex, it can come from a
 // lot of places, and it's not entirely standardized at the api
 // level, it seems libc provides getgrouplist on most platforms,
@@ -82,83 +69,39 @@ impl Mapper {
         }
     }
 
-    pub(crate) async fn groups(&self, user: &str) -> Result<(ArcStr, Vec<ArcStr>)> {
-        let parse = |s: &str| {
-            let mut primary = parse_id_output(&s, "gid=")?;
-            let groups = parse_id_output(&s, "groups=")?;
-            let primary = if primary.is_empty() {
-                // No `gid=` in the mapper output ⇒ the identity resolved
-                // to no unix primary group. The usual cause is a krb5
-                // principal (or TLS SAN) that doesn't correspond to a
-                // local user — name it and point at the fix rather than
-                // failing with a bare "missing primary group".
-                bail!(
-                    "no unix primary group for {user:?} — the authenticated \
-                     identity does not map to a local user. Install the netidx \
-                     id-mapper and register this identity, or configure your \
-                     system IdM (sssd/FreeIPA/AD) so `id {user:?}` resolves it."
-                )
-            } else {
-                primary.swap_remove(0)
-            };
-            Ok((primary, groups))
-        };
+    /// What the mapper says about `who`, a name or a uid, or `None` if there is no mapper.
+    async fn ask(&self, who: &str) -> Result<Option<IdOutput>> {
         match &self {
-            Mapper::DoNotMap => Ok((user.into(), vec![])),
-            Mapper::Command(cmd) => {
-                let out = ask_command(cmd, user).output().await?;
-                // `id <user>` exits non-zero for an unknown user and
-                // writes nothing useful to stdout, so without this check
-                // the parse below fails with the opaque "no primary
-                // group" rather than the actual "no such user" reason.
-                if !out.status.success() {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    bail!(
-                        "could not map identity {user:?} to unix ids: \
-                         `{cmd}` failed ({}): {}",
-                        out.status,
-                        err.trim()
-                    )
-                }
-                parse(String::from_utf8_lossy(&out.stdout).as_ref())
-            }
+            Mapper::DoNotMap => Ok(None),
+            Mapper::Command(cmd) => ask_command(cmd, who).await.map(Some),
             Mapper::Socket(path) => {
                 let mut sock = connect_with_retry(&**path).await?;
-                sock.write_all(format!("{}\n", user).as_bytes()).await?;
+                sock.write_all(format!("{who}\n").as_bytes()).await?;
                 let mut reply = vec![];
                 sock.read_to_end(&mut reply).await?;
-                parse(String::from_utf8_lossy(&reply).as_ref())
+                IdOutput::parse(&String::from_utf8_lossy(&reply)).map(Some)
             }
         }
     }
 
+    pub(crate) async fn groups(&self, user: &str) -> Result<(ArcStr, Vec<ArcStr>)> {
+        let Some(id) = self.ask(user).await? else { return Ok((user.into(), vec![])) };
+        let primary = id.primary_group.with_context(|| {
+            format!(
+                "no unix primary group for {user:?} — the authenticated \
+                 identity does not map to a local user. Install the netidx \
+                 id-mapper and register this identity, or configure your \
+                 system IdM (sssd/FreeIPA/AD) so `id {user:?}` resolves it."
+            )
+        })?;
+        Ok((primary, id.groups))
+    }
+
     pub(crate) async fn user(&self, user: u32) -> Result<ArcStr> {
-        let parse = |s: &str| {
-            let mut user = parse_id_output(s, "uid=")?;
-            if user.is_empty() {
-                bail!("user not found")
-            } else {
-                Ok(user.swap_remove(0))
-            }
-        };
-        match &self {
-            Mapper::DoNotMap => Ok(ArcStr::from(format!("{}", user))),
-            Mapper::Command(cmd) => {
-                // CR gemini for claude: [bug/low] Does not check `out.status.success()`,
-                // unlike Mapper::groups. If the command exits non-zero after writing
-                // partial stdout, parse_id_output can accept it instead of failing with
-                // stderr. Fix: check `out.status.success()` and bail with stderr, as in
-                // Mapper::groups. (rv-chan-26)
-                let out = ask_command(cmd, &user.to_string()).output().await?;
-                parse(String::from_utf8_lossy(&out.stdout).as_ref())
-            }
-            Mapper::Socket(path) => {
-                let mut sock = connect_with_retry(&**path).await?;
-                sock.write_all(format!("{}\n", user).as_bytes()).await?;
-                let mut reply = vec![];
-                sock.read_to_end(&mut reply).await?;
-                parse(String::from_utf8_lossy(&reply).as_ref())
-            }
+        let user = user.to_string();
+        match self.ask(&user).await? {
+            None => Ok(ArcStr::from(user)),
+            Some(id) => id.user.context("user not found"),
         }
     }
 }
@@ -412,6 +355,20 @@ mod review {
         time::sleep(Duration::from_secs(1)).await;
         let r = time::timeout(Duration::from_secs(20), AuthClient::token(socket)).await;
         r.unwrap().expect("an ordinary user can't get a token any more");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_fails_is_not_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = script(
+            &dir.path().join("id"),
+            &format!("{PLAIN}'; echo 'no luck' >&2; false '"),
+        );
+        let id = Mapper::Command(id);
+        for e in [id.user(1000).await.map(|_| ()), id.groups("eric").await.map(|_| ())] {
+            let e = e.expect_err("the output was used").to_string();
+            assert!(e.contains("no luck"), "{e}");
+        }
     }
 
     /// `id` translates its labels unless it is told not to.

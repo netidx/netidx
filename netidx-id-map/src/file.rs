@@ -6,7 +6,7 @@
 //! leading `$` avoids colliding with any real identity or group name in JSON.
 //!
 //! **There are no uids or gids here, on purpose.** The resolver never reads
-//! one: `Mapper::parse_output` walks the `/bin/id`-style line this daemon emits
+//! one: `IdOutput::parse` walks the `/bin/id`-style line this daemon emits
 //! pulling out the parenthesized *names* and discards every number, so what a
 //! query answers with is a primary group name and a set of group names. The
 //! daemon emits [`PLACEHOLDER_ID`] wherever the format demands a number.
@@ -125,7 +125,7 @@ impl IdMap {
     /// 2. No identity or group name may contain a character that the
     ///    resolver's `/bin/id`-style parser uses as a delimiter — `(`,
     ///    `)`, `,`, `=`, or any whitespace. The resolver's
-    ///    `Mapper::parse_output` (`netidx/src/os/unix.rs`) extracts
+    ///    `IdOutput::parse` (`netidx/src/os/mod.rs`) extracts
     ///    parenthesised tokens byte-for-byte; a group named e.g.
     ///    `wheel) gid=0(root` would inject extra entries into the
     ///    response and let the named identity claim arbitrary unix
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn format_id_line_matches_bin_id_shape() {
         // Format must be parseable by the resolver's existing
-        // `Mapper::parse_output` (the parser looks for `gid=` and
+        // `IdOutput::parse` (the parser looks for `gid=` and
         // `groups=` and reads parenthesized names after each).
         let m = sample();
         let s = m.format_id_line_for_name("alice.example.com");
@@ -404,31 +404,25 @@ mod tests {
     /// parser unchanged now that every number beside them is the same
     /// constant.
     ///
-    /// `extract` is `Mapper::parse_output` (`netidx/src/os/unix.rs:146`)
-    /// reproduced faithfully, including the part that surprises: it scans from
-    /// the key to the *end of the line*, so asking for `gid=` also sweeps up
-    /// everything in `groups=`. The resolver takes element 0 and discards the
-    /// rest, which is why the primary group has to come first.
+    /// `extract` reads a field as `IdOutput::parse` (`netidx/src/os/mod.rs`) does when
+    /// no name holds a delimiter.
     #[test]
     fn the_names_are_what_a_reader_gets_back() {
         let extract = |line: &str, key: &str| -> Vec<String> {
-            let mut out = Vec::new();
-            let mut s = &line[line.find(key).expect("key present")..];
-            while let Some(op) = s.find('(') {
-                let cp = s.find(')').expect("balanced");
-                out.push(s[op + 1..cp].to_string());
-                s = &s[cp + 1..];
-            }
-            out
+            let field = line.split_whitespace().find_map(|f| f.strip_prefix(key));
+            let entries = field.expect("key present").split(',');
+            let name =
+                |e: &str| Some(e.split_once('(')?.1.strip_suffix(')')?.to_string());
+            entries.map(|e| name(e).expect("balanced")).collect()
         };
         let m = sample();
         let s = m.format_id_line_for_name("alice.example.com");
-        assert_eq!(extract(&s, "gid=")[0], "users", "the primary group comes first");
+        assert_eq!(extract(&s, "gid="), vec!["users"]);
         assert_eq!(extract(&s, "groups="), vec!["users", "wheel"]);
         // Unknown identities land in no group at all, so nothing keyed on a
         // group name can match them.
         let s = m.format_id_line_for_name("ghost.example.com");
-        assert_eq!(extract(&s, "gid=")[0], "nogroup");
+        assert_eq!(extract(&s, "gid="), vec!["nogroup"]);
     }
 
     /// A uid query has nothing to reverse — this map holds no uids — so it

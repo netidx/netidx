@@ -120,7 +120,7 @@ the socket path in `Socket` mode.
 }
 ```
 
-There are no uids or gids in it. The resolver's `Mapper::parse_output` reads
+There are no uids or gids in it. The resolver's `IdOutput::parse` reads
 only the parenthesized *names* out of the line above and discards every number,
 so the daemon writes a constant placeholder wherever the `/bin/id` format
 demands one. The only caller that ever wanted a real number is
