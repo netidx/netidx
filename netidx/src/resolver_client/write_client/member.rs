@@ -1306,6 +1306,18 @@ impl Core {
             if !dirty.is_empty() {
                 self.sync_paths_errors(dirty.drain(..), out);
             }
+            // CR gemini for claude: [bug/medium] When a refused retry (sent via
+            // Core::send_fire_and_forget, so is_wave == false) gets FromWrite::Published,
+            // this branch never calls Core::release_migrating or TargetGroup::clear_retry
+            // (unlike Core::handle_published_reply and Core::on_member_up). If a key was
+            // left in Core::migrating (e.g. root switched /a from c0 to {c1, c2} where c2
+            // replied Denied first and c1 failed last so Core::handle_wave_err kept c0 in
+            // migrating) and c2 later accepts it via Core::retry_refused, c0 stays pinned
+            // in migrating and holding forever, keeps listing the path, cannot be reaped,
+            // and masks a later NotPublished via Core::condition_for_key. Fix: when
+            // desired_seq(&key) == Some(*seq) and the member is in the key's current
+            // group, release_migrating, clear the group's retry timer, and sync path
+            // errors. (rv-client-84)
             if !queued.is_wave {
                 for ((seq, msg), rx) in queued.batch.iter().zip(replies.iter()) {
                     if *rx == FromWrite::Published
@@ -1326,6 +1338,18 @@ impl Core {
             {
                 self.handle_member_referred(now, addr, referred, out);
             }
+        // CR gemini for claude: [bug/medium] Two issues in this !queued.record_outcomes
+        // (reclaim probe) branch: (1) It only handles FromWrite::Denied, and
+        // Core::handle_reclaim_reply does not remove the key from MemberCon::refused on
+        // FromWrite::Published either, so if a member already holding key had refused it
+        // and then accepts it on a reclaim probe, MemberCon::refused keeps reporting
+        // Denied until a later retry_refused heartbeat. (2) Passing &mut cleared_prefixes
+        // into Core::note_member_reply triggers Core::reconcile_groups below immediately
+        // on a Denied reply even when last_member == false or Core::finish_reclaim_wave
+        // deferred reconciliation (launched_hop == true), bypassing handle_reclaim_reply's
+        // &mut ignored guard. Fix: also clear MemberCon::refused (and sync errors) on
+        // FromWrite::Published, and pass an ignored Vec for cleared_prefixes here so
+        // reconciliation stays in finish_reclaim_wave. (rv-client-85)
         } else {
             // Asked to take a path back, a member drops what it refuses.
             let mut dirty: LPooled<Vec<Path>> = LPooled::take();

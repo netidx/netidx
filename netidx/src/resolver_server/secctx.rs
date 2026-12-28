@@ -86,6 +86,23 @@ impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
         Ok(())
     }
 
+    // CR gemini for claude: [bug/high] Store::resolve_and_sign checks publish permissions
+    // against SecCtxData's cached PublisherData::user, which is only refreshed when that
+    // publisher sends a write batch/heartbeat or succeeds at AuthWrite::Reuse. Two gaps
+    // follow: (1) WriteClient closes its socket after linger_interval (writer_ttl / 10,
+    // default 12s) and stays idle until hb_interval (writer_ttl / 2, default 60s), so
+    // SecCtx::flush_user_cache leaves an idle publisher's PublisherData::user stale for
+    // up to writer_ttl / 2 even after UserDb has already fetched the user's new groups
+    // (a_publisher_that_left_a_group_is_not_served missed this because its
+    // connected = false case explicitly called reuse() before resolving). (2) When
+    // SecCtx::current fails in client_loop_write (where act = true is already set before
+    // current() runs) or authorized() fails in write_client_reuse_*, PublisherData::user
+    // is never cleared or revoked, so an account removed from the id map keeps having its
+    // published paths resolved and signed with its old groups for up to 2 * writer_ttl.
+    // Fix: refresh or invalidate PublisherData::user on cache flush/expiry (or check
+    // UserDb freshness on resolve), move act = true after current() succeeds, and revoke
+    // PublisherData::user (distinct from ANONYMOUS so anonymous grants don't apply) when
+    // re-authorization fails. (rv-server-40)
     /// `user` is who `id` is from now on. The groups of a publisher rarely change, so
     /// the write lock, which stops every request, is only taken if they did.
     async fn set_user(&self, id: &PublisherId, user: &Arc<UserInfo>) {

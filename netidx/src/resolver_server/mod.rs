@@ -375,6 +375,13 @@ async fn client_loop_write(
                 Ok(()) => {
                     trace!("{:?} received a batch {batch:?}", connection_id);
                     act = true;
+                    // CR gemini for claude: [perf/low] AuthCtx::set_user acquires the
+                    // AuthCtx::data RwLock read guard on every write batch and heartbeat
+                    // just to check Arc::ptr_eq, reintroducing a per-batch read lock on
+                    // the write path right after (rv-server-38). Since hello_client_write
+                    // already synced PublisherData::user on entry, checking
+                    // !Arc::ptr_eq(&uifo, &next) before calling set_user keeps
+                    // steady-state write batches lock-free. (rv-server-41)
                     uifo = match ctx.secctx.current(ctx.id, &uifo).await {
                         Ok(uifo) => {
                             ctx.secctx.set_user(&publisher.id, &uifo).await;

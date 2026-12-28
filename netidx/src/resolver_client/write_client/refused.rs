@@ -109,6 +109,15 @@ impl Core {
         // that must not move one that is still to come out of reach.
         let mut end = rest.min(con.refused.len());
         let mut next = RefusedRetry::FIRST;
+        // CR gemini for claude: [perf/low] If con.queued.len() >= self.max_queue on the
+        // first Core::send_refused call, Core::send_fire_and_forget marks con.lagged and
+        // Core::drive_member drains con.queued and begins reopening for a full republish,
+        // returning None; the next iteration of this loop then sees an empty queue on
+        // ConnState::Opening and enqueues another EVENT_CHUNK batch behind the upcoming
+        // republish. Fix: stop the loop if the member is no longer Ready (or became
+        // degraded). Separately, PublishError::InvalidPath entries stay in
+        // MemberCon::refused and are retried every MAX_BACKOFF heartbeats forever even
+        // though the server can never accept a non-absolute path. (rv-client-86)
         while end > 0 {
             let rest = end.saturating_sub(EVENT_CHUNK);
             if let Some(op) = self.send_refused(now, addr, rest..end, out) {

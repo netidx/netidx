@@ -337,6 +337,16 @@ struct Template {
 }
 
 impl Template {
+    // CR gemini for claude: [bug/low] Three minor edge cases in PMap templates:
+    // (1) If a template path has an odd number of literal backslashes right before
+    // $[user] or $[group] (e.g. r"/team/x\$[user]") and the escaped name starts with
+    // `\/` (e.g. "/bob"), concatenation produces r"/team/x\\/bob" (one extra level vs
+    // Template::levels), so PMap::permissions skips it (t.levels != level) while
+    // PMap::allowed_in_scope(r"/team/x\\", Subtree, ..) sees Path::is_parent = true and
+    // denies. (2) Template::any rejects an empty user.name even for $[group]-only
+    // templates that do not use $[user]. (3) PMap::allowed_in_scope visits base_path in
+    // both Path::dirnames(base_path) and under(&self.templates, base_path)
+    // (Bound::Included), evaluating templates keyed at base_path twice. (rv-server-42)
     /// Whether `f` holds for the escaped name of `user` and that of one of the groups this
     /// is for, which is empty if it is for the user.
     fn any(&self, user: &resolver::UserInfo, f: impl Fn(&str, &str) -> bool) -> bool {
