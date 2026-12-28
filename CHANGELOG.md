@@ -42,16 +42,22 @@
     of `DoNotMap`, and by default on Windows, the primary group is the user's own name,
     so an entry for `/team/$[group]` also applies to `/team/eric` for `eric`.
 
-- `$[user]` and `$[group]` entries can now have more in the last part of their path, before
-  or after the variable, and can be at the root. **Check any such entries before you
-  upgrade, since they now apply to other paths than they did.**
-  - An entry for `/team/x-$[group]` applies to `/team/x-ops` for the group `ops`. It used
-    to apply to `/team/ops`, in place of any entry for `/team/$[group]`. The same goes for
-    `$[user]`.
+- `$[user]` and `$[group]` can now be anywhere in the path of a permission entry, more than
+  once, together, and with other text beside them. **Check the entries you have that use
+  them before you upgrade, since some now apply to other paths than they did.**
+  - An entry for `/team/$[group]/$[user]` applies to `/team/ops/eric` for `eric` in the
+    group `ops`. Every `$[group]` in a path is the same group. If a path has a `$[group]`
+    its entries must be for `$[group]` too, and otherwise for `$[user]`.
+  - An entry for `/team/x-$[group]` applies to `/team/x-ops`. It used to apply to
+    `/team/ops`, in place of any entry for `/team/$[group]`.
   - An entry for `/team/$[group]-x` applies to `/team/ops-x`. It used to do nothing, a
     deny included.
   - An entry for `/$[user]` or `/$[group]` works. It used to stop the server from starting.
-  - A path with both, or with either in more than its last part, is refused.
+  - **A `\` or `/` in a name is now escaped**, as `Path::escape` does, so that a name is
+    always one part of the path. An entry for `/users/$[user]` applies to
+    `/users/AD\\eric` for `AD\eric`, and no longer to `/users/AD\eric`, so such users have
+    to publish and subscribe under the new path. `root/server@REALM` had no path before,
+    and now has `/users/root\/server@REALM`.
 
 - Fixed: what the id map says about a user could be misread. **If you use your own id
   map, check that it prints what `id` does**, since a user whose answer isn't clear is

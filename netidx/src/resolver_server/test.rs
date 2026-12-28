@@ -671,18 +671,108 @@ mod review {
         }
     }
 
+    /// A variable may be anywhere in the path, more than once, and beside the other. Every
+    /// `$[group]` is the same group.
     #[tokio::test]
-    async fn a_template_that_can_not_work_is_refused() {
+    async fn a_variable_may_be_anywhere_in_a_path() {
+        let perms = [
+            ("/team/$[group]/$[user]", "$[group]", "swlpd"),
+            ("/pair/$[group]/x/$[group]", "$[group]", "l"),
+            ("/$[group]/log", "AD-$[group]", "s"),
+            ("/$[user]/$[user]-$[group]", "$[group]", "w"),
+            ("/$[user]/in", "$[user]", "w"),
+            ("/team/$[group]/$[user]/ro", "$[group]", "!wpd"),
+        ];
+        let (map, eric) = pmap(&perms, "eric").await;
+        let eric = in_groups(&eric, &["ops", "AD-dev"]);
+        for (path, rights) in [
+            ("/", ""),
+            ("/team/ops", ""),
+            ("/team/ops/eric", "swlpd"),
+            ("/team/ops/eric/x/y", "swlpd"),
+            ("/team/ops/eric/ro", "sl"),
+            ("/team/ops/eric/ro/x", "sl"),
+            ("/team/AD-dev/eric", "swlpd"),
+            ("/team/dev/eric", ""),
+            ("/team/ops/bob", ""),
+            ("/team/eric/ops", ""),
+            ("/team/x/ops/eric", ""),
+            ("/pair/ops/x/ops", "l"),
+            ("/pair/ops/x/AD-dev", ""),
+            ("/pair/ops/x", ""),
+            ("/dev/log", "s"),
+            ("/ops/log", ""),
+            ("/eric/eric-ops", "w"),
+            ("/eric/in/x", "w"),
+            ("/eric", ""),
+            ("/ops/in", ""),
+        ] {
+            let rights = Permissions::try_from(rights).unwrap();
+            assert_eq!(map.permissions(path, &eric), rights, "{path}");
+        }
+    }
+
+    /// A name is one part of the path, whatever is in it.
+    #[tokio::test]
+    async fn a_name_is_escaped_in_a_path() {
+        let perms = [
+            ("/u/$[user]", "$[user]", "swl"),
+            ("/u/$[user]/ro", "$[user]", "!w"),
+            ("/team/$[group]/x", "$[group]", "l"),
+            ("/short/$[group]", r"AD\$[group]", "l"),
+        ];
+        for name in ["root/server@R", r"AD\eric", r"\", "/", "a//b", r"a\/b", "x/"] {
+            let (map, user) = pmap(&perms, name).await;
+            let user = in_groups(&user, &[name]);
+            let part = Path::escape(name);
+            for (path, rights) in [
+                (format!("/u/{part}"), "swl"),
+                (format!("/u/{part}/x"), "swl"),
+                (format!("/u/{part}/ro"), "sl"),
+                (format!("/u/{name}"), ""),
+                (format!("/team/{part}/x"), "l"),
+                (format!("/team/{part}"), ""),
+                (String::from("/u"), ""),
+                (String::from("/short/eric"), if name == r"AD\eric" { "l" } else { "" }),
+            ] {
+                let rights = Permissions::try_from(rights).unwrap();
+                assert_eq!(map.permissions(&path, &user), rights, "{name}: {path}");
+            }
+        }
+    }
+
+    /// `/$[group]` is not an entry for `/` for whoever is in a group with no name.
+    #[tokio::test]
+    async fn an_empty_name_gives_no_path() {
+        let perms = [
+            ("/$[group]", "$[group]", "swlpd"),
+            ("/$[user]", "$[user]", "swlpd"),
+            ("/team/x-$[group]", "$[group]", "swlpd"),
+            ("/team/$[group]/x", "AD-$[group]", "swlpd"),
+            ("/u/x-$[user]", "$[user]", "swlpd"),
+        ];
+        let (map, eric) = pmap(&perms, "eric").await;
+        let mut nobody = in_groups(&eric, &["", "AD-"]);
+        nobody.user_info.as_mut().unwrap().name = "".into();
+        nobody.user_info.as_mut().unwrap().primary_group = "".into();
+        for path in ["/", "/a", "/team", "/team/x-", "/team/x", "/u/x-"] {
+            assert_eq!(map.permissions(path, &nobody), Permissions::empty(), "{path}");
+        }
+        assert!(map.allowed("/eric", Permissions::all() & !Permissions::DENY, &eric));
+    }
+
+    #[tokio::test]
+    async fn a_template_for_the_wrong_entity_is_refused() {
         let db = user_db(60, Mapper::DoNotMap);
         for (path, who) in [
-            ("/$[user]/x", "$[user]"),
-            ("/$[group]/x", "$[group]"),
-            ("/$[group]/$[group]", "$[group]"),
-            ("/$[user]-$[group]", "$[user]"),
-            ("/$[user]/$[group]", "$[group]"),
             ("/u/$[user]", "eric"),
             ("/u/$[user]", "x-$[user]"),
+            ("/u/$[user]", "$[group]"),
+            ("/u/$[user]", ""),
             ("/team/$[group]", "ops"),
+            ("/team/$[group]", "$[user]"),
+            ("/team/$[group]/$[user]", "$[user]"),
+            ("/team/$[group]/$[user]", "$[group]-$[user]"),
         ] {
             let mut file = config::PMap::default();
             let entry = file.0.entry(ArcStr::from(path)).or_default();
@@ -731,88 +821,126 @@ mod review {
         assert!(rows(eric));
     }
 
-    /// A glob is answered only if every path in its scope may be listed.
+    /// A template is the entries that its names give when they replace the variables, and a
+    /// glob is answered only if every path in its scope may be listed.
     #[tokio::test]
-    async fn a_scope_is_allowed_when_every_path_in_it_is() {
+    async fn templates_are_the_entries_they_stand_for() {
         use rand::{RngExt, SeedableRng, rngs::StdRng};
-        const GROUPS: [&str; 5] = ["ops", "ops-b", "éé", "a/b", ""];
-        const USERS: [&str; 2] = ["ops", "a/b"];
-        const TEMPLATES: [&str; 3] = ["$[group]", "$[group]-b", "$[group]$[group]"];
+        const USERS: [&str; 3] = ["ops", "a/b", r"AD\é"];
+        const GROUPS: [&str; 7] = ["ops", "ops-b", "éé", "a/b", "", r"AD\ops", "opsops"];
+        const FIXED: [&str; 5] = ["ops", "ops-b", r"a\/b", "é", "x"];
+        const BY_USER: [&str; 2] = ["$[user]", "$[user]-b"];
+        const BY_GROUP: [&str; 4] =
+            ["$[group]", "$[group]-b", "$[group]$[group]", "$[user]-$[group]"];
+        const ENTITIES: [&str; 4] =
+            ["$[group]", "$[group]-b", "$[group]$[group]", r"AD\$[group]"];
         const PERMS: [&str; 6] = ["l", "sl", "swlpd", "!l", "!swl", "!s"];
-        // every last part that TEMPLATES make of the names they find in GROUPS and USERS,
-        // and a path that looks like the group a/b, but has no entry
-        const NAMES: [&str; 12] = [
-            "ops",
-            "ops-b",
-            "ops-b-b",
-            "opsops",
-            "ops-bops-b",
-            "é",
-            "é-b",
-            "éé",
-            "éé-b",
-            "éééé",
-            "-b",
-            r"a\/b",
-        ];
-        let mut paths = vec![String::from("/")];
-        for depth in 0..3 {
-            // the first two levels have all the names, and the last is under a few
-            let parents = paths.iter().filter(|p| {
-                Path::levels(p.as_str()) == depth && (depth < 2 || p.ends_with("ops"))
-            });
-            let below = parents
-                .map(|p| p.trim_end_matches('/'))
-                .flat_map(|parent| NAMES.iter().map(move |n| format!("{parent}/{n}")));
-            let below = below.collect::<Vec<_>>();
-            paths.extend(below)
-        }
-        let under = |base: &str| {
-            let of = paths.iter().enumerate().filter(|(_, p)| Path::is_parent(base, p));
-            of.map(|(i, _)| i).collect::<Vec<_>>()
-        };
-        let under = paths.iter().map(|p| under(p)).collect::<Vec<_>>();
-        // those that have every name under them
-        let dirs = paths.iter().zip(&under).filter(|(_, u)| u.len() > NAMES.len());
-        let dirs = dirs.map(|(p, _)| p).collect::<Vec<_>>();
-        let (mut yes, mut no) = (0, 0);
-        for seed in 0..1000u64 {
+        let (mut yes, mut no, mut both) = (0, 0, 0);
+        for seed in 0..8000u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut pick = |n: usize| rng.random_range(0..n);
-            let mut perms = USERS.map(|u| (String::from("/"), u, "l")).to_vec();
-            for _ in 0..pick(5) {
-                let dir = dirs[pick(dirs.len())].trim_end_matches('/');
-                let last = TEMPLATES[pick(3)];
-                let (path, who) = match pick(4) {
-                    0 => (format!("{dir}/{}", last.replace("group", "user")), "$[user]"),
-                    1 => (format!("{dir}/{last}"), TEMPLATES[pick(3)]),
-                    _ => (paths[pick(paths.len())].clone(), USERS[pick(2)]),
+            let name = USERS[pick(3)];
+            let groups = [GROUPS[pick(7)], GROUPS[pick(7)]];
+            let mut perms = vec![(String::from("/"), name, "l")];
+            for _ in 0..pick(6) {
+                let mut path = String::new();
+                for _ in 0..1 + pick(3) {
+                    path.push('/');
+                    path.push_str(match pick(4) {
+                        0 => BY_USER[pick(2)],
+                        1 => BY_GROUP[pick(4)],
+                        _ => FIXED[pick(5)],
+                    })
+                }
+                let who = if path.contains("$[group]") {
+                    ENTITIES[pick(4)]
+                } else if path.contains("$[user]") {
+                    "$[user]"
+                } else {
+                    name
                 };
-                perms.push((path, who, PERMS[pick(6)]));
+                if !perms.iter().any(|(p, w, _)| *p == path && *w == who) {
+                    perms.push((path, who, PERMS[pick(6)]))
+                }
             }
-            let perms = perms.iter().map(|(p, w, r)| (p.as_str(), *w, *r));
-            let perms = perms.collect::<Vec<_>>();
-            let (map, user) = pmap(&perms, USERS[pick(2)]).await;
-            let user = in_groups(&user, &[GROUPS[pick(5)], GROUPS[pick(5)]]);
-            let lists = paths.iter().map(|p| map.allowed(p, Permissions::LIST, &user));
-            let lists = lists.collect::<Vec<_>>();
-            for (base, under) in paths.iter().zip(&under) {
-                let below = Path::levels(base);
-                for scope in
-                    [Scope::Subtree, Scope::Finite(below + 1), Scope::Finite(below + 2)]
+            let mut entries: Vec<(Path, Permissions)> = vec![];
+            for (path, who, rights) in &perms {
+                let rights = Permissions::try_from(*rights).unwrap();
+                let path = path.replace("$[user]", &Path::escape(name));
+                if !path.contains("$[group]") {
+                    entries.push((Path::from(path), rights));
+                    continue;
+                }
+                // DoNotMap makes the user's name their primary group
+                for group in groups.iter().chain([&name]) {
+                    let ends =
+                        || (0..=group.len()).filter(|i| group.is_char_boundary(*i));
+                    let names = ends().flat_map(|i| ends().map(move |j| (i, j)));
+                    let names = names.filter(|(i, j)| i < j).map(|(i, j)| &group[i..j]);
+                    if let Some(n) =
+                        names.into_iter().find(|n| who.replace("$[group]", n) == **group)
+                    {
+                        let path = path.replace("$[group]", &Path::escape(n));
+                        entries.push((Path::from(path), rights))
+                    }
+                }
+            }
+            let rights = |path: &str| {
+                Path::dirnames(path).fold(Permissions::empty(), |rights, at| {
+                    let of = |deny: bool| {
+                        entries
+                            .iter()
+                            .filter(|(p, r)| {
+                                &**p == at && r.contains(Permissions::DENY) == deny
+                            })
+                            .fold(Permissions::empty(), |all, (_, r)| all | *r)
+                    };
+                    (rights | of(false)) & !of(true)
+                })
+            };
+            let mut paths = vec![Path::from("/x/x/x/x")];
+            for (path, _) in &entries {
+                paths.extend(Path::dirnames(path).map(Path::from_str));
+                paths.push(path.append("x"))
+            }
+            paths.sort();
+            paths.dedup();
+            let paths = paths.iter().map(|p| (p, rights(p))).collect::<Vec<_>>();
+            let file = perms.iter().map(|(p, w, r)| (p.as_str(), *w, *r));
+            let (map, user) = pmap(&file.collect::<Vec<_>>(), name).await;
+            let user = in_groups(&user, &groups);
+            for (path, rights) in &paths {
+                let got = map.permissions(path, &user);
+                assert_eq!(
+                    got, *rights,
+                    "seed {seed}: {name} {groups:?} {path} {perms:?}"
+                );
+            }
+            for (base, _) in &paths {
+                let n = Path::levels(*base);
+                for scope in [Scope::Subtree, Scope::Finite(n + 1), Scope::Finite(n + 2)]
                 {
-                    let every = under
+                    let every = paths
                         .iter()
-                        .filter(|i| scope.contains(Path::levels(paths[**i].as_str())))
-                        .all(|i| lists[*i]);
+                        .filter(|(p, _)| Path::is_parent(*base, *p))
+                        .filter(|(p, _)| scope.contains(Path::levels(*p)))
+                        .all(|(_, rights)| rights.contains(Permissions::LIST));
                     let got =
                         map.allowed_in_scope(base, &scope, Permissions::LIST, &user);
-                    assert_eq!(got, every, "seed {seed}: {base} {scope:?} {perms:?}");
+                    assert_eq!(
+                        got, every,
+                        "seed {seed}: {name} {groups:?} {base} {scope:?} {perms:?}"
+                    );
                     if every { yes += 1 } else { no += 1 }
                 }
             }
+            let mixed = |p: &str| p.contains("$[group]") && p.contains("$[user]");
+            both += perms.iter().filter(|(p, _, _)| mixed(p)).count()
         }
-        assert!(yes > 1000 && no > 1000, "{yes} allowed, {no} refused");
+        assert!(
+            yes > 1000 && no > 1000 && both > 1000,
+            "{yes} allowed, {no} refused, {both} templates with both"
+        );
     }
 
     /// The table at `/` is made of its rows' columns, as any other is.

@@ -175,8 +175,9 @@ pub enum Groups {
 ///   (full subscribe / write / list / publish / publish-default
 ///   rights) under their own subtree. `$[user]` is the resolver's
 ///   built-in variable, substituted at evaluation time with the
-///   connecting principal's name — so user `alice` gets full control
-///   of `<base>/users/alice/**` without an explicit per-user entry.
+///   connecting principal's name, escaped as `Path::escape` does — so
+///   user `alice` gets full control of `<base>/users/alice/**` without
+///   an explicit per-user entry.
 ///
 /// Together these give a "shared read-write tree under the
 /// resolver's base, plus a per-user playground under
@@ -193,7 +194,7 @@ pub fn default_seed(base: &str, groups: Groups) -> PMap {
     let base_path = if base.is_empty() { Path::root() } else { Path::from_str(base) };
     // Group-wide read+write at the resolver's base. Not a `$[group]`
     // dynamic entry — that form requires the group name to appear in
-    // the basename, and we want a fixed reference to the literal
+    // the path, and we want a fixed reference to the literal
     // group `users`. So this is just a normal entry whose entity
     // happens to be a group name; the resolver matches it when the
     // connecting principal is a member of that group.

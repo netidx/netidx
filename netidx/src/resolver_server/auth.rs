@@ -12,6 +12,8 @@ use compact_str::format_compact;
 use netidx_netproto::resolver;
 use nohash::IntMap;
 use parking_lot::Mutex;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
 use std::{
     collections::{BTreeMap, Bound, HashMap},
     convert::TryFrom,
@@ -282,74 +284,96 @@ fn groups(user: &resolver::UserInfo) -> impl Iterator<Item = &ArcStr> {
     iter::once(&user.primary_group).chain(&user.groups)
 }
 
-/// What stands for a name in a [`Template`].
-#[derive(Debug, Clone, Copy)]
-enum Var {
+const USER: &str = "$[user]";
+const GROUP: &str = "$[group]";
+
+/// The name that gives `group` when it stands between every two of `texts`.
+fn name_in<'a>(texts: &[ArcStr], group: &'a str) -> Option<&'a str> {
+    let (first, texts) = texts.split_first()?;
+    let rest = group.strip_prefix(first.as_str())?;
+    let names = rest.len().checked_sub(texts.iter().map(|t| t.len()).sum())?;
+    let name = rest.get(..names.checked_div(texts.len())?)?;
+    let left = texts
+        .iter()
+        .try_fold(rest, |s, t| s.strip_prefix(name)?.strip_prefix(t.as_str()))?;
+    left.is_empty().then_some(name)
+}
+
+#[derive(Debug)]
+enum Piece {
+    Text(ArcStr),
     User,
     Group,
 }
 
-impl Var {
-    fn as_str(self) -> &'static str {
-        match self {
-            Var::User => "$[user]",
-            Var::Group => "$[group]",
+impl Piece {
+    fn split(path: &str) -> Vec<Piece> {
+        let mut pieces = vec![];
+        for (i, s) in path.split(USER).enumerate() {
+            if i > 0 {
+                pieces.push(Piece::User)
+            }
+            for (i, s) in s.split(GROUP).enumerate() {
+                if i > 0 {
+                    pieces.push(Piece::Group)
+                }
+                pieces.push(Piece::Text(s.into()))
+            }
         }
-    }
-
-    /// The name that turns `template` into `s` when it stands in for every variable.
-    fn name_in<'a>(self, template: &str, s: &'a str) -> Option<&'a str> {
-        let var = self.as_str();
-        let rest = s.strip_prefix(template.split(var).next()?)?;
-        let names = template.matches(var).count();
-        let len = (s.len() + names * var.len())
-            .checked_sub(template.len())?
-            .checked_div(names)?;
-        let name = rest.get(..len)?;
-        let mut parts = template.split(var).skip(1);
-        let left =
-            parts.try_fold(rest, |s, part| s.strip_prefix(name)?.strip_prefix(part))?;
-        left.is_empty().then_some(name)
+        pieces
     }
 }
 
-/// An entry for every path whose last part is `path` with a name in place of the
-/// variable, and for whoever `entity` is with the same name in it.
+/// An entry for every path that `path` gives with names in place of its variables. The
+/// names are escaped, so each stays within its part of the path.
 #[derive(Debug)]
 struct Template {
-    var: Var,
-    path: ArcStr,
-    entity: ArcStr,
+    path: Vec<Piece>,
+    levels: usize,
+    /// What is around each `$[group]` in the name of the groups it is for, or None if
+    /// `path` has no `$[group]` and it is for the user
+    group: Option<Vec<ArcStr>>,
     permissions: Permissions,
 }
 
 impl Template {
-    /// The names that turn `entity` into `user`, or into a group they are in.
-    fn names<'a>(
+    /// Whether `f` holds for the escaped name of `user` and that of one of the groups this
+    /// is for, which is empty if it is for the user.
+    fn any(&self, user: &resolver::UserInfo, f: impl Fn(&str, &str) -> bool) -> bool {
+        let name = Path::escape(&user.name);
+        !name.is_empty()
+            && match &self.group {
+                None => f(&name, ""),
+                Some(texts) => groups(user)
+                    .filter_map(|g| name_in(texts, g))
+                    .any(|g| !g.is_empty() && f(&name, &Path::escape(g))),
+            }
+    }
+
+    fn pieces<'a>(
         &'a self,
-        user: &'a resolver::UserInfo,
+        user: &'a str,
+        group: &'a str,
     ) -> impl Iterator<Item = &'a str> {
-        let (user, groups) = match self.var {
-            Var::User => (Some(&user.name), None),
-            Var::Group => (None, Some(groups(user))),
-        };
-        user.into_iter()
-            .chain(groups.into_iter().flatten())
-            .filter_map(|e| self.var.name_in(&self.entity, e))
+        self.path.iter().map(move |piece| match piece {
+            Piece::Text(s) => s,
+            Piece::User => user,
+            Piece::Group => group,
+        })
     }
 
-    /// Whether this is about `user` at a path that ends in `last`.
-    fn applies_at(&self, last: &str, user: &resolver::UserInfo) -> bool {
-        self.var
-            .name_in(&self.path, last)
-            .is_some_and(|name| self.names(user).any(|n| n == name))
+    fn applies_at(&self, path: &str, user: &resolver::UserInfo) -> bool {
+        self.any(user, |user, group| {
+            let mut pieces = self.pieces(user, group);
+            pieces.try_fold(path, |rest, s| rest.strip_prefix(s)) == Some("")
+        })
     }
 
-    /// Whether this is about `user` at any path. A name with a `/` in it gives none.
-    fn applies(&self, user: &resolver::UserInfo) -> bool {
-        self.names(user).any(|name| {
-            let last = self.path.replace(self.var.as_str(), name);
-            Path::basename(&last) == Some(&last)
+    fn applies_under(&self, base: &str, user: &resolver::UserInfo) -> bool {
+        self.any(user, |user, group| {
+            let mut path: LPooled<String> = LPooled::take();
+            path.extend(self.pieces(user, group));
+            Path::is_parent(base, path.as_str())
         })
     }
 }
@@ -367,7 +391,7 @@ fn under<'a, T>(
 #[derive(Debug)]
 pub(super) struct PMap {
     normal: BTreeMap<Path, IntMap<Entity, Permissions>>,
-    /// By the parent of the paths they are for
+    /// By the last parent of their paths that has no variable in it
     templates: BTreeMap<Path, Vec<Template>>,
 }
 
@@ -390,36 +414,28 @@ impl PMap {
                     bail!("permission entry for child: {}, entry: {}", child, path)
                 }
             }
-            let has = |var: Var| path.contains(var.as_str());
-            let var = match (has(Var::User), has(Var::Group)) {
-                (false, false) => None,
-                (true, false) => Some(Var::User),
-                (false, true) => Some(Var::Group),
-                (true, true) => bail!("both $[user] and $[group] in {path}"),
-            };
-            if let Some(var) = var {
-                let name = var.as_str();
-                let parent = Path::dirname(&path).unwrap_or("/");
-                let last = Path::basename(&path).unwrap_or("");
-                if parent.contains(name) {
-                    bail!("{name} is only allowed in the last part of a path: {path}")
-                }
-                let templates = templates.entry(Path::from_str(parent)).or_default();
+            let variable = [USER, GROUP].into_iter().filter_map(|v| path.find(v)).min();
+            if let Some(i) = variable {
+                let parent = Path::from_str(Path::dirname(&path[..i]).unwrap_or("/"));
+                let templates = templates.entry(parent).or_default();
                 for (ent, perm) in tbl.iter() {
-                    match var {
-                        Var::User if ent != name => {
-                            bail!("{path} may only have an entry for {name}, not {ent}")
+                    let group = if path.contains(GROUP) {
+                        if !ent.contains(GROUP) || ent.contains(USER) {
+                            bail!("{path} is for groups with {GROUP} in them, not {ent}")
                         }
-                        Var::Group if !ent.contains(name) => {
-                            bail!("{path} may only have entries with {name}, not {ent}")
+                        Some(ent.split(GROUP).map(ArcStr::from).collect())
+                    } else {
+                        if ent != USER {
+                            bail!("{path} is only for {USER}, not {ent}")
                         }
-                        Var::User | Var::Group => templates.push(Template {
-                            var,
-                            path: last.into(),
-                            entity: ent.clone(),
-                            permissions: Permissions::try_from(perm.as_str())?,
-                        }),
-                    }
+                        None
+                    };
+                    templates.push(Template {
+                        path: Piece::split(&path),
+                        levels: Path::dirnames(&path).skip(1).count(),
+                        group,
+                        permissions: Permissions::try_from(perm.as_str())?,
+                    })
                 }
             } else {
                 let mut entry = HashMap::default();
@@ -462,36 +478,17 @@ impl PMap {
             })
         };
         let by_template = |uifo: &resolver::UserInfo| {
-            under(&self.templates, base_path).any(|(parent, templates)| {
-                scope.contains(Path::levels(parent) + 1)
-                    && templates.iter().any(|t| denies(&t.permissions) && t.applies(uifo))
+            let above = Path::dirnames(base_path).filter_map(|p| self.templates.get(p));
+            let below = under(&self.templates, base_path).map(|(_, templates)| templates);
+            above.chain(below).flatten().any(|t| {
+                denies(&t.permissions)
+                    && scope.contains(t.levels)
+                    && t.applies_under(base_path, uifo)
             })
         };
         self.allowed(base_path, desired_rights, user)
             && !fixed()
             && !user.user_info.as_ref().is_some_and(by_template)
-    }
-
-    /// What the entries at `path` itself grant `user`, and what they deny them.
-    fn entries(&self, path: &str, user: &UserInfo) -> (Permissions, Permissions) {
-        let mut granted = Permissions::empty();
-        let mut denied = Permissions::empty();
-        let mut add = |p: Permissions| {
-            if p.contains(Permissions::DENY) { denied |= p } else { granted |= p }
-        };
-        if let Some(set) = self.normal.get(path) {
-            user.entities().filter_map(|e| set.get(e)).for_each(|p| add(*p))
-        }
-        if let Some(uifo) = &user.user_info
-            && let Some(last) = Path::basename(path)
-        {
-            let parent = Path::dirname(path).unwrap_or("/");
-            let templates = self.templates.get(parent).into_iter().flatten();
-            templates
-                .filter(|t| t.applies_at(last, uifo))
-                .for_each(|t| add(t.permissions))
-        }
-        (granted, denied)
     }
 
     // CR claude for eric: [risk/medium] After a reload takes away the right to publish
@@ -500,10 +497,28 @@ impl PMap {
     // a_path_that_may_no_longer_be_published_is_not_served. I would withdraw them: a deny
     // that waits for the publisher to restart is easy to miss. (rv-server-28)
     pub(crate) fn permissions(&self, path: &str, user: &UserInfo) -> Permissions {
-        Path::dirnames(path).fold(Permissions::empty(), |rights, path| {
-            let (granted, denied) = self.entries(path, user);
-            (rights | granted) & !denied
-        })
+        let mut rights = Permissions::empty();
+        // those kept under a parent of the path being looked at
+        let mut templates: SmallVec<[&[Template]; 8]> = SmallVec::new();
+        for (level, path) in Path::dirnames(path).enumerate() {
+            let mut granted = Permissions::empty();
+            let mut denied = Permissions::empty();
+            let mut add = |p: Permissions| {
+                if p.contains(Permissions::DENY) { denied |= p } else { granted |= p }
+            };
+            if let Some(set) = self.normal.get(path) {
+                user.entities().filter_map(|e| set.get(e)).for_each(|p| add(*p))
+            }
+            if let Some(uifo) = &user.user_info {
+                let templates = templates.iter().copied().flatten();
+                templates
+                    .filter(|t| t.levels == level && t.applies_at(path, uifo))
+                    .for_each(|t| add(t.permissions))
+            }
+            rights = (rights | granted) & !denied;
+            templates.extend(self.templates.get(path).map(|t| t.as_slice()))
+        }
+        rights
     }
 }
 
