@@ -116,6 +116,9 @@ impl Core {
         if con.lagged {
             con.lagged = false;
             con.degraded = true;
+            if con.unavailable.is_none() {
+                con.reconnecting = true;
+            }
             if con.has_possible_publish() {
                 con.pending_clear = true;
                 con.pending_unpublish.clear();
@@ -495,6 +498,27 @@ impl Core {
                 g.clear_retry();
             }
         }
+        if !self.send_reqs.is_empty() {
+            let mut settled: LPooled<Vec<(ReqId, usize)>> = LPooled::take();
+            for (&req_id, req) in self.send_reqs.iter() {
+                for &(idx, ref key, seq) in req.failed_pubs.iter() {
+                    if self.desired.get(key).is_some_and(|m| gids.contains(&m.group))
+                        && self.member_has_accepted_key(now, addr, key, seq)
+                    {
+                        settled.push((req_id, idx));
+                    }
+                }
+            }
+            for (req_id, idx) in settled.drain(..) {
+                if let Some(req) = self.send_reqs.get_mut(&req_id) {
+                    req.failed_pubs.retain(|(i, _, _)| *i != idx);
+                    req.finished.push((idx, FromWrite::Published));
+                    if req.failed_pubs.is_empty() && !req.has_non_pub_err {
+                        req.first_err = None;
+                    }
+                }
+            }
+        }
         if self.migrating.is_empty() {
             return;
         }
@@ -763,9 +787,7 @@ impl Core {
                 return;
             }
             if let Some(m) = mount {
-                if &*m == "/" {
-                    con.referred.clear_parent();
-                }
+                con.referred.clear_incompatible_for_mount(&m);
                 con.mount = Some(m);
             }
             self.default_set.contains(&addr)
@@ -787,6 +809,8 @@ impl Core {
         let Some(con) = self.members.get_mut(&addr) else { return };
         if ttl_expired {
             con.sent_keys.clear();
+        } else if con.pending_cleanup_since.is_some() {
+            con.pending_cleanup_since = Some(now);
         }
         let republished = ttl_expired || con.degraded;
         if !republished {
@@ -994,6 +1018,21 @@ impl Core {
                 con.retry_attempts = 0;
                 con.retry_at = None;
                 let repub = mem::replace(&mut con.repub_sent_keys, SentKeys::Empty);
+                if pub_accepted
+                    && !con.referred.is_empty()
+                    && let SentKeys::Exact(ref sent) = repub
+                {
+                    let mount = con.mount.as_ref().unwrap_or(&self.default_ref.path);
+                    for k in sent.iter() {
+                        if !rejected_keys.contains(k) && !con.refused.contains_key(k) {
+                            con.referred.clear_for_path(
+                                mount,
+                                &k.path,
+                                &mut cleared_prefixes,
+                            );
+                        }
+                    }
+                }
                 if cleared_on_server {
                     con.sent_keys = if pub_accepted { repub } else { SentKeys::Empty };
                 } else if pub_accepted {
@@ -1265,6 +1304,17 @@ impl Core {
             if !dirty.is_empty() {
                 self.sync_paths_errors(dirty.drain(..), out);
             }
+            if !queued.is_wave {
+                for ((seq, msg), rx) in queued.batch.iter().zip(replies.iter()) {
+                    if *rx == FromWrite::Published
+                        && PubKey::is_publish(msg)
+                        && let Some(key) = PubKey::from_write(msg)
+                    {
+                        self.mark_wire_accepted(&key, addr, *seq);
+                        self.settle_pending_publish_for_key(now, &key, *seq, out);
+                    }
+                }
+            }
             self.unpublish_batch(now, &mut stray_unpubs, out);
             for r in unpub_refs.drain(..) {
                 self.record_referral(now, addr, &r, out);
@@ -1328,9 +1378,8 @@ impl Core {
                         con.repub_unpub_keys.clear();
                         let repub =
                             mem::replace(&mut con.repub_sent_keys, SentKeys::Empty);
-                        let repub_had_pubs = !repub.is_empty();
                         con.sent_keys.merge(repub);
-                        if repub_had_pubs && con.pending_cleanup_since.is_some() {
+                        if con.pending_cleanup_since.is_some() {
                             con.pending_cleanup_since = Some(now);
                         }
                         if pub_empty

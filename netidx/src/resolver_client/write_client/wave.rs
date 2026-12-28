@@ -36,18 +36,56 @@ impl Core {
         }
     }
 
+    pub(super) fn clear_wire_accepted(kf: &mut KeyFlight, addr: SocketAddr) {
+        if let Some(pos) = kf.accepted.iter().position(|(a, _)| *a == addr) {
+            kf.accepted.swap_remove(pos);
+        }
+    }
+
+    pub(super) fn mark_wire_accepted(
+        &mut self,
+        key: &PubKey,
+        addr: SocketAddr,
+        seq: u64,
+    ) {
+        if let Some(kf) = self.in_flight_keys.get_mut(key) {
+            if let Some((_, prev)) = kf.accepted.iter_mut().find(|(a, _)| *a == addr) {
+                if seq > *prev {
+                    *prev = seq;
+                }
+            } else {
+                kf.accepted.push((addr, seq));
+            }
+        }
+    }
+
+    pub(super) fn in_flight_accepted_seq(
+        &self,
+        addr: SocketAddr,
+        key: &PubKey,
+    ) -> Option<u64> {
+        self.in_flight_keys
+            .get(key)?
+            .accepted
+            .iter()
+            .find(|(a, _)| *a == addr)
+            .map(|&(_, seq)| seq)
+    }
+
     pub(super) fn mark_wire_rejected(
         &mut self,
         key: &PubKey,
         addr: SocketAddr,
         wave_op: u64,
     ) {
-        if let Some(kf) = self.in_flight_keys.get_mut(key)
-            && let Some((_, state)) = kf.wire.iter_mut().find(|(a, _)| *a == addr)
-            && matches!(*state, WireState::Published { op, .. } if op == wave_op)
-        {
-            *state = WireState::Rejected { op: wave_op };
-            Self::dec_wire_pub(&mut self.in_flight_wire_pubs, addr);
+        if let Some(kf) = self.in_flight_keys.get_mut(key) {
+            Self::clear_wire_accepted(kf, addr);
+            if let Some((_, state)) = kf.wire.iter_mut().find(|(a, _)| *a == addr)
+                && matches!(*state, WireState::Published { op, .. } if op == wave_op)
+            {
+                *state = WireState::Rejected { op: wave_op };
+                Self::dec_wire_pub(&mut self.in_flight_wire_pubs, addr);
+            }
         }
     }
 
@@ -63,6 +101,7 @@ impl Core {
         for (seq, msg) in items {
             if matches!(msg, ToWrite::Clear) {
                 for kf in self.in_flight_keys.values_mut() {
+                    Self::clear_wire_accepted(kf, addr);
                     if let Some((_, state)) = kf.wire.iter_mut().find(|(a, _)| *a == addr)
                     {
                         let old_pub = matches!(*state, WireState::Published { .. });
@@ -83,6 +122,7 @@ impl Core {
                         WireState::Published { seq: *seq, op },
                     );
                 } else if PubKey::is_unpublish(msg) {
+                    Self::clear_wire_accepted(kf, addr);
                     Self::set_wire_state(
                         &mut self.in_flight_wire_pubs,
                         kf,
@@ -554,6 +594,7 @@ impl Core {
             if matches!(item.msg, ToWrite::Clear) {
                 for kf in self.in_flight_keys.values_mut() {
                     for &addr in pending_members.iter() {
+                        Self::clear_wire_accepted(kf, addr);
                         if let Some((_, state)) =
                             kf.wire.iter_mut().find(|(a, _)| *a == addr)
                         {
@@ -573,6 +614,7 @@ impl Core {
                         active_waves: 0,
                         last_counted_op: 0,
                         wire: SmallVec::new(),
+                        accepted: SmallVec::new(),
                         waves: SmallVec::new(),
                     });
                 if kf.last_counted_op != wire_op {
@@ -583,6 +625,9 @@ impl Core {
                 let state = if PubKey::is_publish(&item.msg) {
                     WireState::Published { seq: item.seq, op: wire_op }
                 } else {
+                    for &addr in pending_members.iter() {
+                        Self::clear_wire_accepted(kf, addr);
+                    }
                     WireState::Unpublished
                 };
                 for &addr in pending_members.iter() {
@@ -642,14 +687,31 @@ impl Core {
         self.launch_waves_by_target(now, by_target, hop_num, excluded, out);
     }
 
-    pub(super) fn settle_pending_publish_for_key(
+    pub(super) fn claim_settled_publish_slots(
         &mut self,
-        now: Instant,
         key: &PubKey,
         seq: u64,
-        out: &mut Vec<Output>,
+        out_slots: &mut LPooled<Vec<(ReqSlot, FromWrite)>>,
     ) {
-        if self.send_reqs.is_empty() || self.waves.is_empty() {
+        if self.send_reqs.is_empty() {
+            return;
+        }
+        for req in self.send_reqs.values_mut() {
+            if !req.failed_pubs.is_empty() {
+                req.failed_pubs.retain(|(idx, k, s)| {
+                    if k == key && *s <= seq {
+                        req.finished.push((*idx, FromWrite::Published));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if req.failed_pubs.is_empty() && !req.has_non_pub_err {
+                    req.first_err = None;
+                }
+            }
+        }
+        if self.waves.is_empty() {
             return;
         }
         let Some(kf) = self.in_flight_keys.get(key) else { return };
@@ -670,7 +732,21 @@ impl Core {
         }
         slots.sort_unstable();
         for slot in slots.drain(..) {
-            self.finish_slot(now, slot, FromWrite::Published, out);
+            out_slots.push((slot, FromWrite::Published));
+        }
+    }
+
+    pub(super) fn settle_pending_publish_for_key(
+        &mut self,
+        now: Instant,
+        key: &PubKey,
+        seq: u64,
+        out: &mut Vec<Output>,
+    ) {
+        let mut slots: LPooled<Vec<(ReqSlot, FromWrite)>> = LPooled::take();
+        self.claim_settled_publish_slots(key, seq, &mut slots);
+        for (slot, reply) in slots.drain(..) {
+            self.finish_slot(now, slot, reply, out);
         }
     }
 
@@ -689,7 +765,8 @@ impl Core {
             && !c.refused.contains_key(key)
             && c.may_have_key(key)
             && self.member_live_referral(now, addr, &key.path).is_none()
-            && !self.has_pending_wave_for_key(addr, key, seq)
+            && (!self.has_pending_wave_for_key(addr, key, seq)
+                || self.in_flight_accepted_seq(addr, key).is_some_and(|s| s >= seq))
     }
 
     pub(super) fn key_accepted_by_live_member_in_group(
@@ -1116,6 +1193,13 @@ impl Core {
                 ));
             }
         }
+        let absorbed = self.absorb_cut_off_acceptor(
+            now,
+            member_addr,
+            key,
+            dirty_paths,
+            extra_unpubs,
+        );
         if !self.member_holds_key(member_addr, key) {
             extra_unpubs.push((member_addr, key.clone(), item.seq));
             return;
@@ -1128,7 +1212,9 @@ impl Core {
             if let Some(g) = self.groups.get_mut(&cur_gid) {
                 g.clear_retry();
             }
-            self.release_migrating(key, item.seq, extra_unpubs);
+            if !absorbed {
+                self.release_migrating(key, item.seq, extra_unpubs);
+            }
             dirty_paths.push(key.path.clone());
         }
     }
@@ -1232,7 +1318,6 @@ impl Core {
                     LPooled::take();
                 let mut finished_slots: LPooled<Vec<(ReqSlot, FromWrite)>> =
                     LPooled::take();
-                let mut settled_pubs: LPooled<Vec<(PubKey, u64)>> = LPooled::take();
 
                 for (item, reply) in wave.items.iter_mut().zip(replies.drain(..)) {
                     match reply {
@@ -1334,7 +1419,12 @@ impl Core {
                                         &key.path,
                                         &mut reconcile_prefixes,
                                     );
-                                    settled_pubs.push((key.clone(), item.seq));
+                                    self.mark_wire_accepted(key, member_addr, item.seq);
+                                    self.claim_settled_publish_slots(
+                                        key,
+                                        item.seq,
+                                        &mut finished_slots,
+                                    );
                                 }
                                 self.handle_published_reply(
                                     now,
@@ -1413,9 +1503,6 @@ impl Core {
                 self.dispatch_referred_hops(now, publish_hops, 0, &[], out);
                 for p in reconcile_prefixes.drain(..) {
                     self.reconcile_groups(now, Some(&p), out);
-                }
-                for (key, seq) in settled_pubs.drain(..) {
-                    self.settle_pending_publish_for_key(now, &key, seq, out);
                 }
                 for (slot, reply) in finished_slots.drain(..) {
                     self.finish_slot(now, slot, reply, out);

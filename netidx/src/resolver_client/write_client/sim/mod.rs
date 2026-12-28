@@ -90,6 +90,7 @@ fn clone_key_flight(src: &KeyFlight) -> KeyFlight {
         active_waves: src.active_waves,
         last_counted_op: src.last_counted_op,
         wire: src.wire.clone(),
+        accepted: src.accepted.clone(),
         waves: src.waves.clone(),
     }
 }
@@ -579,6 +580,13 @@ impl SimWorld {
                     let prefix_vec: Vec<ToWrite> = prefix.iter().cloned().collect();
                     let entries_vec: Vec<(PubKey, u64, ToWrite)> =
                         entries.iter().cloned().collect();
+                    if let Some(srv) = self.conns.get(&con).map(|c| c.server)
+                        && !prefix_vec.is_empty()
+                    {
+                        let prefix_msgs: Vec<(u64, ToWrite)> =
+                            prefix_vec.iter().cloned().map(|m| (0, m)).collect();
+                        self.excuse_removals_sent(w_idx, srv, &prefix_msgs);
+                    }
                     if let Some(c) = self.conns.get_mut(&con) {
                         let srv = c.server;
                         let w = &mut self.writers[w_idx];
@@ -731,6 +739,32 @@ impl SimWorld {
             }
         }
         self.apply_outputs(w_idx, out);
+        if !self.writers[w_idx].cut_off_holders.is_empty() {
+            let queued_removals: Vec<(SocketAddr, Vec<(u64, ToWrite)>)> = self.writers
+                [w_idx]
+                .core
+                .members
+                .iter()
+                .filter_map(|(&srv, con)| {
+                    if con.queued.is_empty() {
+                        return None;
+                    }
+                    let msgs: Vec<(u64, ToWrite)> = con
+                        .queued
+                        .iter()
+                        .flat_map(|q| q.batch.iter())
+                        .filter(|(_, m)| {
+                            matches!(m, ToWrite::Clear) || PubKey::is_unpublish(m)
+                        })
+                        .cloned()
+                        .collect();
+                    (!msgs.is_empty()).then_some((srv, msgs))
+                })
+                .collect();
+            for (srv, msgs) in queued_removals {
+                self.excuse_removals_sent(w_idx, srv, &msgs);
+            }
+        }
     }
 
     pub(super) fn send(&mut self, w_idx: usize, batch: Vec<ToWrite>) -> ReqId {
@@ -1064,6 +1098,12 @@ impl SimWorld {
         if let Some(s) = self.servers.get_mut(&addr) {
             s.stop();
         }
+        for w in self.writers.iter_mut() {
+            w.cut_off_holders.retain(|_, hs| {
+                hs.remove(&addr);
+                !hs.is_empty()
+            });
+        }
         self.kill_conns_for_server(addr);
         self.prune_cut_off_holders_on_down();
     }
@@ -1269,19 +1309,30 @@ impl SimWorld {
         path: Option<&Path>,
         server_gen: u64,
     ) {
-        let is_parent = path.is_some_and(|p| !Path::is_parent(&r.path, p));
+        let mount =
+            self.writers[w_idx].core.members.get(&srv_addr).and_then(|c| c.mount.clone());
+        let is_parent = match (&mount, path) {
+            (Some(m), Some(p)) if &**m != "/" && !Path::is_parent(m, p) => true,
+            (Some(m), None) if &**m != "/" && &*r.path == "/" => true,
+            _ => path.is_some_and(|p| !Path::is_parent(&r.path, p)),
+        };
+        let scope_prefix = if is_parent {
+            mount.unwrap_or_else(|| r.path.clone())
+        } else {
+            r.path.clone()
+        };
         let exp = r.ttl.map(|ttl| self.now + Duration::from_secs(ttl as u64));
         let targets: Vec<SocketAddr> = r.addrs.iter().map(|(a, _)| *a).collect();
         self.writers[w_idx]
             .ever_referred
-            .entry((r.path.clone(), is_parent))
+            .entry((scope_prefix.clone(), is_parent))
             .or_default()
             .extend(targets.iter().copied());
         self.writers[w_idx]
             .server_referrals
             .entry(srv_addr)
             .or_default()
-            .insert((r.path.clone(), is_parent), (targets, exp, server_gen));
+            .insert((scope_prefix, is_parent), (targets, exp, server_gen));
     }
 
     fn record_confirmed_removal(
@@ -1386,6 +1437,16 @@ impl SimWorld {
                 }
                 if ttl_expired {
                     self.writers[w_idx].server_referrals.remove(&srv_addr);
+                    self.writers[w_idx].may_have_published.remove(&srv_addr);
+                } else if let Some(map) =
+                    self.writers[w_idx].may_have_published.get_mut(&srv_addr)
+                {
+                    let now = self.now;
+                    for slot in map.values_mut() {
+                        if slot.is_some() {
+                            *slot = Some(now);
+                        }
+                    }
                 }
                 self.step_core(
                     w_idx,

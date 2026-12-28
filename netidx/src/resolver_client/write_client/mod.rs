@@ -102,8 +102,12 @@ impl MemberReferrals {
         self.parent = None;
     }
 
-    fn clear_parent(&mut self) {
-        self.parent = None;
+    fn clear_incompatible_for_mount(&mut self, mount: &Path) {
+        if &**mount == "/" {
+            self.parent = None;
+        } else {
+            self.children.retain(|p, _| Path::is_parent(mount, p) && *p != *mount);
+        }
     }
 
     fn mark_all_stale(&mut self) {
@@ -905,6 +909,7 @@ struct KeyFlight {
     active_waves: usize,
     last_counted_op: u64,
     wire: SmallVec<[(SocketAddr, WireState); 2]>,
+    accepted: SmallVec<[(SocketAddr, u64); 2]>,
     waves: SmallVec<[(WaveId, usize); 2]>,
 }
 

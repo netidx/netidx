@@ -236,6 +236,7 @@ struct CanonicalKeyFlight {
     active_waves: usize,
     last_counted_op: u64,
     wire: Vec<(SocketAddr, CanonicalWireState)>,
+    accepted: Vec<(SocketAddr, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -599,6 +600,9 @@ impl SimWorld {
                         WireState::Unpublished => (),
                     }
                 }
+                for &(_, seq) in kf.accepted.iter() {
+                    add_seq(seq);
+                }
             }
             for m in members.values() {
                 for &(seq, _) in m.holding.values() {
@@ -825,7 +829,13 @@ impl SimWorld {
                     .map(
                         |(
                             k,
-                            KeyFlight { active_waves, last_counted_op, wire, waves: _ },
+                            KeyFlight {
+                                active_waves,
+                                last_counted_op,
+                                wire,
+                                accepted,
+                                waves: _,
+                            },
                         )| {
                             let mut w_vec: Vec<(SocketAddr, CanonicalWireState)> = wire
                                 .iter()
@@ -850,6 +860,11 @@ impl SimWorld {
                                 })
                                 .collect();
                             w_vec.sort_unstable_by_key(|(a, _)| *a);
+                            let mut acc_vec: Vec<(SocketAddr, u64)> = accepted
+                                .iter()
+                                .map(|&(a, seq)| (a, norm_seq(&seq_ranks, seq)))
+                                .collect();
+                            acc_vec.sort_unstable_by_key(|(a, _)| *a);
                             (
                                 k.clone(),
                                 CanonicalKeyFlight {
@@ -859,6 +874,7 @@ impl SimWorld {
                                         *last_counted_op,
                                     ),
                                     wire: w_vec,
+                                    accepted: acc_vec,
                                 },
                             )
                         },
