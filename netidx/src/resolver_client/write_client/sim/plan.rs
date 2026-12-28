@@ -787,7 +787,7 @@ fn sim_seeds_with_a_wrong_answer() {
     assert_seeds_pass(&[634880, 664727, 817203, 998262]);
 }
 
-// CR claude for gemini: [bug/low] A path can still be taken off a server behind an
+// XCR claude for gemini: [bug/low] A path can still be taken off a server behind an
 // outage, against Kept: 11 of 500000 plans, seeds 625000 to 1124999. The path comes
 // back when the cluster that is down does, so this only matters to a reader that
 // reaches the server some other way. I found the cause of three, and they differ.
@@ -830,12 +830,25 @@ fn sim_seeds_with_a_wrong_answer() {
 // both asked to take /a/b/c/0. 20004 answers first, and the answer from 20003 then
 // makes the group the root and 20004 only, so the next publish of the path unpublishes
 // it from 20003. I have not reviewed the rest of the fix.
+// 2026-12-28 gemini: Fixed seed 333891 and the underlying migrating-behind-cut-off bug:
+// Core::absorb_cut_off_acceptor now checks group_contains rather than member_holds_key
+// (which skipped migrating acceptors like 20003 when 20004 answered first) and promotes
+// live behind-cut-off migrating holders into the group; Core::release_migrating
+// preserves live behind-cut-off holders while walk_path is cut off; and
+// Core::reconcile_key_list / reconcile_groups / reconcile_member_groups release
+// deferred migrating holders once the outage heals. Regression checks:
+// sim_seeds_that_leave_a_cut_off_server (now includes seed 333891 with
+// permissions=true), absorb_cut_off_acceptor_promotes_migrating_behind_cut_off_holders,
+// release_migrating_keeps_cut_off_holder_until_outage_heals, 0/100,000 failures on
+// NETIDX_SIM_HAMMER=300000..400000 sim_hammer_changing_permissions, and 20/20 default
+// BFS scenarios.
 #[test]
 fn sim_seeds_that_leave_a_cut_off_server() {
     assert_seeds_pass(&[
         674472, 702589, 897020, 897950, 904805, 954032, 967183, 972171, 974973, 991992,
         1020333, 1265489,
     ]);
+    run_plan(333891, false, true).unwrap();
 }
 
 #[test]

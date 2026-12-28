@@ -441,6 +441,24 @@ impl Core {
             })
     }
 
+    pub(super) fn target_all_refused_or_failed(
+        &self,
+        target: &Target,
+        key: &PubKey,
+    ) -> bool {
+        let members = self.target_members(target);
+        !members.is_empty()
+            && members
+                .iter()
+                .any(|m| self.members.get(m).is_some_and(|c| c.refused.contains_key(key)))
+            && members.iter().all(|m| {
+                self.members.get(m).is_some_and(|c| {
+                    c.refused.contains_key(key)
+                        || matches!(c.unavailable, Some(Unavailable::Failed(_)))
+                })
+            })
+    }
+
     pub(super) fn next_wakeup(&self) -> Option<Instant> {
         let retry = self.groups.values().filter_map(|g| g.retry_at).min();
         let router_expiry = self.router.next_expiry();
@@ -536,7 +554,7 @@ impl Core {
         }
         keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (key, seq) in keys.drain(..) {
-            self.release_migrating(&key, seq, &mut extra_unpubs);
+            self.release_migrating(now, &key, seq, &mut extra_unpubs);
         }
         self.unpublish_batch(now, &mut extra_unpubs, out);
     }

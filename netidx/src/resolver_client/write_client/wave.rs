@@ -865,7 +865,7 @@ impl Core {
                 && let Some(key) = &item.key
             {
                 if self.key_accepted_by_live_member_in_group(now, key, item.seq) {
-                    self.release_migrating(key, item.seq, &mut extra_unpubs);
+                    self.release_migrating(now, key, item.seq, &mut extra_unpubs);
                 }
                 if let Some(meta) = self.desired.get(key)
                     && !check_groups.contains(&meta.group)
@@ -1214,7 +1214,7 @@ impl Core {
                 g.clear_retry();
             }
             if !absorbed {
-                self.release_migrating(key, item.seq, extra_unpubs);
+                self.release_migrating(now, key, item.seq, extra_unpubs);
             }
             dirty_paths.push(key.path.clone());
         }
@@ -1451,26 +1451,14 @@ impl Core {
                                             now, key, item.seq,
                                         )
                                         && self.desired.get(key).is_some_and(|meta| {
-                                            let tm = self.target_members(
+                                            self.target_all_refused_or_failed(
                                                 &self.groups[&meta.group].target,
-                                            );
-                                            !tm.is_empty()
-                                                && tm.iter().all(|m| {
-                                                    self.members.get(m).is_some_and(|c| {
-                                                        c.refused.contains_key(key)
-                                                            || matches!(
-                                                                c.unavailable,
-                                                                Some(
-                                                                    Unavailable::Failed(
-                                                                        _
-                                                                    )
-                                                                )
-                                                            )
-                                                    })
-                                                })
+                                                key,
+                                            )
                                         })
                                     {
                                         self.release_migrating(
+                                            now,
                                             key,
                                             item.seq,
                                             &mut extra_unpubs,
@@ -1717,7 +1705,7 @@ impl Core {
                                 .unwrap()
                                 .insert_published(key.clone(), (seq, msg.clone()));
                         }
-                        self.release_migrating(&key, seq, &mut extra_unpubs);
+                        self.release_migrating(now, &key, seq, &mut extra_unpubs);
                         self.groups
                             .get_mut(&gid)
                             .unwrap()
@@ -1784,7 +1772,7 @@ impl Core {
                                 }
                                 extra_unpubs.push((m, key.clone(), seq));
                             }
-                            self.release_migrating(&key, seq, &mut extra_unpubs);
+                            self.release_migrating(now, &key, seq, &mut extra_unpubs);
                             dirty.push(key.path.clone());
                         }
                         self.finish_slot(

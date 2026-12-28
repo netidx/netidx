@@ -690,3 +690,115 @@ fn absorb_cut_off_acceptor_ignores_restarted_member_without_key() {
     assert!(!core.absorb_cut_off_acceptor(now, c0, &key, &mut dirty, &mut extra_unpubs));
     assert_eq!(core.desired[&key].group, def_gid);
 }
+
+#[test]
+fn absorb_cut_off_acceptor_promotes_migrating_behind_cut_off_holders() {
+    let (r0, c0, c1) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/b/c/0"), kind: PubKind::Val };
+    let msg = ToWrite::Publish(key.path.clone());
+
+    let def_gid = core.default_group;
+    core.desired.insert(key.clone(), DesiredMeta { group: def_gid, hop_gen: 0 });
+    core.groups
+        .get_mut(&def_gid)
+        .unwrap()
+        .insert_published(key.clone(), (1, msg.clone()));
+
+    core.ensure_member(now, r0, false, &mut out);
+    {
+        let r = core.members.get_mut(&r0).unwrap();
+        r.unavailable = Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+        r.referred.insert(
+            Path::from("/a/b"),
+            MemberSet::from_slice(&[c0, c1]),
+            Some(now + Duration::from_secs(60)),
+        );
+    }
+    for m in [c0, c1] {
+        core.ensure_member(now, m, false, &mut out);
+        let con = core.members.get_mut(&m).unwrap();
+        con.unavailable = None;
+        con.sent_keys.insert(key.clone());
+    }
+    // c0 holds key in migrating while c1 accepts first.
+    core.members.get_mut(&c0).unwrap().holding.insert(key.clone(), (1, msg));
+    let mut holders: LPooled<Vec<SocketAddr>> = LPooled::take();
+    holders.push(c0);
+    core.migrating.insert(key.clone(), holders);
+
+    let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+    let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+    assert!(core.absorb_cut_off_acceptor(now, c1, &key, &mut dirty, &mut extra_unpubs));
+    let gid = core.desired[&key].group;
+    let members = core.target_members(&core.groups[&gid].target);
+    assert!(members.contains(&c1));
+    assert!(members.contains(&c0));
+    assert!(!core.migrating.contains_key(&key));
+    assert!(!core.members[&c0].holding.contains_key(&key));
+    assert!(extra_unpubs.is_empty());
+}
+
+#[test]
+fn release_migrating_keeps_cut_off_holder_until_outage_heals() {
+    let (r0, c0, c1) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/b/c/0"), kind: PubKind::Val };
+    let msg = ToWrite::Publish(key.path.clone());
+
+    let target = Target::Cluster(MemberSet::from_slice(&[r0, c1]));
+    let gid = core.ensure_group(target);
+    core.desired.insert(key.clone(), DesiredMeta { group: gid, hop_gen: 0 });
+    core.groups.get_mut(&gid).unwrap().insert_published(key.clone(), (1, msg.clone()));
+
+    core.ensure_member(now, r0, false, &mut out);
+    {
+        let r = core.members.get_mut(&r0).unwrap();
+        r.unavailable = Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+        r.referred.insert(
+            Path::from("/a/b"),
+            MemberSet::from_slice(&[c0, c1]),
+            Some(now + Duration::from_secs(60)),
+        );
+    }
+    for m in [c0, c1] {
+        core.ensure_member(now, m, false, &mut out);
+        let con = core.members.get_mut(&m).unwrap();
+        con.unavailable = None;
+        con.degraded = false;
+        con.sent_keys.insert(key.clone());
+    }
+    core.members.get_mut(&c0).unwrap().holding.insert(key.clone(), (1, msg));
+    let mut holders: LPooled<Vec<SocketAddr>> = LPooled::take();
+    holders.push(c0);
+    core.migrating.insert(key.clone(), holders);
+
+    // While default r0 is cut off, release_migrating keeps c0 instead of unpublishing it.
+    let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+    core.release_migrating(now, &key, 1, &mut extra_unpubs);
+    assert!(extra_unpubs.is_empty());
+    assert!(core.migrating.get(&key).is_some_and(|h| h.contains(&c0)));
+    assert!(core.members[&c0].holding.contains_key(&key));
+
+    // Once r0 is back up and still refers /a/b -> [c1] only, reconcile releases c0.
+    {
+        let r = core.members.get_mut(&r0).unwrap();
+        r.unavailable = None;
+        r.degraded = false;
+        r.referred.clear();
+        r.referred.insert(
+            Path::from("/a/b"),
+            MemberSet::from_slice(&[c1]),
+            Some(now + Duration::from_secs(60)),
+        );
+    }
+    core.release_migrating(now, &key, 1, &mut extra_unpubs);
+    assert_eq!(extra_unpubs.len(), 1);
+    assert_eq!(extra_unpubs[0].0, c0);
+    assert!(!core.migrating.contains_key(&key));
+    assert!(!core.members[&c0].holding.contains_key(&key));
+}

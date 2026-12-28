@@ -130,6 +130,7 @@ impl Core {
 
     pub(super) fn release_migrating(
         &mut self,
+        now: Instant,
         key: &PubKey,
         seq: u64,
         extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
@@ -138,9 +139,29 @@ impl Core {
             return;
         }
         let Some(mut holders) = self.migrating.remove(key) else { return };
+        let still_desired = self.desired.contains_key(key);
+        let walk = still_desired.then(|| self.walk_path(now, &key.path));
+        let mut kept: LPooled<Vec<SocketAddr>> = LPooled::take();
         for addr in holders.drain(..) {
             let in_group =
                 self.desired.get(key).is_some_and(|m| self.group_contains(m.group, addr));
+            if !in_group
+                && let Some(w) = &walk
+                && w.cut_off
+                && self.members.get(&addr).is_some_and(|c| {
+                    c.unavailable.is_none()
+                        && c.may_have_key(key)
+                        && !c.refused.contains_key(key)
+                })
+                && ((w.default_cut_off
+                    && self.is_behind_cut_off_default(now, addr, &key.path))
+                    || (!w.default_cut_off
+                        && w.behind_cut_off.contains(&addr)
+                        && self.member_live_referral(now, addr, &key.path).is_none()))
+            {
+                kept.push(addr);
+                continue;
+            }
             if let Some(con) = self.members.get_mut(&addr) {
                 con.holding.swap_remove(key);
                 if !in_group {
@@ -148,6 +169,9 @@ impl Core {
                     extra_unpubs.push((addr, key.clone(), seq));
                 }
             }
+        }
+        if !kept.is_empty() {
+            self.migrating.insert(key.clone(), kept);
         }
     }
 
@@ -325,7 +349,10 @@ impl Core {
         dirty: &mut LPooled<Vec<Path>>,
         extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
     ) -> bool {
-        if self.member_holds_key(addr, key) {
+        let Some(cur_gid) = self.desired.get(key).map(|m| m.group) else {
+            return false;
+        };
+        if self.group_contains(cur_gid, addr) {
             return false;
         }
         if !self
@@ -340,9 +367,6 @@ impl Core {
         {
             return false;
         }
-        let Some(cur_gid) = self.desired.get(key).map(|m| m.group) else {
-            return false;
-        };
         let cur_target = self.groups[&cur_gid].target.clone();
         let mut next: LPooled<Vec<SocketAddr>> = LPooled::take();
         if cur_target != Target::Stranded {
@@ -350,6 +374,20 @@ impl Core {
         }
         if !next.contains(&addr) {
             next.push(addr);
+        }
+        if let Some(holders) = self.migrating.get(key) {
+            for &m in holders.iter() {
+                if !next.contains(&m)
+                    && self.members.get(&m).is_some_and(|c| {
+                        c.unavailable.is_none()
+                            && c.may_have_key(key)
+                            && !c.refused.contains_key(key)
+                    })
+                    && self.is_behind_cut_off_default(now, m, &key.path)
+                {
+                    next.push(m);
+                }
+            }
         }
         let new_target = self.target_for_set(MemberSet::from_slice(&next));
         let new_gid = self.ensure_group(new_target);
@@ -667,7 +705,7 @@ impl Core {
                     referrer,
                     extra_unpubs,
                 );
-                self.release_migrating(key, seq, extra_unpubs);
+                self.release_migrating(now, key, seq, extra_unpubs);
                 self.groups
                     .get_mut(&self.stranded_group)
                     .unwrap()
@@ -693,7 +731,7 @@ impl Core {
                         referrer,
                         extra_unpubs,
                     );
-                    self.release_migrating(key, seq, extra_unpubs);
+                    self.release_migrating(now, key, seq, extra_unpubs);
                     self.groups
                         .get_mut(&self.stranded_group)
                         .unwrap()
@@ -719,7 +757,7 @@ impl Core {
                             g.schedule_retry(now);
                         }
                     } else if self.key_accepted_by_live_member_in_group(now, key, seq) {
-                        self.release_migrating(key, seq, extra_unpubs);
+                        self.release_migrating(now, key, seq, extra_unpubs);
                     }
                     (None, false)
                 } else {
@@ -787,10 +825,18 @@ impl Core {
                 TargetDecision::Keep => {
                     if matches!(cur_target, Target::Cluster(_))
                         && self.target_all_failed(&cur_target)
-                        && let Some(g) = self.groups.get_mut(&cur_gid)
-                        && g.retry_at.is_none()
                     {
-                        g.schedule_retry(now);
+                        if let Some(g) = self.groups.get_mut(&cur_gid)
+                            && g.retry_at.is_none()
+                        {
+                            g.schedule_retry(now);
+                        }
+                    } else if self.migrating.contains_key(&key)
+                        && (self.key_accepted_by_live_member_in_group(now, &key, seq)
+                            || self.target_all_refused_or_failed(&cur_target, &key))
+                    {
+                        self.release_migrating(now, &key, seq, &mut extra_unpubs);
+                        dirty.push(key.path.clone());
                     }
                 }
                 TargetDecision::Stranded => {
@@ -808,7 +854,7 @@ impl Core {
                         None,
                         &mut extra_unpubs,
                     );
-                    self.release_migrating(&key, seq, &mut extra_unpubs);
+                    self.release_migrating(now, &key, seq, &mut extra_unpubs);
                     self.groups
                         .get_mut(&self.stranded_group)
                         .unwrap()
@@ -870,7 +916,7 @@ impl Core {
                             g.schedule_retry(now);
                         }
                     } else if self.key_accepted_by_live_member_in_group(now, &key, seq) {
-                        self.release_migrating(&key, seq, &mut extra_unpubs);
+                        self.release_migrating(now, &key, seq, &mut extra_unpubs);
                     }
                 }
             }
@@ -917,7 +963,10 @@ impl Core {
             if g.published.is_empty() {
                 continue;
             }
-            if g.id == self.default_group && !default_has_referrals {
+            if g.id == self.default_group
+                && !default_has_referrals
+                && self.migrating.is_empty()
+            {
                 continue;
             }
             if let Some(p) = prefix
@@ -1001,7 +1050,9 @@ impl Core {
                 continue;
             }
             if prefixes.is_empty()
-                || (g.id == self.default_group && !default_has_referrals)
+                || (g.id == self.default_group
+                    && !default_has_referrals
+                    && self.migrating.is_empty())
                 || !prefixes.iter().any(|p| g.may_match_prefix(p))
             {
                 continue;
