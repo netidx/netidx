@@ -21,6 +21,20 @@
   on or below a name with an escaped `/` did not apply to what is below it. The
   cause was `Path::dirnames`, which left those paths out.
 
+- Fixed: some permissions that deny did not hold. **Check your deny entries before you
+  upgrade, since some that did nothing now do.**
+  - `list_matching` could show names under a denied path. It missed the deny if another
+    entry sorted before it, such as one for `/app-dev` when `/app/secret` is denied, or
+    one deeper than the glob goes, and always missed one for `$[user]` or `$[group]`.
+    As before, a glob that covers a denied path matches nothing.
+  - When several `$[group]` entries on one path applied to a user, a deny held or not
+    depending on their order in memory, which changed with every start and reload.
+  - A deny for `$[user]` or `$[group]` now also wins over any other entry that grants
+    the same thing on the same path. An entry for a named user or group used to win, so
+    an exception to such a deny has to be written differently.
+  - On a server in another language, users lost every group but their primary one,
+    because `id` translates its output. The id map command now runs with `LC_ALL=C`.
+
 - Fixed: a parent referral (`"/"`) from a server further down the tree no
   longer overwrites the client's own root (or caches `"/"` from non-default
   servers) in the referral router for either `ResolverRead` or `ResolverWrite`.

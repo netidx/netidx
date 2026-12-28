@@ -314,6 +314,14 @@ impl Shard {
                             (id, FromRead::Denied)
                         } else {
                             let rows = store.list(&path);
+                            // CR claude for eric: [bug/medium] The columns are the names
+                            // under every row, so table("/app") names what is under a
+                            // denied /app/secret. Test:
+                            // a_table_does_not_name_what_is_denied. Refuse the whole table
+                            // if a row is denied, or leave that row's columns out? I would
+                            // refuse it, as a glob does: PMap::allowed_in_scope can decide
+                            // it, and the store counts columns per table, not per row.
+                            // (rv-server-34)
                             let cols = store.columns(&path);
                             (id, FromRead::Table(Table { rows, cols }))
                         }

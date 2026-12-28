@@ -534,6 +534,26 @@ async fn a_denied_subtree_is_not_listed_by_a_glob() -> Result<()> {
     .await?
 }
 
+/// The columns of a table are names under its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_does_not_name_what_is_denied() -> Result<()> {
+    time::timeout(TO, async {
+        let port = free_port();
+        let perms = [("/app", "swlp"), ("/app/secret", "!sl")];
+        let _server = start(tls_cluster(&[port], &perms)).await;
+        let cfg = tls_client(&[port])?;
+        let w = owned_writer(&cfg).await?;
+        w.publish([p("/app/x/a"), p("/app/secret/hidden")]).await?;
+        let r = ResolverRead::new(cfg, TLS);
+        assert!(r.list(p("/app/secret")).await.is_err());
+        if let Ok(t) = r.table(p("/app")).await {
+            assert!(!t.cols.iter().any(|(c, _)| c == &p("hidden")), "{:?}", t.cols)
+        }
+        Ok(())
+    })
+    .await?
+}
+
 /// A gate shut under a reader that is connected.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shut_gate_stops_answers_to_who_is_connected() -> Result<()> {

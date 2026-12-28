@@ -13,7 +13,6 @@ use netidx_netproto::resolver;
 use nohash::IntMap;
 use parking_lot::Mutex;
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, Bound, HashMap},
     convert::TryFrom,
     iter,
@@ -281,23 +280,30 @@ impl UserDb {
     }
 }
 
-fn subst(expr: &str, dst: &mut String, sub: &str) {
-    dst.clear();
-    for c in expr.chars() {
-        if c == ']' {
-            if dst.ends_with("$[group") {
-                dst.replace_range(dst.len() - 7.., sub);
-            } else {
-                dst.push(c)
-            }
-        } else {
-            dst.push(c);
-        }
-    }
+const GROUP: &str = "$[group]";
+
+/// The name that turns `template` into `group` when it stands in for every `$[group]`.
+fn name_in<'a>(template: &str, group: &'a str) -> Option<&'a str> {
+    let rest = group.strip_prefix(template.split(GROUP).next()?)?;
+    let names = template.matches(GROUP).count();
+    let len = (group.len() + names * GROUP.len())
+        .checked_sub(template.len())?
+        .checked_div(names)?;
+    let name = rest.get(..len)?;
+    let mut parts = template.split(GROUP).skip(1);
+    let left =
+        parts.try_fold(rest, |s, part| s.strip_prefix(name)?.strip_prefix(part))?;
+    left.is_empty().then_some(name)
 }
 
-thread_local! {
-    static BUF: RefCell<String> = RefCell::new(String::new());
+/// The entries of `map` at `base` and under it.
+fn under<'a, T>(
+    map: &'a BTreeMap<Path, T>,
+    base: &'a str,
+) -> impl Iterator<Item = (&'a Path, &'a T)> {
+    map.range::<str, _>((Bound::Included(base), Bound::Unbounded))
+        .take_while(move |(path, _)| path.starts_with(base))
+        .filter(move |(path, _)| Path::is_parent(base, path))
 }
 
 #[derive(Debug)]
@@ -342,6 +348,11 @@ impl PMap {
                     }
                 }
             }
+            // CR claude for claude: [bug/medium] What stands before $[user] or $[group] is
+            // dropped, so an entry for /team/x-$[group] applies to /team/ops and not to
+            // /team/x-ops, and it replaces an entry for /team/$[group]. Test:
+            // a_template_applies_to_the_path_it_is_written_for. Fix (not tried): refuse
+            // an entry whose last part is not exactly the template. (rv-server-35)
             if path.ends_with("$[user]") {
                 // CR claude for claude: [bug/low] Panics on an entry at the root,
                 // /$[user] or /$[group] (also in CODE_REVIEW.md). Test:
@@ -394,7 +405,8 @@ impl PMap {
         actual_rights & desired_rights == desired_rights
     }
 
-    // should only be used by list_matching
+    /// True if `user` has `desired_rights` to `base_path` and to every path under it in
+    /// `scope`.
     pub(crate) fn allowed_in_scope(
         &self,
         base_path: &str,
@@ -402,42 +414,64 @@ impl PMap {
         desired_rights: Permissions,
         user: &UserInfo,
     ) -> bool {
-        let rights_at_base = self.permissions(base_path, user);
-        let mut rights = rights_at_base;
-        let mut iter = self.normal.range::<str, (Bound<&str>, Bound<&str>)>((
-            Bound::Excluded(base_path),
-            Bound::Unbounded,
-        ));
-        while let Some((path, set)) = iter.next() {
-            // CR claude for claude: [bug/high] Stopping here skips denies further on.
-            // Paths sort as plain strings, so /app-dev comes between /app and
-            // /app/secret, and with any entry on /app-dev, list_matching("/app/**") shows
-            // names under a denied /app/secret. An entry too deep for the scope ends the
-            // loop the same way, and $[user] and $[group] entries are never looked at.
-            // Tests: a_denied_subtree_is_not_listed_by_a_glob,
-            // a_denied_path_is_not_listed_whatever_is_beside_it,
-            // a_denied_path_is_not_listed_behind_a_deeper_one,
-            // a_denied_user_dynamic_path_is_not_listed. Fix (tried for the first two):
-            // continue. The dynamic entries need a check of their own. In 0.32.0.
-            // (rv-server-03)
-            if !Path::is_parent(base_path, path) || !scope.contains(Path::levels(&*path))
-            {
-                break;
-            }
-            let deny =
-                user.entities().fold(Permissions::empty(), |dp, e| match set.get(e) {
-                    None => dp,
-                    Some(p) => {
-                        if p.contains(Permissions::DENY) {
-                            dp | *p
-                        } else {
-                            dp
-                        }
-                    }
-                });
-            rights &= !deny;
+        let denies = |p: &Permissions| {
+            p.contains(Permissions::DENY) && p.intersects(desired_rights)
+        };
+        // a user or group whose name can't be the last part of a path has no path here
+        let has_path = |name: &str| Path::basename(name) == Some(name);
+        let fixed = || {
+            under(&self.normal, base_path).any(|(path, set)| {
+                scope.contains(Path::levels(path))
+                    && user.entities().filter_map(|e| set.get(e)).any(denies)
+            })
+        };
+        let by_user = |uifo: &resolver::UserInfo| {
+            has_path(&uifo.name)
+                && under(&self.user_dynamic, base_path).any(|(parent, p)| {
+                    scope.contains(Path::levels(parent) + 1) && denies(p)
+                })
+        };
+        let by_group = |uifo: &resolver::UserInfo| {
+            under(&self.group_dynamic, base_path).any(|(parent, set)| {
+                scope.contains(Path::levels(parent) + 1)
+                    && set.iter().filter(|(_, p)| denies(p)).any(|(template, _)| {
+                        uifo.groups
+                            .iter()
+                            .any(|g| name_in(template, g).is_some_and(has_path))
+                    })
+            })
+        };
+        self.allowed(base_path, desired_rights, user)
+            && !fixed()
+            && !user.user_info.as_ref().is_some_and(|u| by_user(u) || by_group(u))
+    }
+
+    /// What the entries at `path` itself grant `user`, and what they deny them.
+    fn entries(&self, path: &str, user: &UserInfo) -> (Permissions, Permissions) {
+        let mut granted = Permissions::empty();
+        let mut denied = Permissions::empty();
+        let mut add = |p: Permissions| {
+            if p.contains(Permissions::DENY) { denied |= p } else { granted |= p }
+        };
+        if let Some(set) = self.normal.get(path) {
+            user.entities().filter_map(|e| set.get(e)).for_each(|p| add(*p))
         }
-        rights & desired_rights == desired_rights
+        if let Some(uifo) = &user.user_info
+            && let Some(parent) = Path::dirname(path)
+            && let Some(name) = Path::basename(path)
+        {
+            if uifo.name == name
+                && let Some(p) = self.user_dynamic.get(parent)
+            {
+                add(*p)
+            }
+            for (template, p) in self.group_dynamic.get(parent).into_iter().flatten() {
+                if uifo.groups.iter().any(|g| name_in(template, g) == Some(name)) {
+                    add(*p)
+                }
+            }
+        }
+        (granted, denied)
     }
 
     // CR claude for eric: [risk/medium] After a reload takes away the right to publish
@@ -446,77 +480,9 @@ impl PMap {
     // a_path_that_may_no_longer_be_published_is_not_served. I would withdraw them: a deny
     // that waits for the publisher to restart is easy to miss. (rv-server-28)
     pub(crate) fn permissions(&self, path: &str, user: &UserInfo) -> Permissions {
-        Path::dirnames(path).fold(Permissions::empty(), |p, s| {
-            let (basename, dirname) = (Path::basename(s), Path::dirname(s));
-            let uifo = user.user_info.as_ref();
-            let p = {
-                match (basename, dirname, uifo) {
-                    (_, _, None) | (_, None, _) | (None, _, _) => p,
-                    (Some(sub), Some(parent), Some(uifo)) => {
-                        let p = match self.user_dynamic.get(parent) {
-                            None => p,
-                            Some(ud) if sub == uifo.name => {
-                                if ud.contains(Permissions::DENY) {
-                                    p & !*ud
-                                } else {
-                                    p | *ud
-                                }
-                            }
-                            Some(_) => p,
-                        };
-                        // CR claude for claude: [bug/high] The entries are applied one at
-                        // a time in HashMap order, so an allow after a deny gives the
-                        // right back. Whether a deny holds changes from one start or
-                        // reload to the next; the book says it always wins. Test:
-                        // a_dynamic_deny_wins_every_time (allowed 86 times in 200). Fix
-                        // (tried): collect the denies and apply them last, as for
-                        // ordinary entries. In 0.32.0. (rv-server-04)
-                        let p = match self.group_dynamic.get(parent) {
-                            None => p,
-                            Some(gd) => gd.iter().fold(p, |p, (expr, gd)| {
-                                BUF.with(|buf| {
-                                    let mut buf = buf.borrow_mut();
-                                    subst(&expr, &mut *buf, sub);
-                                    if uifo
-                                        .groups
-                                        .iter()
-                                        .find(|g| &**buf == &**g)
-                                        .is_some()
-                                    {
-                                        if gd.contains(Permissions::DENY) {
-                                            p & !*gd
-                                        } else {
-                                            p | *gd
-                                        }
-                                    } else {
-                                        p
-                                    }
-                                })
-                            }),
-                        };
-                        p
-                    }
-                }
-            };
-            let p = match self.normal.get(s) {
-                None => p,
-                Some(set) => {
-                    let init = (p, Permissions::empty());
-                    let (ap, dp) =
-                        user.entities().fold(init, |(ap, dp), e| match set.get(e) {
-                            None => (ap, dp),
-                            Some(p_) => {
-                                if p_.contains(Permissions::DENY) {
-                                    (ap, dp | *p_)
-                                } else {
-                                    (ap | *p_, dp)
-                                }
-                            }
-                        });
-                    ap & !dp
-                }
-            };
-            p
+        Path::dirnames(path).fold(Permissions::empty(), |rights, path| {
+            let (granted, denied) = self.entries(path, user);
+            (rights | granted) & !denied
         })
     }
 }

@@ -187,7 +187,7 @@ fn test_resolver_store() {
 mod review {
     use super::super::{
         CTracker, Clinfos, Ctx, Gate,
-        auth::{PMap, Permissions, UserDb},
+        auth::{PMap, Permissions, UserDb, UserInfo},
         config::{self, ReadGate, file as sfile},
         secctx::SecCtx,
         shard_store,
@@ -401,10 +401,7 @@ mod review {
         UserDb::new(chrono::Duration::seconds(timeout), Duration::from_secs(1), mapper)
     }
 
-    async fn pmap(
-        entries: &[(&str, &str, &str)],
-        user: &str,
-    ) -> (PMap, Arc<super::super::auth::UserInfo>) {
+    async fn pmap(entries: &[(&str, &str, &str)], user: &str) -> (PMap, Arc<UserInfo>) {
         let mut file = config::PMap::default();
         for (path, who, perms) in entries {
             file.0
@@ -416,6 +413,13 @@ mod review {
         let pmap = PMap::from_file(&file, &db, "/", &BTreeMap::new()).unwrap();
         let ifo = db.ifo("127.0.0.1:9".parse().unwrap(), Some(user)).await.unwrap();
         (pmap, ifo)
+    }
+
+    fn in_groups(user: &UserInfo, groups: &[&str]) -> UserInfo {
+        let mut user = user.clone();
+        user.user_info.as_mut().unwrap().groups =
+            groups.iter().map(|g| ArcStr::from(*g)).collect();
+        user
     }
 
     /// A deny under a listed path refuses the whole listing, wherever it sorts.
@@ -577,6 +581,121 @@ mod review {
             }
         }
         assert_eq!(allowed, 0, "times of 200 that the write was allowed");
+    }
+
+    /// Whichever kind of entry grants or denies, a deny on the same path wins.
+    #[tokio::test]
+    async fn a_deny_wins_over_every_grant_beside_it() {
+        let entries = [
+            ("/team/ops", "ops"),
+            ("/team/$[user]", "$[user]"),
+            ("/team/$[group]", "$[group]"),
+            ("/team/$[group]", "$[group]-readers"),
+        ];
+        for (i, (deny, denied)) in entries.iter().enumerate() {
+            for (j, (grant, granted)) in entries.iter().enumerate() {
+                if i != j {
+                    let perms = [(*deny, *denied, "!w"), (*grant, *granted, "swl")];
+                    let (map, ops) = pmap(&perms, "ops").await;
+                    let ops = in_groups(&ops, &["ops", "ops-readers"]);
+                    let rights = map.permissions("/team/ops/x", &ops);
+                    let left = Permissions::SUBSCRIBE | Permissions::LIST;
+                    assert_eq!(rights, left, "{perms:?}");
+                }
+            }
+        }
+    }
+
+    /// What stands before the template is part of the path.
+    #[tokio::test]
+    async fn a_template_applies_to_the_path_it_is_written_for() {
+        let perms =
+            [("/team/x-$[group]", "$[group]", "l"), ("/u/x-$[user]", "$[user]", "l")];
+        let mut file = config::PMap::default();
+        for (path, who, perms) in perms {
+            let entry = file.0.entry(ArcStr::from(path)).or_default();
+            entry.insert(ArcStr::from(who), ArcStr::from(perms));
+        }
+        let db = user_db(60, Mapper::DoNotMap);
+        let Ok(map) = PMap::from_file(&file, &db, "/", &BTreeMap::new()) else { return };
+        let eric = db.ifo("127.0.0.1:9".parse().unwrap(), Some("eric")).await.unwrap();
+        let eric = in_groups(&eric, &["ops"]);
+        assert!(!map.allowed("/team/ops", Permissions::LIST, &eric));
+        assert!(!map.allowed("/u/eric", Permissions::LIST, &eric));
+    }
+
+    #[tokio::test]
+    async fn a_group_template_may_name_the_group_twice() {
+        let perms = [("/team/$[group]", "x-$[group].$[group]-y", "l")];
+        let (map, eric) = pmap(&perms, "eric").await;
+        let lists = |name: &str, group: &str| {
+            let eric = in_groups(&eric, &[group]);
+            map.allowed(name, Permissions::LIST, &eric)
+        };
+        assert!(lists("/team/ab", "x-ab.ab-y"));
+        assert!(lists("/team/é", "x-é.é-y"));
+        for group in ["x-ab.ac-y", "x-ab.abc-y", "ab", "x-.-y", "x-é.e-y", "x-y", ""] {
+            assert!(!lists("/team/ab", group), "{group}");
+        }
+    }
+
+    /// A glob is answered only if every path in its scope may be listed.
+    #[tokio::test]
+    async fn a_scope_is_allowed_when_every_path_in_it_is() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        // has every name that TEMPLATES can find in GROUPS
+        const NAMES: [&str; 5] = ["ops", "ops-b", "é", "éé", r"a\/b"];
+        const GROUPS: [&str; 5] = ["ops", "ops-b", "éé", "a/b", ""];
+        const USERS: [&str; 2] = ["ops", "a/b"];
+        const TEMPLATES: [&str; 3] = ["$[group]", "$[group]-b", "$[group]$[group]"];
+        const PERMS: [&str; 6] = ["l", "sl", "swlpd", "!l", "!swl", "!s"];
+        let mut paths = vec![String::from("/")];
+        for depth in 0..3 {
+            for parent in
+                paths.clone().iter().filter(|p| Path::levels(p.as_str()) == depth)
+            {
+                let parent = if parent == "/" { "" } else { parent };
+                paths.extend(NAMES.iter().map(|n| format!("{parent}/{n}")))
+            }
+        }
+        let (mut yes, mut no) = (0, 0);
+        for seed in 0..1000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut pick = |n: usize| rng.random_range(0..n);
+            let mut perms = USERS.map(|u| (String::from("/"), u, "l")).to_vec();
+            for _ in 0..pick(5) {
+                let at = &paths[pick(paths.len())];
+                // neither at the root nor deeper than `paths` goes
+                let above = [1, 2].contains(&Path::levels(at));
+                let (path, who) = match pick(4) {
+                    0 if above => (format!("{at}/$[user]"), "$[user]"),
+                    1 if above => (format!("{at}/$[group]"), TEMPLATES[pick(3)]),
+                    _ => (at.clone(), USERS[pick(2)]),
+                };
+                perms.push((path, who, PERMS[pick(6)]));
+            }
+            let perms = perms.iter().map(|(p, w, r)| (p.as_str(), *w, *r));
+            let perms = perms.collect::<Vec<_>>();
+            let (map, user) = pmap(&perms, USERS[pick(2)]).await;
+            let user = in_groups(&user, &[GROUPS[pick(5)], GROUPS[pick(5)]]);
+            for base in &paths {
+                let below = Path::levels(base);
+                for scope in
+                    [Scope::Subtree, Scope::Finite(below + 1), Scope::Finite(below + 2)]
+                {
+                    let every = paths
+                        .iter()
+                        .filter(|p| Path::is_parent(base, p))
+                        .filter(|p| scope.contains(Path::levels(p.as_str())))
+                        .all(|p| map.allowed(p, Permissions::LIST, &user));
+                    let got =
+                        map.allowed_in_scope(base, &scope, Permissions::LIST, &user);
+                    assert_eq!(got, every, "seed {seed}: {base} {scope:?} {perms:?}");
+                    if every { yes += 1 } else { no += 1 }
+                }
+            }
+        }
+        assert!(yes > 1000 && no > 1000, "{yes} allowed, {no} refused");
     }
 
     /// The table at `/` is made of its rows' columns, as any other is.
