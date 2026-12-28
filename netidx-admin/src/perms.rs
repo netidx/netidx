@@ -164,11 +164,8 @@ pub enum Groups {
 /// subtree — so the seed says "members of `users` can subscribe /
 /// write / list anywhere this resolver controls". It is omitted
 /// entirely when `groups` is [`Groups::DoNotResolve`]. The per-user
-/// playground lives at `<base>/users/$[user]` so it's always under a
-/// real directory: netidx's PMap loader (see
-/// `auth.rs::PMap::from_file`) rejects a `$[user]` entry whose
-/// dirname is root, so anchoring it directly at base would break
-/// the root-resolver case.
+/// playground lives at `<base>/users/$[user]` so a user's name can't
+/// be the same as another path at the base.
 ///
 /// - `<base>` → members of the `users` group get `swl` (subscribe,
 ///   write, list) — read everyone's published values and write to
@@ -204,11 +201,6 @@ pub fn default_seed(base: &str, groups: Groups) -> PMap {
         add_entry(&mut p, base_path.as_ref(), "users", "swl")
             .expect("static seed must validate");
     }
-    // Per-user playground under `<base>/users/$[user]`. The intermediate
-    // `users` segment is mandatory: the PMap loader unwraps
-    // `Path::dirname(...)` on `$[user]` paths, and dirname of a
-    // path directly under root is `None` — so anchoring this
-    // entry at e.g. `/$[user]` would panic the resolver at startup.
     let user_subtree = base_path.append("users").append("$[user]");
     add_entry(&mut p, user_subtree.as_ref(), "$[user]", "swlpd")
         .expect("static seed must validate");
@@ -260,9 +252,7 @@ mod tests {
         // Users group `swl` at the resolver's base (`/` here).
         assert_eq!(lookup(&p, "/", "users").map(|s| s.as_str()), Some("swl"));
         // Per-user dynamic entry under `<base>/users/$[user]` —
-        // `/users/$[user]` for a root resolver. The intermediate
-        // `users` segment exists because PMap::from_file rejects
-        // a `$[user]` entry whose dirname is root.
+        // `/users/$[user]` for a root resolver.
         assert_eq!(
             lookup(&p, "/users/$[user]", "$[user]").map(|s| s.as_str()),
             Some("swlpd"),

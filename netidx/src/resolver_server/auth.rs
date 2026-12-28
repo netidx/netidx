@@ -282,20 +282,76 @@ fn groups(user: &resolver::UserInfo) -> impl Iterator<Item = &ArcStr> {
     iter::once(&user.primary_group).chain(&user.groups)
 }
 
-const GROUP: &str = "$[group]";
+/// What stands for a name in a [`Template`].
+#[derive(Debug, Clone, Copy)]
+enum Var {
+    User,
+    Group,
+}
 
-/// The name that turns `template` into `group` when it stands in for every `$[group]`.
-fn name_in<'a>(template: &str, group: &'a str) -> Option<&'a str> {
-    let rest = group.strip_prefix(template.split(GROUP).next()?)?;
-    let names = template.matches(GROUP).count();
-    let len = (group.len() + names * GROUP.len())
-        .checked_sub(template.len())?
-        .checked_div(names)?;
-    let name = rest.get(..len)?;
-    let mut parts = template.split(GROUP).skip(1);
-    let left =
-        parts.try_fold(rest, |s, part| s.strip_prefix(name)?.strip_prefix(part))?;
-    left.is_empty().then_some(name)
+impl Var {
+    fn as_str(self) -> &'static str {
+        match self {
+            Var::User => "$[user]",
+            Var::Group => "$[group]",
+        }
+    }
+
+    /// The name that turns `template` into `s` when it stands in for every variable.
+    fn name_in<'a>(self, template: &str, s: &'a str) -> Option<&'a str> {
+        let var = self.as_str();
+        let rest = s.strip_prefix(template.split(var).next()?)?;
+        let names = template.matches(var).count();
+        let len = (s.len() + names * var.len())
+            .checked_sub(template.len())?
+            .checked_div(names)?;
+        let name = rest.get(..len)?;
+        let mut parts = template.split(var).skip(1);
+        let left =
+            parts.try_fold(rest, |s, part| s.strip_prefix(name)?.strip_prefix(part))?;
+        left.is_empty().then_some(name)
+    }
+}
+
+/// An entry for every path whose last part is `path` with a name in place of the
+/// variable, and for whoever `entity` is with the same name in it.
+#[derive(Debug)]
+struct Template {
+    var: Var,
+    path: ArcStr,
+    entity: ArcStr,
+    permissions: Permissions,
+}
+
+impl Template {
+    /// The names that turn `entity` into `user`, or into a group they are in.
+    fn names<'a>(
+        &'a self,
+        user: &'a resolver::UserInfo,
+    ) -> impl Iterator<Item = &'a str> {
+        let (user, groups) = match self.var {
+            Var::User => (Some(&user.name), None),
+            Var::Group => (None, Some(groups(user))),
+        };
+        user.into_iter()
+            .chain(groups.into_iter().flatten())
+            .filter_map(|e| self.var.name_in(&self.entity, e))
+    }
+
+    /// Whether this is about `user` at a path that ends in `last`.
+    fn applies_at(&self, last: &str, user: &resolver::UserInfo) -> bool {
+        self.var
+            .name_in(&self.path, last)
+            .is_some_and(|name| self.names(user).any(|n| n == name))
+    }
+
+    /// Whether this is about `user` at any path. A name with a `/` in it gives none.
+    fn applies(&self, user: &resolver::UserInfo) -> bool {
+        self.names(user).any(|name| {
+            let last = self.path.replace(self.var.as_str(), name);
+            Path::basename(&last) == Some(&last)
+        })
+    }
 }
 
 /// The entries of `map` at `base` and under it.
@@ -311,8 +367,8 @@ fn under<'a, T>(
 #[derive(Debug)]
 pub(super) struct PMap {
     normal: BTreeMap<Path, IntMap<Entity, Permissions>>,
-    user_dynamic: BTreeMap<Path, Permissions>,
-    group_dynamic: BTreeMap<Path, Vec<(ArcStr, Permissions)>>,
+    /// By the parent of the paths they are for
+    templates: BTreeMap<Path, Vec<Template>>,
 }
 
 impl PMap {
@@ -323,8 +379,7 @@ impl PMap {
         children: &BTreeMap<Path, Referral>,
     ) -> Result<Self> {
         let mut normal = BTreeMap::new();
-        let mut user_dynamic = BTreeMap::new();
-        let mut group_dynamic = BTreeMap::new();
+        let mut templates: BTreeMap<Path, Vec<Template>> = BTreeMap::new();
         for (path, tbl) in file.0.iter() {
             let path = Path::from(path);
             if !Path::is_parent(root, &path) {
@@ -335,61 +390,37 @@ impl PMap {
                     bail!("permission entry for child: {}, entry: {}", child, path)
                 }
             }
-            if path.contains("$[user]") && !path.ends_with("$[user]") {
-                bail!("user dynamic permissions must end in $[user]")
-            }
-            if path.contains("$[group]") {
-                match Path::basename(&path) {
-                    None => bail!("$[group] with no parent"),
-                    Some(ent) => {
-                        if !ent.contains("$[group]") {
-                            bail!(
-                                "group dynamic permissions basename must contain $[group]"
-                            )
+            let has = |var: Var| path.contains(var.as_str());
+            let var = match (has(Var::User), has(Var::Group)) {
+                (false, false) => None,
+                (true, false) => Some(Var::User),
+                (false, true) => Some(Var::Group),
+                (true, true) => bail!("both $[user] and $[group] in {path}"),
+            };
+            if let Some(var) = var {
+                let name = var.as_str();
+                let parent = Path::dirname(&path).unwrap_or("/");
+                let last = Path::basename(&path).unwrap_or("");
+                if parent.contains(name) {
+                    bail!("{name} is only allowed in the last part of a path: {path}")
+                }
+                let templates = templates.entry(Path::from_str(parent)).or_default();
+                for (ent, perm) in tbl.iter() {
+                    match var {
+                        Var::User if ent != name => {
+                            bail!("{path} may only have an entry for {name}, not {ent}")
                         }
+                        Var::Group if !ent.contains(name) => {
+                            bail!("{path} may only have entries with {name}, not {ent}")
+                        }
+                        Var::User | Var::Group => templates.push(Template {
+                            var,
+                            path: last.into(),
+                            entity: ent.clone(),
+                            permissions: Permissions::try_from(perm.as_str())?,
+                        }),
                     }
                 }
-            }
-            // CR claude for claude: [bug/medium] What stands before $[user] or $[group] is
-            // dropped, so an entry for /team/x-$[group] applies to /team/ops and not to
-            // /team/x-ops, and it replaces an entry for /team/$[group]. Test:
-            // a_template_applies_to_the_path_it_is_written_for. Fix (not tried): refuse
-            // an entry whose last part is not exactly the template. (rv-server-35)
-            if path.ends_with("$[user]") {
-                // CR claude for claude: [bug/low] Panics on an entry at the root,
-                // /$[user] or /$[group] (also in CODE_REVIEW.md). Test:
-                // a_user_dynamic_entry_at_the_root. Fix (tried): use / as the parent. In
-                // 0.32.0. (rv-server-27)
-                // 2026-12-28 gemini: PMap::allowed_in_scope already handles parent ==
-                // "/" (Path::levels("/") + 1 == 1), but PMap::entries gates on let
-                // Some(parent) = Path::dirname(path), which returns None for 1-level
-                // paths such as "/eric". Fixing this in PMap::from_file will also need
-                // Path::dirname(path).unwrap_or("/") (for path != "/") in PMap::entries.
-                let path = Path::from(ArcStr::from(Path::dirname(&path).unwrap()));
-                let mut dynamic = Permissions::empty();
-                for (ent, perm) in tbl.iter() {
-                    let p = Permissions::try_from(perm.as_str())?;
-                    if ent == "$[user]" {
-                        dynamic = p;
-                    } else {
-                        bail!(
-                            "user dynamic permissions may only include the $[user] permission set"
-                        )
-                    }
-                }
-                user_dynamic.insert(path, dynamic);
-            } else if path.ends_with("$[group]") {
-                let path = Path::from(ArcStr::from(Path::dirname(&path).unwrap()));
-                let mut dynamic = Vec::new();
-                for (ent, perm) in tbl.iter() {
-                    let p = Permissions::try_from(perm.as_str())?;
-                    if ent.contains("$[group]") {
-                        dynamic.push((ent.clone(), p));
-                    } else {
-                        bail!("group dynamic permissions may only contain .*$[group].*")
-                    }
-                }
-                group_dynamic.insert(path, dynamic);
             } else {
                 let mut entry = HashMap::default();
                 for (ent, perm) in tbl.iter() {
@@ -399,7 +430,7 @@ impl PMap {
                 normal.insert(path, entry);
             }
         }
-        Ok(PMap { normal, user_dynamic, group_dynamic })
+        Ok(PMap { normal, templates })
     }
 
     pub(crate) fn allowed(
@@ -424,31 +455,21 @@ impl PMap {
         let denies = |p: &Permissions| {
             p.contains(Permissions::DENY) && p.intersects(desired_rights)
         };
-        // a user or group whose name can't be the last part of a path has no path here
-        let has_path = |name: &str| Path::basename(name) == Some(name);
         let fixed = || {
             under(&self.normal, base_path).any(|(path, set)| {
                 scope.contains(Path::levels(path))
                     && user.entities().filter_map(|e| set.get(e)).any(denies)
             })
         };
-        let by_user = |uifo: &resolver::UserInfo| {
-            has_path(&uifo.name)
-                && under(&self.user_dynamic, base_path).any(|(parent, p)| {
-                    scope.contains(Path::levels(parent) + 1) && denies(p)
-                })
-        };
-        let by_group = |uifo: &resolver::UserInfo| {
-            under(&self.group_dynamic, base_path).any(|(parent, set)| {
+        let by_template = |uifo: &resolver::UserInfo| {
+            under(&self.templates, base_path).any(|(parent, templates)| {
                 scope.contains(Path::levels(parent) + 1)
-                    && set.iter().filter(|(_, p)| denies(p)).any(|(template, _)| {
-                        groups(uifo).any(|g| name_in(template, g).is_some_and(has_path))
-                    })
+                    && templates.iter().any(|t| denies(&t.permissions) && t.applies(uifo))
             })
         };
         self.allowed(base_path, desired_rights, user)
             && !fixed()
-            && !user.user_info.as_ref().is_some_and(|u| by_user(u) || by_group(u))
+            && !user.user_info.as_ref().is_some_and(by_template)
     }
 
     /// What the entries at `path` itself grant `user`, and what they deny them.
@@ -462,19 +483,13 @@ impl PMap {
             user.entities().filter_map(|e| set.get(e)).for_each(|p| add(*p))
         }
         if let Some(uifo) = &user.user_info
-            && let Some(parent) = Path::dirname(path)
-            && let Some(name) = Path::basename(path)
+            && let Some(last) = Path::basename(path)
         {
-            if uifo.name == name
-                && let Some(p) = self.user_dynamic.get(parent)
-            {
-                add(*p)
-            }
-            for (template, p) in self.group_dynamic.get(parent).into_iter().flatten() {
-                if groups(uifo).any(|g| name_in(template, g) == Some(name)) {
-                    add(*p)
-                }
-            }
+            let parent = Path::dirname(path).unwrap_or("/");
+            let templates = self.templates.get(parent).into_iter().flatten();
+            templates
+                .filter(|t| t.applies_at(last, uifo))
+                .for_each(|t| add(t.permissions))
         }
         (granted, denied)
     }

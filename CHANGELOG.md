@@ -42,6 +42,17 @@
     of `DoNotMap`, and by default on Windows, the primary group is the user's own name,
     so an entry for `/team/$[group]` also applies to `/team/eric` for `eric`.
 
+- `$[user]` and `$[group]` entries can now have more in the last part of their path, before
+  or after the variable, and can be at the root. **Check any such entries before you
+  upgrade, since they now apply to other paths than they did.**
+  - An entry for `/team/x-$[group]` applies to `/team/x-ops` for the group `ops`. It used
+    to apply to `/team/ops`, in place of any entry for `/team/$[group]`. The same goes for
+    `$[user]`.
+  - An entry for `/team/$[group]-x` applies to `/team/ops-x`. It used to do nothing, a
+    deny included.
+  - An entry for `/$[user]` or `/$[group]` works. It used to stop the server from starting.
+  - A path with both, or with either in more than its last part, is refused.
+
 - Fixed: what the id map says about a user could be misread. **If you use your own id
   map, check that it prints what `id` does**, since a user whose answer isn't clear is
   now refused.
