@@ -26,7 +26,7 @@ use nohash::IntSet;
 use parking_lot::Mutex as SyncMutex;
 use poolshark::global::{GPooled, Pool};
 use rand::{RngExt, rng};
-use secctx::{K5SecData, LocalSecData, SecCtx, TlsSecData};
+use secctx::{K5SecData, LocalSecData, SecCtx, TlsSecData, user_info};
 use shard_store::Store;
 use std::{
     collections::{BTreeSet, hash_map::Entry},
@@ -46,6 +46,7 @@ use tokio::{
     task,
     time::{self, Instant},
 };
+use tokio_rustls::server::TlsStream;
 
 pub mod auth;
 pub mod config;
@@ -619,7 +620,7 @@ async fn write_client_local_auth(
     // through the same path
     let mut con = Channel::new::<ServerCtx, TcpStream>(None, con);
     let cred = a.0.authenticate(&*tok)?;
-    let uifo = a.1.write().await.users.ifo(ctx.id, Some(&cred.user)).await;
+    let uifo = user_info(&a.1, ctx.id, Some(&cred.user)).await;
     let uifo =
         authorized(ctx, &mut con, AuthWrite::Local, hello.write_addr, uifo).await?;
     if let Some(r) = refused {
@@ -647,7 +648,7 @@ async fn write_client_reuse_local(
     let wa = &hello.write_addr;
     let id = ctx.clinfos.lock().await.id(wa).ok_or_else(|| anyhow!("missing"))?;
     let d = a.1.read().await.get(&id).ok_or_else(|| anyhow!("missing"))?.clone();
-    let uifo = a.1.write().await.users.ifo(ctx.id, Some(&*d.user)).await;
+    let uifo = user_info(&a.1, ctx.id, Some(&*d.user)).await;
     let mut con = Channel::new::<ServerCtx, TcpStream>(None, con);
     challenge_auth(&ctx.cfg, &mut con, d.secret).await?;
     let uifo =
@@ -712,7 +713,7 @@ async fn krb5_uifo(
     a: &Arc<(ArcStr, RwLock<secctx::SecCtxData<secctx::K5SecData>>)>,
 ) -> Result<Arc<UserInfo>> {
     let client = k5ctx.lock().client().context("getting the krb5 client name")?;
-    a.1.write().await.users.ifo(id, Some(&client)).await.context("getting user info")
+    user_info(&a.1, id, Some(&client)).await.context("getting user info")
 }
 
 async fn write_client_reuse_krb5(
@@ -753,22 +754,29 @@ async fn write_client_reuse_krb5(
     Ok((con, uifo, publisher, rx_stop))
 }
 
+async fn accept_tls(
+    ctx: &Ctx,
+    acceptor: &tls::CrlWatchingAcceptor,
+    con: TcpStream,
+) -> Result<TlsStream<TcpStream>> {
+    time::timeout(ctx.cfg.hello_timeout, acceptor.acceptor().accept(con))
+        .await
+        .context("tls handshake timed out")?
+        .context("accepting tls connection")
+}
+
 async fn get_tls_uifo(
     id: SocketAddr,
-    tls: &tokio_rustls::server::TlsStream<TcpStream>,
+    tls: &TlsStream<TcpStream>,
     a: &Arc<(tls::CrlWatchingAcceptor, RwLock<secctx::SecCtxData<secctx::TlsSecData>>)>,
 ) -> Result<Arc<UserInfo>> {
     let (_, server_con) = tls.get_ref();
     match server_con.peer_certificates() {
         Some([cert, ..]) => {
             let names = tls::get_names(&*cert).context("getting tls names")?;
-            Ok(a.1
-                .write()
+            user_info(&a.1, id, names.as_ref().map(|names| names.cn.as_str()))
                 .await
-                .users
-                .ifo(id, names.as_ref().map(|names| names.cn.as_str()))
-                .await
-                .context("getting user info")?)
+                .context("getting user info")
         }
         Some(_) | None => bail!("tls handshake should be complete by now"),
     }
@@ -781,18 +789,11 @@ async fn write_client_tls_auth(
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
-    // CR claude for claude: [bug/high] The tls handshake is the one step of the hello
-    // without hello_timeout, here and in the two other accepts. A client that connects
-    // and goes quiet holds a max_connections slot for as long as it likes, and it needs
-    // no login. Tests: a_stalled_tls_handshake_times_out,
-    // a_client_stalled_in_the_tls_handshake_is_dropped. Fix (tried): the timeout. In
-    // 0.32.0. (rv-server-13)
-    let tls = a.0.acceptor().accept(con).await?;
+    let tls = accept_tls(ctx, &a.0, con).await?;
     // held rather than propagated: the answer needs the channel that the
     // stream is about to become before it can be sent
     let uifo = get_tls_uifo(ctx.id, &tls, a).await;
-    let mut con =
-        Channel::new::<ServerCtx, tokio_rustls::server::TlsStream<TcpStream>>(None, tls);
+    let mut con = Channel::new::<ServerCtx, TlsStream<TcpStream>>(None, tls);
     info!("hello_write all traffic now encrypted");
     let auth = AuthWrite::Tls { name: literal!("") };
     let uifo = authorized(ctx, &mut con, auth.clone(), hello.write_addr, uifo).await?;
@@ -818,13 +819,12 @@ async fn write_client_reuse_tls(
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
-    let tls = a.0.acceptor().accept(con).await?;
+    let tls = accept_tls(ctx, &a.0, con).await?;
     let wa = &hello.write_addr;
     let id = ctx.clinfos.lock().await.id(wa).ok_or_else(|| anyhow!("missing"))?;
     let d = a.1.read().await.get(&id).ok_or_else(|| anyhow!("missing"))?.clone();
     let uifo = get_tls_uifo(ctx.id, &tls, a).await;
-    let mut con =
-        Channel::new::<ServerCtx, tokio_rustls::server::TlsStream<TcpStream>>(None, tls);
+    let mut con = Channel::new::<ServerCtx, TlsStream<TcpStream>>(None, tls);
     info!("hello_write all traffic now encrypted");
     challenge_auth(&ctx.cfg, &mut con, d.0).await?;
     let uifo =
@@ -969,7 +969,7 @@ async fn hello_client_read(
                 let tok: BoundedBytes<TOKEN_MAX> =
                     recv(ctx.cfg.hello_timeout, &mut con).await?;
                 let cred = a.0.authenticate(&*tok)?;
-                let uifo = a.1.write().await.users.ifo(ctx.id, Some(&cred.user)).await?;
+                let uifo = user_info(&a.1, ctx.id, Some(&cred.user)).await?;
                 send(ctx.cfg.hello_timeout, &mut con, &AuthRead::Local).await?;
                 (Channel::new::<ServerCtx, TcpStream>(None, con), uifo)
             }
@@ -984,24 +984,17 @@ async fn hello_client_read(
                 let k5ctx = K5CtxWrap::new(k5ctx);
                 let con = Channel::new::<ServerCtx, TcpStream>(Some(k5ctx.clone()), con);
                 let client = k5ctx.lock().client()?;
-                let uifo = a.1.write().await.users.ifo(ctx.id, Some(&client)).await?;
+                let uifo = user_info(&a.1, ctx.id, Some(&client)).await?;
                 (con, uifo)
             }
             SecCtx::Anonymous | SecCtx::Local(_) | SecCtx::Tls(_) => bail!(NO),
         },
         AuthRead::Tls => match &ctx.secctx {
             SecCtx::Tls(a) => {
-                let tls =
-                    a.0.acceptor()
-                        .accept(con)
-                        .await
-                        .context("accepting tls connection")?;
+                let tls = accept_tls(&ctx, &a.0, con).await?;
                 let uifo =
                     get_tls_uifo(ctx.id, &tls, a).await.context("getting tls info")?;
-                let mut con = Channel::new::<
-                    ServerCtx,
-                    tokio_rustls::server::TlsStream<TcpStream>,
-                >(None, tls);
+                let mut con = Channel::new::<ServerCtx, TlsStream<TcpStream>>(None, tls);
                 time::timeout(ctx.cfg.hello_timeout, con.send_one(&AuthRead::Tls))
                     .await
                     .context("saying hello")??;
@@ -1148,6 +1141,10 @@ async fn server_loop(
                             // never gets here and keeps its slot. Test:
                             // a_connection_that_panics_gives_its_slot_back. Fix (tried):
                             // close it in a Drop guard. In 0.32.0. (rv-server-15)
+                            // 2026-12-27 claude: The test is gone. It made a connection
+                            // panic with (rv-server-01), which is fixed, and I know of no
+                            // other panic that a client can cause at will. Still open:
+                            // the next one found would leak slots again.
                             ctx.ctracker.close(connection_id);
                             info!("server_loop client shutting down {:?}", r);
                         }

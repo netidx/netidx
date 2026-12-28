@@ -1,5 +1,26 @@
 # Unreleased
 
+- Fixed: one client could stop a resolver server.
+  - On a server with authentication, one request for a path with a name that
+    starts with a character outside ascii, such as `/é/x`, stopped every request
+    until a restart. It needed no login.
+  - A client that connected with tls and never finished the handshake kept its
+    connection for as long as it liked, so enough of them used up
+    `max_connections`. The handshake now has to finish within `hello_timeout`.
+  - Many heartbeats sent at once stopped all publishing until a restart.
+  - While the id map was asked about one user every other request waited, for as
+    long as it took. Now only that user waits, and is refused if there is no
+    answer within `hello_timeout`.
+  - A group name with parentheses, which Active Directory allows, stopped its
+    members from logging in. With local authentication, 32 attempts stopped
+    everybody on that machine.
+
+- Fixed: a permission on a path with a one letter name, such as `/a`, did not
+  apply to `/a` itself, only to what is below it. **Check such entries before you
+  upgrade, since a deny that did nothing now does.** In the same way, a permission
+  on or below a name with an escaped `/` did not apply to what is below it. The
+  cause was `Path::dirnames`, which left those paths out.
+
 - Fixed: a parent referral (`"/"`) from a server further down the tree no
   longer overwrites the client's own root (or caches `"/"` from non-default
   servers) in the referral router for either `ResolverRead` or `ResolverWrite`.

@@ -1,5 +1,5 @@
 use super::{
-    auth::{PMap, UserDb},
+    auth::{PMap, UserDb, UserInfo},
     config::{self, Auth, Config, MemberServer},
 };
 use crate::{
@@ -20,6 +20,7 @@ use netidx_core::pack::Pack;
 use nohash::IntMap;
 use std::{
     collections::{BTreeMap, HashMap},
+    net::SocketAddr,
     sync::Arc,
 };
 use tokio::sync::{RwLock, RwLockReadGuard};
@@ -52,7 +53,7 @@ pub(super) trait SecDataCommon {
 }
 
 pub(super) struct SecCtxData<S: 'static> {
-    pub(super) users: UserDb,
+    users: Arc<UserDb>,
     pub(super) pmap: PMap,
     /// Cluster root path captured at construction. Used as the
     /// `root` argument to `PMap::from_file` on perms reload so the
@@ -68,11 +69,14 @@ pub(super) struct SecCtxData<S: 'static> {
 
 impl<S: 'static + SecDataCommon> SecCtxData<S> {
     pub(super) async fn new(cfg: &Config, member: &MemberServer) -> Result<Self> {
-        let mut users =
-            UserDb::new(member.id_map_timeout, Mapper::new(cfg, member).await?);
-        let pmap = PMap::from_file(&cfg.perms, &mut users, cfg.root(), &cfg.children)?;
+        let users = UserDb::new(
+            member.id_map_timeout,
+            member.hello_timeout,
+            Mapper::new(cfg, member).await?,
+        );
+        let pmap = PMap::from_file(&cfg.perms, &users, cfg.root(), &cfg.children)?;
         Ok(Self {
-            users,
+            users: Arc::new(users),
             pmap,
             root: Path::from(ArcStr::from(cfg.root())),
             children: cfg.children.clone(),
@@ -92,6 +96,17 @@ impl<S: 'static + SecDataCommon> SecCtxData<S> {
     pub(super) fn secret(&self, id: &PublisherId) -> Option<u128> {
         self.data.get(id).map(|d| d.secret())
     }
+}
+
+/// See [`UserDb::ifo`]. The lock is released before the mapper is asked, since every
+/// request takes it.
+pub(super) async fn user_info<S: 'static>(
+    store: &RwLock<SecCtxData<S>>,
+    resolver: SocketAddr,
+    user: Option<&str>,
+) -> Result<Arc<UserInfo>> {
+    let users = store.read().await.users.clone();
+    users.ifo(resolver, user).await
 }
 
 #[derive(Debug, Clone)]
@@ -205,7 +220,7 @@ impl SecCtx {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) async fn flush_user_cache(&self) {
         async fn flush_one<S: 'static>(store: &RwLock<SecCtxData<S>>) {
-            store.write().await.users.flush();
+            store.read().await.users.flush();
         }
         match self {
             SecCtx::Anonymous => (),

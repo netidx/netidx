@@ -1,3 +1,4 @@
+use super::parse_id_output;
 use crate::resolver_server::config::{Config, IdMap, MemberServer};
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
@@ -70,7 +71,7 @@ impl Mapper {
 
     pub(crate) async fn groups(&self, user: &str) -> Result<(ArcStr, Vec<ArcStr>)> {
         let parse = |s: &str| {
-            let mut primary = Mapper::parse_output(&s, "gid=")?;
+            let mut primary = parse_id_output(&s, "gid=")?;
             // CR claude for claude: [bug/high] id translates this label (Gruppen=,
             // groupes=), and a missing label is read as no groups. On a server in another
             // language every user silently loses all but the primary group, so group
@@ -78,7 +79,7 @@ impl Mapper {
             // groups_are_found_whatever_the_language (needs coreutils' German translation
             // and a locale other than C, or it passes without testing anything). Fix
             // (tried): run the command with LC_ALL=C. In 0.32.0. (rv-chan-02)
-            let groups = Mapper::parse_output(&s, "groups=")?;
+            let groups = parse_id_output(&s, "groups=")?;
             let primary = if primary.is_empty() {
                 // No `gid=` in the mapper output ⇒ the identity resolved
                 // to no unix primary group. The usual cause is a krb5
@@ -104,7 +105,8 @@ impl Mapper {
                 // then answer for the resolver's own user. It needs a CA that would issue
                 // such a name. Read, not tested. Fix: refuse names that start with -.
                 // (rv-chan-22)
-                let out = Command::new(&**cmd).arg(user).output().await?;
+                let out =
+                    Command::new(&**cmd).arg(user).kill_on_drop(true).output().await?;
                 // `id <user>` exits non-zero for an unknown user and
                 // writes nothing useful to stdout, so without this check
                 // the parse below fails with the opaque "no primary
@@ -132,7 +134,7 @@ impl Mapper {
 
     pub(crate) async fn user(&self, user: u32) -> Result<ArcStr> {
         let parse = |s: &str| {
-            let mut user = Mapper::parse_output(s, "uid=")?;
+            let mut user = parse_id_output(s, "uid=")?;
             if user.is_empty() {
                 bail!("user not found")
             } else {
@@ -142,7 +144,11 @@ impl Mapper {
         match &self {
             Mapper::DoNotMap => Ok(ArcStr::from(format!("{}", user))),
             Mapper::Command(cmd) => {
-                let out = Command::new(&**cmd).arg(user.to_string()).output().await?;
+                let out = Command::new(&**cmd)
+                    .arg(user.to_string())
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
                 parse(String::from_utf8_lossy(&out.stdout).as_ref())
             }
             Mapper::Socket(path) => {
@@ -151,38 +157,6 @@ impl Mapper {
                 let mut reply = vec![];
                 sock.read_to_end(&mut reply).await?;
                 parse(String::from_utf8_lossy(&reply).as_ref())
-            }
-        }
-    }
-
-    fn parse_output(out: &str, key: &str) -> Result<Vec<ArcStr>> {
-        let mut groups = Vec::new();
-        match out.find(key) {
-            None => Ok(Vec::new()),
-            Some(i) => {
-                let mut s = &out[i..];
-                // CR claude for claude: [bug/high] A group name with parentheses, which
-                // Active Directory allows, makes the slice below run backwards and panic.
-                // The user cannot log in, and with local auth the panic skips
-                // open.fetch_sub, so after 32 attempts nobody on the machine can get a
-                // token. Tests: a_group_name_may_have_parentheses,
-                // local_auth_survives_a_user_it_cannot_map. Fix (tried): match balanced
-                // parentheses. Also give the slot back in a Drop guard. os/windows.rs has
-                // the same parser. In 0.32.0. (rv-chan-03)
-                while let Some(i_op) = s.find('(') {
-                    match s.find(')') {
-                        None => {
-                            return Err(anyhow!(
-                                "invalid id command output, expected ')'"
-                            ));
-                        }
-                        Some(i_cp) => {
-                            groups.push(ArcStr::from(&s[i_op + 1..i_cp]));
-                            s = &s[i_cp + 1..];
-                        }
-                    }
-                }
-                Ok(groups)
             }
         }
     }
@@ -207,19 +181,19 @@ pub(crate) mod local_auth {
         collections::hash_map::Entry,
         fs::Permissions,
         os::unix::fs::PermissionsExt,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::Arc,
         time::{Duration, Instant},
     };
     use tokio::{
         fs,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{UnixListener, UnixStream},
+        sync::Semaphore,
         task::spawn,
         time::{sleep, timeout},
     };
+
+    const MAX_OPEN: usize = 32;
 
     pub(crate) struct AuthServer {
         secret: u128,
@@ -265,7 +239,7 @@ pub(crate) mod local_auth {
             issued: Arc<Mutex<AHashMap<u128, Instant>>>,
             stop: oneshot::Receiver<()>,
         ) {
-            let open = Arc::new(AtomicUsize::new(0));
+            let open = Arc::new(Semaphore::new(MAX_OPEN));
             let mut stop = stop.fuse();
             let mut gc = timer_grid::interval(Duration::from_secs(60));
             loop {
@@ -281,27 +255,24 @@ pub(crate) mod local_auth {
                         }
                         Ok((client, _addr)) => {
                             debug!("accepted client");
-                            if open.load(Ordering::Relaxed) >= 32 {
+                            let Ok(slot) = Arc::clone(&open).try_acquire_owned() else {
                                 continue;
-                            } else {
-                                open.fetch_add(1, Ordering::Relaxed);
-                                let mapper = mapper.clone();
-                                let issued = issued.clone();
-                                let open = Arc::clone(&open);
-                                spawn(async move {
-                                    match timeout(
-                                        Duration::from_secs(10),
-                                        Self::process_request(mapper, client, secret, issued),
-                                    )
-                                        .await
-                                    {
-                                        Ok(Ok(())) => (),
-                                        Err(_) => warn!("auth request timed out"),
-                                        Ok(Err(e)) => warn!("process request: {}", e),
-                                    }
-                                    open.fetch_sub(1, Ordering::Relaxed);
-                                });
-                            }
+                            };
+                            let mapper = mapper.clone();
+                            let issued = issued.clone();
+                            spawn(async move {
+                                let _slot = slot;
+                                match timeout(
+                                    Duration::from_secs(10),
+                                    Self::process_request(mapper, client, secret, issued),
+                                )
+                                    .await
+                                {
+                                    Ok(Ok(())) => (),
+                                    Err(_) => warn!("auth request timed out"),
+                                    Ok(Err(e)) => warn!("process request: {}", e),
+                                }
+                            });
                         }
                     },
                 }

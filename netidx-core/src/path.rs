@@ -198,9 +198,10 @@ impl<'a> Iterator for DirNames<'a> {
                             Some(all)
                         }
                         Some(p) => {
-                            *base += p + 1;
+                            let end = *base + p;
+                            *base = end + 1;
                             *cur = &all[*base..];
-                            Some(&all[0..*base - 1])
+                            Some(if end == 0 { ROOT } else { &all[..end] })
                         }
                     }
                 }
@@ -468,17 +469,7 @@ impl Path {
         if s == "/" {
             DirNames::Root(true)
         } else {
-            // CR claude for claude: [bug/critical] next() looks for the first separator
-            // one byte too late, so it skips the first character of the first name. A
-            // path like /é/x is cut inside the é and panics. PMap::permissions calls this
-            // in the shard tasks, so on a resolver with authentication one request for
-            // such a path, even an anonymous one, stops every request until a restart. It
-            // also means a permission entry on a one letter path (/a) is never applied to
-            // that path. Tests: a_path_in_another_alphabet_does_not_stop_the_resolver,
-            // a_deny_on_a_one_letter_path_holds, dirnames_of_short_names,
-            // permissions_of_a_path_in_another_alphabet. Fix (tried): start at 0 and
-            // yield / first. In 0.32.0. (rv-server-01)
-            DirNames::Path { cur: s, all: s, base: 1 }
+            DirNames::Path { cur: s, all: s, base: 0 }
         }
     }
 
@@ -564,25 +555,6 @@ impl Path {
         }
     }
 
-    fn find_sep_int<F: Fn(&str) -> Option<usize>>(mut s: &str, f: F) -> Option<usize> {
-        if s.len() == 0 {
-            None
-        } else {
-            loop {
-                match f(s) {
-                    None => return None,
-                    Some(i) => {
-                        if !PATH_ESC.is_escaped(s, i) {
-                            return Some(i);
-                        } else {
-                            s = &s[0..i];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// return the position of the last path separator in the path, or
     /// None if there isn't one.
     ///
@@ -597,7 +569,7 @@ impl Path {
     /// ```
     pub fn rfind_sep<T: AsRef<str> + ?Sized>(s: &T) -> Option<usize> {
         let s = s.as_ref();
-        Path::find_sep_int(s, |s| s.rfind(SEP))
+        s.rmatch_indices(SEP).map(|(i, _)| i).find(|&i| !PATH_ESC.is_escaped(s, i))
     }
 
     /// return the position of the first path separator in the path, or
@@ -611,9 +583,38 @@ impl Path {
     ///
     /// let p = Path::from("");
     /// assert_eq!(Path::find_sep(&p), None);
+    ///
+    /// assert_eq!(Path::find_sep(r"foo\/bar/baz"), Some(8));
     /// ```
     pub fn find_sep<T: AsRef<str> + ?Sized>(s: &T) -> Option<usize> {
         let s = s.as_ref();
-        Path::find_sep_int(s, |s| s.find(SEP))
+        s.match_indices(SEP).map(|(i, _)| i).find(|&i| !PATH_ESC.is_escaped(s, i))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn dirnames_are_the_parents_of_a_path() {
+        let chars = ["a", "é", r"\/", r"\\"];
+        let two = chars.iter().flat_map(|a| chars.iter().map(move |b| format!("{a}{b}")));
+        let names = chars.iter().map(|c| c.to_string()).chain(two).collect::<Vec<_>>();
+        let mut paths = vec![vec![String::from("/")]];
+        for depth in 0..3 {
+            let below = |dirs: &Vec<String>| {
+                let parent = if depth == 0 { "" } else { dirs[depth].as_str() };
+                let path = |n| format!("{parent}/{n}");
+                let with = |n| dirs.iter().cloned().chain([path(n)]).collect::<Vec<_>>();
+                names.iter().map(with).collect::<Vec<_>>()
+            };
+            paths = paths.iter().flat_map(below).collect();
+            for dirs in &paths {
+                let path = &dirs[depth + 1];
+                assert!(Path::dirnames(path).eq(dirs.iter()), "{path}");
+                assert!(Path::dirnames(path).rev().eq(dirs.iter().rev()), "{path}");
+            }
+        }
     }
 }

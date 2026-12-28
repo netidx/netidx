@@ -673,39 +673,6 @@ async fn a_closed_connection_leaves_nothing_behind() -> Result<()> {
     Ok(())
 }
 
-/// Connections whose glob is in another alphabet, on an anonymous server.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_connection_that_panics_gives_its_slot_back() -> Result<()> {
-    use crate::pack::Pack;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    time::timeout(TO, async {
-        let port = free_port();
-        let mut m = member(port, sfile::Auth::Anonymous);
-        m.max_connections = 2;
-        let _server = start(cluster(vec![m])).await;
-        // `Glob::new` panics here too, so make it from another of the same length
-        let glob = GlobSet::new(true, iter::once(Glob::new(literal!("/xx/*"))?))?;
-        let msg = ToRead::ListMatching(glob);
-        let mut raw = (msg.encoded_len() as u32).to_be_bytes().to_vec();
-        msg.encode(&mut raw)?;
-        let at = raw.windows(2).position(|w| w == b"xx").unwrap();
-        raw[at..at + 2].copy_from_slice("é".as_bytes());
-        for _ in 0..3 {
-            let hello = ClientHello::ReadOnly(AuthRead::Anonymous);
-            let mut con = connect(addr(port), &hello).await?;
-            channel::read_raw::<AuthRead, _, 1024>(&mut con).await?;
-            con.write_all(&raw).await?;
-            // an answer, or the end
-            let _ = con.read(&mut [0; 16]).await;
-        }
-        time::timeout(Duration::from_secs(5), connect_read(addr(port)))
-            .await
-            .expect("nobody is connected, and nobody can connect")?;
-        Ok(())
-    })
-    .await?
-}
-
 /// A publisher that may no longer publish what it has.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "undecided, rv-server-28"]

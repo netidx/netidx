@@ -560,15 +560,10 @@ impl Store {
             }
             trace!("handle_write_batch dispatching {} messages to shards", n);
             if by_shard.iter().all(|v| v.is_empty()) {
-                // CR claude for claude: [bug/high] A heartbeat uses up its turn in the
-                // loop above without adding anything, so MAX_WRITE_BATCH heartbeats in a
-                // row get here with finished false, and the panic ends the only write
-                // task. Nobody can publish until a restart. Our own clients never send
-                // that, but any client that completes the write hello can. Test:
-                // many_heartbeats_do_not_stop_the_writes. Fix (tried): if finished {
-                // break } else { continue }. In 0.32.0. (rv-server-02)
-                assert!(finished);
-                break;
+                if finished {
+                    break;
+                }
+                continue;
             }
             let mut r = join_all(by_shard.drain(..).enumerate().map(|(i, batch)| {
                 let (tx, rx) = oneshot::channel();

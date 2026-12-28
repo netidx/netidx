@@ -397,6 +397,10 @@ mod review {
         assert_ne!(before.0, after.0, "{before:?} and {after:?}");
     }
 
+    fn user_db(timeout: i64, mapper: Mapper) -> UserDb {
+        UserDb::new(chrono::Duration::seconds(timeout), Duration::from_secs(1), mapper)
+    }
+
     async fn pmap(
         entries: &[(&str, &str, &str)],
         user: &str,
@@ -408,8 +412,8 @@ mod review {
                 .or_default()
                 .insert(ArcStr::from(*who), ArcStr::from(*perms));
         }
-        let mut db = UserDb::new(chrono::Duration::seconds(60), Mapper::DoNotMap);
-        let pmap = PMap::from_file(&file, &mut db, "/", &BTreeMap::new()).unwrap();
+        let db = user_db(60, Mapper::DoNotMap);
+        let pmap = PMap::from_file(&file, &db, "/", &BTreeMap::new()).unwrap();
         let ifo = db.ifo("127.0.0.1:9".parse().unwrap(), Some(user)).await.unwrap();
         (pmap, ifo)
     }
@@ -562,8 +566,8 @@ mod review {
             let entry = file.0.entry(ArcStr::from("/team/$[group]")).or_default();
             entry.insert(ArcStr::from("$[group]"), ArcStr::from("sw"));
             entry.insert(ArcStr::from("$[group]-readers"), ArcStr::from("!w"));
-            let mut db = UserDb::new(chrono::Duration::seconds(60), Mapper::DoNotMap);
-            let map = PMap::from_file(&file, &mut db, "/", &BTreeMap::new()).unwrap();
+            let db = user_db(60, Mapper::DoNotMap);
+            let map = PMap::from_file(&file, &db, "/", &BTreeMap::new()).unwrap();
             let ifo = db.ifo("127.0.0.1:9".parse().unwrap(), Some("eric")).await.unwrap();
             let mut ifo = (*ifo).clone();
             ifo.user_info.as_mut().unwrap().groups =
@@ -711,5 +715,177 @@ mod review {
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(unix)]
+mod user_db {
+    use super::super::auth::{UserDb, UserInfo};
+    use crate::os::Mapper;
+    use anyhow::Result;
+    use arcstr::ArcStr;
+    use parking_lot::Mutex;
+    use std::{process::Command, sync::Arc, time::Duration};
+    use tempfile::TempDir;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+        task,
+        time::{self, Instant},
+    };
+
+    #[derive(Default)]
+    struct Said {
+        asked: Vec<String>,
+        group: &'static str,
+        delay: Duration,
+        broken: bool,
+    }
+
+    /// An id map that puts everyone in the group it is told to, and never answers for
+    /// `stuck`.
+    struct IdMap {
+        dir: TempDir,
+        said: Arc<Mutex<Said>>,
+    }
+
+    impl IdMap {
+        fn new(group: &'static str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("sock")).unwrap();
+            let said = Arc::new(Mutex::new(Said { group, ..Said::default() }));
+            let t = IdMap { dir, said: said.clone() };
+            task::spawn(async move {
+                while let Ok((con, _)) = listener.accept().await {
+                    let said = said.clone();
+                    task::spawn(async move {
+                        let mut con = BufReader::new(con);
+                        let mut user = String::new();
+                        con.read_line(&mut user).await.unwrap();
+                        let user = user.trim();
+                        let (group, delay, broken) = {
+                            let mut said = said.lock();
+                            said.asked.push(user.into());
+                            (said.group, said.delay, said.broken)
+                        };
+                        if user == "stuck" {
+                            std::future::pending::<()>().await
+                        }
+                        time::sleep(delay).await;
+                        if !broken {
+                            let r = format!("uid=1({user}) gid=2(all) groups=3({group})");
+                            let _ = con.write_all(r.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            t
+        }
+
+        fn db(&self, timeout: i64, ask_timeout: Duration) -> Arc<UserDb> {
+            let sock = ArcStr::from(self.dir.path().join("sock").to_str().unwrap());
+            let timeout = chrono::Duration::seconds(timeout);
+            Arc::new(UserDb::new(timeout, ask_timeout, Mapper::Socket(sock)))
+        }
+    }
+
+    async fn ask(db: &UserDb, user: &str) -> Result<Arc<UserInfo>> {
+        db.ifo("127.0.0.1:9".parse().unwrap(), Some(user)).await
+    }
+
+    fn group(ifo: &UserInfo) -> &str {
+        &ifo.user_info.as_ref().unwrap().groups[0]
+    }
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_is_asked_about_once_however_many_connect() {
+        let map = IdMap::new("staff");
+        map.said.lock().delay = Duration::from_millis(300);
+        let db = map.db(60, LONG);
+        let asking = (0..50).map(|_| {
+            let db = db.clone();
+            task::spawn(async move { ask(&db, "eric").await.map(|_| ()) })
+        });
+        for r in futures::future::join_all(asking).await {
+            r.unwrap().unwrap()
+        }
+        assert_eq!(map.said.lock().asked, ["eric"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_the_map_does_not_answer_for_holds_up_nobody_else() {
+        let map = IdMap::new("staff");
+        let db = map.db(60, Duration::from_secs(2));
+        let stuck = task::spawn({
+            let db = db.clone();
+            async move { ask(&db, "stuck").await.map(|_| ()) }
+        });
+        while map.said.lock().asked.is_empty() {
+            time::sleep(Duration::from_millis(10)).await
+        }
+        let start = Instant::now();
+        ask(&db, "eric").await.unwrap();
+        assert!(!stuck.is_finished(), "eric waited {:?}", start.elapsed());
+        let r = time::timeout(LONG, stuck).await.expect("still waiting").unwrap();
+        assert!(r.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_from_before_a_flush_is_not_used() {
+        let map = IdMap::new("staff");
+        map.said.lock().delay = Duration::from_millis(500);
+        let db = map.db(60, LONG);
+        let asking = task::spawn({
+            let db = db.clone();
+            async move { ask(&db, "eric").await }
+        });
+        while map.said.lock().asked.is_empty() {
+            time::sleep(Duration::from_millis(10)).await
+        }
+        map.said.lock().group = "revoked";
+        db.flush();
+        assert_eq!(group(&asking.await.unwrap().unwrap()), "revoked");
+        assert_eq!(group(&ask(&db, "eric").await.unwrap()), "revoked");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_answer_is_not_used_when_the_map_is_down() {
+        let map = IdMap::new("staff");
+        let db = map.db(0, LONG);
+        ask(&db, "eric").await.unwrap();
+        map.said.lock().broken = true;
+        assert!(ask(&db, "eric").await.is_err());
+        map.said.lock().broken = false;
+        ask(&db, "eric").await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_takes_too_long_is_stopped() {
+        let secs = format!("1000.{}", std::process::id());
+        let running = || {
+            let r = Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output();
+            r.unwrap().status.success()
+        };
+        let timeout = chrono::Duration::seconds(60);
+        let sleep = Mapper::Command(arcstr::literal!("sleep"));
+        let db = Arc::new(UserDb::new(timeout, Duration::from_secs(2), sleep));
+        let asking = task::spawn({
+            let (db, secs) = (db.clone(), secs.clone());
+            async move { ask(&db, &secs).await.map(|_| ()) }
+        });
+        while !running() {
+            assert!(!asking.is_finished());
+            time::sleep(Duration::from_millis(20)).await
+        }
+        assert!(asking.await.unwrap().is_err());
+        time::timeout(LONG, async {
+            while running() {
+                time::sleep(Duration::from_millis(20)).await
+            }
+        })
+        .await
+        .expect("the command is still running");
     }
 }

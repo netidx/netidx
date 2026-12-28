@@ -1,5 +1,6 @@
+use super::parse_id_output;
 use crate::resolver_server::config::{Config, IdMap, MemberServer};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
 use std::{
     ffi::c_void,
@@ -241,8 +242,8 @@ impl Mapper {
 
     pub(crate) async fn groups(&self, user: &str) -> Result<(ArcStr, Vec<ArcStr>)> {
         let parse = |s: &str| {
-            let mut primary = Mapper::parse_output(s, "gid=")?;
-            let groups = Mapper::parse_output(s, "groups=")?;
+            let mut primary = parse_id_output(s, "gid=")?;
+            let groups = parse_id_output(s, "groups=")?;
             let primary = if primary.is_empty() {
                 bail!("missing primary group")
             } else {
@@ -253,7 +254,8 @@ impl Mapper {
         match &self {
             Mapper::DoNotMap => Ok((user.into(), vec![])),
             Mapper::Command(cmd) => {
-                let out = Command::new(&**cmd).arg(user).output().await?;
+                let out =
+                    Command::new(&**cmd).arg(user).kill_on_drop(true).output().await?;
                 parse(String::from_utf8_lossy(&out.stdout).as_ref())
             }
             Mapper::Native => {
@@ -264,30 +266,6 @@ impl Mapper {
                 // (harmless) extra entity so the non-empty-primary contract
                 // holds.
                 Ok((ArcStr::from(user), groups))
-            }
-        }
-    }
-
-    fn parse_output(out: &str, key: &str) -> Result<Vec<ArcStr>> {
-        let mut groups = Vec::new();
-        match out.find(key) {
-            None => Ok(Vec::new()),
-            Some(i) => {
-                let mut s = &out[i..];
-                while let Some(i_op) = s.find('(') {
-                    match s.find(')') {
-                        None => {
-                            return Err(anyhow!(
-                                "invalid id command output, expected ')'"
-                            ));
-                        }
-                        Some(i_cp) => {
-                            groups.push(ArcStr::from(&s[i_op + 1..i_cp]));
-                            s = &s[i_cp + 1..];
-                        }
-                    }
-                }
-                Ok(groups)
             }
         }
     }
@@ -314,15 +292,13 @@ pub(crate) mod local_auth {
         collections::hash_map::Entry,
         ffi::c_void,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::Arc,
         time::{Duration, Instant},
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+        sync::Semaphore,
         task::spawn,
         time::{sleep, timeout},
     };
@@ -334,6 +310,8 @@ pub(crate) mod local_auth {
             Threading::{GetCurrentThread, OpenThreadToken},
         },
     };
+
+    const MAX_OPEN: usize = 32;
 
     /// Identify the pipe's connecting client as `DOMAIN\username`. Fully
     /// synchronous: the impersonation is reverted (via [`RevertGuard`])
@@ -404,7 +382,7 @@ pub(crate) mod local_auth {
             issued: Arc<Mutex<AHashMap<u128, Instant>>>,
             stop: oneshot::Receiver<()>,
         ) {
-            let open = Arc::new(AtomicUsize::new(0));
+            let open = Arc::new(Semaphore::new(MAX_OPEN));
             let mut stop = stop.fuse();
             let mut gc = timer_grid::interval(Duration::from_secs(60));
             loop {
@@ -434,13 +412,12 @@ pub(crate) mod local_auth {
                                 }
                             };
                             let client = std::mem::replace(&mut server, next);
-                            if open.load(Ordering::Relaxed) >= 32 {
+                            let Ok(slot) = Arc::clone(&open).try_acquire_owned() else {
                                 continue;
-                            }
-                            open.fetch_add(1, Ordering::Relaxed);
+                            };
                             let issued = issued.clone();
-                            let open = Arc::clone(&open);
                             spawn(async move {
+                                let _slot = slot;
                                 match timeout(
                                     Duration::from_secs(10),
                                     Self::process_request(client, secret, issued),
@@ -451,7 +428,6 @@ pub(crate) mod local_auth {
                                     Err(_) => warn!("local auth: request timed out"),
                                     Ok(Err(e)) => warn!("local auth: process request: {e}"),
                                 }
-                                open.fetch_sub(1, Ordering::Relaxed);
                             });
                         }
                     },

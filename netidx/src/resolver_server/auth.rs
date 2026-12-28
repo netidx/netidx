@@ -5,18 +5,25 @@ use crate::{
     protocol::{glob::Scope, resolver::Referral},
 };
 use ahash::AHashMap;
-use anyhow::{Error, Result, anyhow};
+use anyhow::{Context, Error, Result, anyhow};
 use arcstr::ArcStr;
 use chrono::prelude::*;
+use compact_str::format_compact;
 use netidx_netproto::resolver;
 use nohash::IntMap;
+use parking_lot::Mutex;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, Bound, HashMap},
     convert::TryFrom,
     iter,
     net::SocketAddr,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Semaphore},
+    time,
 };
 
 bitflags! {
@@ -110,41 +117,19 @@ pub(crate) static ANONYMOUS: LazyLock<Arc<UserInfo>> = LazyLock::new(|| {
     })
 });
 
-pub(crate) struct UserDb {
+/// How many users the mapper is asked about at once.
+const MAX_ASKING: usize = 32;
+
+struct Cache {
     next: u32,
-    timeout: chrono::Duration,
-    mapper: Mapper,
     names: IntMap<Entity, ArcStr>,
     entities: AHashMap<ArcStr, Entity>,
     users: AHashMap<ArcStr, Arc<UserInfo>>,
+    flushes: u64,
+    asking: AHashMap<ArcStr, Weak<AsyncMutex<()>>>,
 }
 
-impl UserDb {
-    pub(crate) fn new(timeout: chrono::Duration, mapper: Mapper) -> UserDb {
-        UserDb {
-            next: 1,
-            timeout,
-            mapper,
-            names: HashMap::default(),
-            entities: AHashMap::default(),
-            users: AHashMap::default(),
-        }
-    }
-
-    /// Forget every cached group lookup, so the next query for each identity
-    /// asks the mapper again.
-    ///
-    /// Only the lookups. `names`/`entities` are the interning tables, and the
-    /// compiled [`PMap`] refers to entities by the `Entity` handed out from
-    /// them — clearing those would not expire a cache, it would silently
-    /// repoint every permission entry in the running server.
-    // Portable; it is the *caller* that is unix-only, because the id-map
-    // daemon that asks for a flush speaks over a unix socket.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn flush(&mut self) {
-        self.users.clear();
-    }
-
+impl Cache {
     fn entity(&mut self, name: &str) -> Entity {
         match self.entities.get(name) {
             Some(e) => *e,
@@ -159,48 +144,139 @@ impl UserDb {
         }
     }
 
-    // CR claude for claude: [bug/high] The mapper is awaited under the write lock that
-    // every shard reads, with no timeout, so a slow id-map holds up everybody and a hung
-    // one would stop the resolver. Test:
-    // a_slow_id_map_holds_up_only_the_one_it_is_asked_for. Fix: ask without the lock,
-    // with a timeout, then store the answer. It must still refuse on failure (see the
-    // revert 77ccf891). In 0.32.0. (rv-server-16)
-    pub(crate) async fn ifo(
+    fn user(&self, user: &str, timeout: chrono::Duration) -> Option<Arc<UserInfo>> {
+        let ifo = self.users.get(user)?;
+        // CR claude for claude: [risk/low] Wall clock time, so setting the clock
+        // back keeps old groups for that much longer. Read, not tested. Fix: use
+        // Instant for the age. (rv-server-31)
+        (Utc::now() - ifo.timestamp < timeout).then(|| ifo.clone())
+    }
+
+    fn insert_user(
         &mut self,
+        resolver: SocketAddr,
+        user: &str,
+        primary_group_s: ArcStr,
+        groups_s: Vec<ArcStr>,
+    ) -> Arc<UserInfo> {
+        let primary_group = self.entity(&primary_group_s);
+        let groups = groups_s.iter().map(|b| self.entity(b)).collect::<Vec<_>>();
+        let id = self.entity(user);
+        let ifo = Arc::new(UserInfo {
+            timestamp: Utc::now(),
+            id,
+            primary_group,
+            groups,
+            user_info: Some(resolver::UserInfo {
+                name: ArcStr::from(user),
+                primary_group: primary_group_s,
+                groups: groups_s.into(),
+                resolver,
+                token: bytes::Bytes::new(),
+            }),
+        });
+        self.users.insert(self.names[&id].clone(), ifo.clone());
+        ifo
+    }
+
+    /// Held by whoever is asking the mapper about `user`.
+    fn asking(&mut self, user: &str) -> Arc<AsyncMutex<()>> {
+        self.asking.retain(|_, a| a.strong_count() > 0);
+        if let Some(a) = self.asking.get(user).and_then(Weak::upgrade) {
+            return a;
+        }
+        let a = Arc::new(AsyncMutex::new(()));
+        self.asking.insert(ArcStr::from(user), Arc::downgrade(&a));
+        a
+    }
+}
+
+pub(crate) struct UserDb {
+    timeout: chrono::Duration,
+    ask_timeout: Duration,
+    mapper: Mapper,
+    slots: Semaphore,
+    cache: Mutex<Cache>,
+}
+
+impl UserDb {
+    /// An answer from `mapper` is used for `timeout`, and a user it takes longer than
+    /// `ask_timeout` to answer for is refused.
+    pub(crate) fn new(
+        timeout: chrono::Duration,
+        ask_timeout: Duration,
+        mapper: Mapper,
+    ) -> UserDb {
+        UserDb {
+            timeout,
+            ask_timeout,
+            mapper,
+            slots: Semaphore::new(MAX_ASKING),
+            cache: Mutex::new(Cache {
+                next: 1,
+                names: HashMap::default(),
+                entities: AHashMap::default(),
+                users: AHashMap::default(),
+                flushes: 0,
+                asking: AHashMap::default(),
+            }),
+        }
+    }
+
+    /// Forget every cached group lookup, so the next query for each identity
+    /// asks the mapper again.
+    ///
+    /// Only the lookups. `names`/`entities` are the interning tables, and the
+    /// compiled [`PMap`] refers to entities by the `Entity` handed out from
+    /// them — clearing those would not expire a cache, it would silently
+    /// repoint every permission entry in the running server.
+    // Portable; it is the *caller* that is unix-only, because the id-map
+    // daemon that asks for a flush speaks over a unix socket.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn flush(&self) {
+        let mut cache = self.cache.lock();
+        cache.users.clear();
+        cache.flushes += 1;
+    }
+
+    fn entity(&self, name: &str) -> Entity {
+        self.cache.lock().entity(name)
+    }
+
+    /// Who `user` is and which groups they are in. It is an error if the mapper can't
+    /// say: an old answer is never used in its place.
+    pub(crate) async fn ifo(
+        &self,
         resolver: SocketAddr,
         user: Option<&str>,
     ) -> Result<Arc<UserInfo>> {
-        let now = Utc::now();
-        match user {
-            None => Ok(ANONYMOUS.clone()),
-            Some(user) => match self.users.get(user) {
-                // CR claude for claude: [risk/low] Wall clock time, so setting the clock
-                // back keeps old groups for that much longer. Read, not tested. Fix: use
-                // Instant for the age. (rv-server-31)
-                Some(user) if now - user.timestamp < self.timeout => Ok(user.clone()),
-                Some(_) | None => {
-                    let (primary_group_s, groups_s) = self.mapper.groups(user).await?;
-                    let primary_group = self.entity(&primary_group_s);
-                    let groups =
-                        groups_s.iter().map(|b| self.entity(b)).collect::<Vec<_>>();
-                    let id = self.entity(user);
-                    let ifo = Arc::new(UserInfo {
-                        timestamp: Utc::now(),
-                        id,
-                        primary_group,
-                        groups,
-                        user_info: Some(resolver::UserInfo {
-                            name: ArcStr::from(user),
-                            primary_group: primary_group_s,
-                            groups: groups_s.into(),
-                            resolver,
-                            token: bytes::Bytes::new(),
-                        }),
-                    });
-                    self.users.insert(self.names[&id].clone(), ifo.clone());
-                    Ok(ifo)
+        let Some(user) = user else { return Ok(ANONYMOUS.clone()) };
+        if let Some(ifo) = self.cache.lock().user(user, self.timeout) {
+            return Ok(ifo);
+        }
+        time::timeout(self.ask_timeout, self.ask(resolver, user)).await.with_context(
+            || format_compact!("the id map took too long to answer for {user:?}"),
+        )?
+    }
+
+    async fn ask(&self, resolver: SocketAddr, user: &str) -> Result<Arc<UserInfo>> {
+        let asking = self.cache.lock().asking(user);
+        let _asking = asking.lock().await;
+        let _slot = self.slots.acquire().await?;
+        loop {
+            let flushes = {
+                let cache = self.cache.lock();
+                if let Some(ifo) = cache.user(user, self.timeout) {
+                    return Ok(ifo);
                 }
-            },
+                cache.flushes
+            };
+            let (primary_group, groups) = self.mapper.groups(user).await?;
+            let mut cache = self.cache.lock();
+            // an answer from before a flush may be what the flush was for
+            if cache.flushes == flushes {
+                return Ok(cache.insert_user(resolver, user, primary_group, groups));
+            }
         }
     }
 }
@@ -234,7 +310,7 @@ pub(super) struct PMap {
 impl PMap {
     pub(super) fn from_file(
         file: &config::PMap,
-        db: &mut UserDb,
+        db: &UserDb,
         root: &str,
         children: &BTreeMap<Path, Referral>,
     ) -> Result<Self> {
