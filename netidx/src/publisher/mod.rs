@@ -1995,6 +1995,8 @@ impl Publisher {
     /// certificate. If the authentication mechanism is Local then
     /// this will be the local user name.
     ///
+    /// The groups are the ones the user had when the client connected.
+    ///
     /// This will always be None if the auth mechanism is Anonymous.
     pub fn user(&self, client: &ClId) -> Option<UserInfo> {
         self.0.lock().clients.get(client).and_then(|c| c.user.clone())

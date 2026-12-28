@@ -44,8 +44,10 @@
 
 - Fixed: a user could change the name and groups that `Publisher::user` and extended
   authorization see for them, for example by cutting the group `not-admin` in two, or by
-  presenting the token for a path that ends in a group's name. Permissions on paths were
-  not affected, and their tokens have not changed. **While only one of a resolver and a
+  presenting the token for a path that ends in a group's name. They could also go on
+  presenting groups that they had been removed from. What the resolver says about a user
+  is now good for 5 minutes, as permissions on paths are. Permissions on paths were not
+  affected, and their tokens have not changed. **While only one of a resolver and a
   publisher is upgraded, the publisher gets no user**, so `Publisher::user` returns
   `None` and an extended authorization that needs a user will refuse.
 

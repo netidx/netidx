@@ -556,11 +556,15 @@ async fn secured() -> Result<(InternalOnly, Publisher, SocketAddr, u128)> {
     Ok((env, pb, resolver, secret))
 }
 
-fn signed(path: &str, resolver: SocketAddr, secret: u128, perms: Permissions) -> To {
-    let timestamp = std::time::SystemTime::now()
+fn now() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap()
-        .as_secs();
+        .as_secs()
+}
+
+fn signed(path: &str, resolver: SocketAddr, secret: u128, perms: Permissions) -> To {
+    let timestamp = now();
     let permissions = perms.bits();
     let token = crate::utils::make_sha3_token([
         &secret.to_be_bytes()[..],
@@ -572,7 +576,7 @@ fn signed(path: &str, resolver: SocketAddr, secret: u128, perms: Permissions) ->
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_user_can_not_reword_its_groups() -> Result<()> {
+async fn a_user_can_not_reword_or_keep_its_groups() -> Result<()> {
     let (_env, pb, resolver, secret) = secured().await?;
     let mut real = UserInfo {
         name: "eve".into(),
@@ -581,7 +585,10 @@ async fn a_user_can_not_reword_its_groups() -> Result<()> {
         resolver,
         token: Bytes::new(),
     };
-    real.token = real.sign(secret);
+    let now = now();
+    real.sign(secret, now);
+    let mut old = real.clone();
+    old.sign(secret, now - 310);
     let forged =
         UserInfo { groups: smallvec!["not-".into(), "admin".into()], ..real.clone() };
     let root = UserInfo {
@@ -590,8 +597,11 @@ async fn a_user_can_not_reword_its_groups() -> Result<()> {
         groups: smallvec!["users".into(), "not-admin".into()],
         ..real.clone()
     };
-    for (info, ok) in [(real, true), (forged, false), (root, false)] {
-        let _con = raw(&pb, Hello::Local(Some(info))).await?;
+    for (info, ok) in [(real, true), (old, false), (forged, false), (root, false)] {
+        let mut con = raw(&pb, Hello::Local(Some(info))).await?;
+        // the publisher answers the hello before it looks at the user
+        con.send_one(&signed("/none", resolver, secret, Permissions::SUBSCRIBE)).await?;
+        assert!(matches!(next(&mut con).await?, F::NoSuchValue(_)));
         let user = {
             let t = pb.0.lock();
             t.clients.iter().max_by_key(|(c, _)| **c).and_then(|(_, c)| c.user.clone())

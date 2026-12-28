@@ -564,13 +564,13 @@ impl Store {
 
     fn record_publisher(
         &self,
-        sec: Option<(&SecCtxDataReadGuard, &UserInfo)>,
+        sec: Option<(&SecCtxDataReadGuard, &UserInfo, u64)>,
         publishers: &mut IntMap<PublisherId, Publisher>,
         id: &PublisherId,
     ) {
         publishers.entry(*id).or_insert_with(|| {
             let mut pb = (*self.publishers_by_id[id]).clone();
-            if let Some((sec, uifo)) = sec {
+            if let Some((sec, uifo, now)) = sec {
                 let secret = match sec {
                     SecCtxDataReadGuard::Anonymous => None,
                     SecCtxDataReadGuard::Local(sec) => sec.secret(id),
@@ -579,7 +579,7 @@ impl Store {
                 };
                 let user_info = uifo.user_info.clone();
                 if let (Some(secret), Some(mut user_info)) = (secret, user_info) {
-                    user_info.token = user_info.sign(secret);
+                    user_info.sign(secret, now);
                     pb.user_info = Some(user_info);
                 }
             }
@@ -589,7 +589,7 @@ impl Store {
 
     fn resolve_default(
         &self,
-        sec: Option<(&SecCtxDataReadGuard, &UserInfo)>,
+        sec: Option<(&SecCtxDataReadGuard, &UserInfo, u64)>,
         publishers: &mut IntMap<PublisherId, Publisher>,
         path: &Path,
     ) -> (u32, GPooled<Vec<PublisherRef>>) {
@@ -681,7 +681,8 @@ impl Store {
                 },
             }
         };
-        let (flags, mut pubs) = self.resolve_default(Some((sec, uifo)), publishers, path);
+        let (flags, mut pubs) =
+            self.resolve_default(Some((sec, uifo, now)), publishers, path);
         for i in 0..pubs.len() {
             pubs[i] = sign(pubs[i].id);
         }
@@ -690,7 +691,7 @@ impl Store {
             Some(ids) => {
                 if pubs.len() == 0 {
                     pubs.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(Some((sec, uifo)), publishers, id);
+                        self.record_publisher(Some((sec, uifo, now)), publishers, id);
                         sign(*id)
                     }));
                     self.get_flags(&*path)
@@ -698,7 +699,7 @@ impl Store {
                     let mut by_id = BY_ID_POOL.take();
                     by_id.extend(pubs.drain(..).map(|r| (r.id, r)));
                     by_id.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(Some((sec, uifo)), publishers, id);
+                        self.record_publisher(Some((sec, uifo, now)), publishers, id);
                         (*id, sign(*id))
                     }));
                     pubs.extend(by_id.drain().map(|(_, r)| r));

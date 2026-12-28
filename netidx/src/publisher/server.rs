@@ -35,7 +35,7 @@ use log::{debug, info};
 use nohash::IntMap;
 use parking_lot::RwLock;
 use poolshark::global::GPooled;
-use protocol::resolver::{AuthChallenge, HashMethod, UserInfo};
+use protocol::resolver::{AuthChallenge, HashMethod, TOKEN_MAX_AGE, UserInfo};
 use std::{
     boxed::Box,
     collections::{BTreeSet, Bound, HashMap, HashSet, hash_map::Entry},
@@ -314,7 +314,7 @@ fn check_token(
         u64::saturating_sub(now, timestamp),
         u64::saturating_sub(timestamp, now),
     );
-    let valid = age <= 300
+    let valid = age <= TOKEN_MAX_AGE
         && permissions.contains(Permissions::SUBSCRIBE)
         && &*token == &expected;
     Ok((valid, permissions))
@@ -405,14 +405,11 @@ impl ClientCtx {
     fn set_user(&mut self, ifo: Option<UserInfo>) {
         if let Some(ifo) = ifo {
             if let Some(secret) = self.secrets.read().get(&ifo.resolver).copied() {
-                // CR claude for eric: [bug/medium] Nothing here says when the resolver gave
-                // out these names, so a user who kept the token from before they were
-                // removed from a group can go on showing it to Publisher::user() and
-                // extended authorization until the publisher's secret changes. A path token
-                // is good for 5 minutes. Read, not tested. Fix: a time in UserInfo, signed
-                // and checked as check_token does. It changes the token again, so it is best
-                // done in the same release as UserInfo::sign. In 0.32.0. (rv-pub-22)
-                if ifo.token == ifo.sign(secret) {
+                let now = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if ifo.is_signed(secret, now) {
                     if let Some(pb) = self.publisher.upgrade() {
                         let mut t = pb.0.lock();
                         if let Some(ci) = t.clients.get_mut(&self.client) {
@@ -949,9 +946,12 @@ mod test {
 
     #[test]
     fn the_token_for_a_user_is_known() {
-        let known = "78005e96c192494e6d94eb6ac1c57fae697e291710a73793b92292a4863fb93e\
-         82712a6dc742439594ce90c3444b18188843a0c26ca878cde28cac66ebb2acbc";
-        assert_eq!(hex(&user(&["eve", "users", "not-admin"]).sign(SECRET)), known);
+        let mut eve = user(&["eve", "users", "not-admin"]);
+        eve.sign(SECRET, 1766900000);
+        let known = "000000006950c120\
+                     788144c6ba24ad0d7935595a2ee85553fc8c4e501a767cb9be97822e1e67b07a\
+                     848edbddd9a7619f0e412ccf14848e24f7100b2a688ec1b9db93103aa3fa1511";
+        assert_eq!(hex(&eve.token), known);
     }
 
     proptest! {
@@ -997,26 +997,59 @@ mod test {
         ) {
             let grant = Grant { secret: 1, timestamp, permissions, path: Path::from(path) };
             let signed = String::from_utf8(grant.signed()).unwrap();
+            let time = timestamp.to_be_bytes();
             let mut at: Vec<usize> =
                 cuts.iter().map(|c| c.index(signed.len() + 1)).chain([0, signed.len()]).collect();
             at.sort();
             let names: Vec<&str> = at.windows(2).map(|w| &signed[w[0]..w[1]]).collect();
-            let token = user(&names).sign(1);
-            prop_assert_ne!(&token, &grant.token());
-            prop_assert!(!check_token(
-                token, timestamp, 1, timestamp, permissions, &grant.path
-            ).unwrap().0);
+            for names in [&names[..], &[&signed[8..], ""], &[&signed[..], ""]] {
+                let mut user = user(names);
+                user.sign(1, timestamp);
+                for token in [user.token.clone(), user.token.slice(8..)] {
+                    prop_assert!(!check_token(
+                        token, timestamp, 1, timestamp, permissions, &grant.path
+                    ).unwrap().0);
+                }
+                for token in [grant.token(), [&time[..], &grant.token()].concat().into()] {
+                    user.token = token;
+                    prop_assert!(!user.is_signed(1, timestamp));
+                }
+            }
         }
 
         #[test]
-        fn a_user_token_is_good_only_for_the_same_names(
+        fn a_user_token_is_good_only_for_the_same_names_for_5_minutes(
             a in vec("[ab]{0,2}", 2..5),
             b in vec("[ab]{0,2}", 2..5),
+            same in any::<bool>(),
+            secret in 0u128..2,
+            time in prop_oneof![NOW - 302..NOW - 298, NOW..NOW + 3, NOW + 298..NOW + 303],
         ) {
-            let sign = |names: &[String]| {
-                user(&names.iter().map(|n| n.as_str()).collect::<Vec<_>>()).sign(1)
-            };
-            prop_assert_eq!(sign(&a) == sign(&b), a == b);
+            let b = if same { a.clone() } else { b };
+            let user = |n: &[String]| user(&n.iter().map(|n| n.as_str()).collect::<Vec<_>>());
+            let (mut a_info, mut b_info) = (user(&a), user(&b));
+            a_info.sign(1, time);
+            b_info.token = a_info.token;
+            let ok = a == b && secret == 1 && time.abs_diff(NOW) <= 300;
+            prop_assert_eq!(b_info.is_signed(secret, NOW), ok);
+        }
+
+        /// The time is in the token, but it can't be changed there.
+        #[test]
+        fn a_changed_user_token_is_refused(
+            at in any::<Index>(),
+            bit in 0u32..8,
+            len in 0usize..72
+        ) {
+            let mut eve = user(&["eve", "users", "not-admin"]);
+            eve.sign(1, NOW);
+            let mut token = eve.token.to_vec();
+            let at = at.index(token.len());
+            token[at] ^= 1 << bit;
+            eve.token.truncate(len);
+            prop_assert!(!eve.is_signed(1, NOW));
+            eve.token = token.into();
+            prop_assert!(!eve.is_signed(1, NOW));
         }
     }
 }

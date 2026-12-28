@@ -247,16 +247,32 @@ pub struct UserInfo {
     pub token: Bytes,
 }
 
+/// For how many seconds a publisher takes a token from the resolver
+pub const TOKEN_MAX_AGE: u64 = 300;
+
 impl UserInfo {
-    /// The token that vouches for these names to the publisher `secret` is shared with.
-    ///
-    /// No string holds the byte 0xff, so no other names have the same token, and nor does
+    /// Vouch for these names, as they are at `now`, to the publisher that `secret` is
+    /// shared with.
+    pub fn sign(&mut self, secret: u128, now: u64) {
+        let now = now.to_be_bytes();
+        self.token = [&now[..], &self.hash_names(secret, &now)].concat().into();
+    }
+
+    /// Whether these names were [signed](Self::sign) with `secret` close enough to `now`.
+    pub fn is_signed(&self, secret: u128, now: u64) -> bool {
+        self.token.split_first_chunk().is_some_and(|(time, hash)| {
+            now.abs_diff(u64::from_be_bytes(*time)) <= TOKEN_MAX_AGE
+                && *hash == self.hash_names(secret, time)
+        })
+    }
+
+    /// No string holds the byte 0xff, so no other names have the same hash, and nor does
     /// a path, whose token has a timestamp in place of the label.
-    pub fn sign(&self, secret: u128) -> Bytes {
+    fn hash_names(&self, secret: u128, time: &[u8; 8]) -> Bytes {
         let secret = secret.to_be_bytes();
         let names = [&self.name, &self.primary_group].into_iter().chain(&self.groups);
         make_sha3_token(
-            [&secret[..], b"\xffuser info\xff"]
+            [&secret[..], b"\xffuser info\xff", time]
                 .into_iter()
                 .chain(names.flat_map(|n| [n.as_bytes(), b"\xff"])),
         )
