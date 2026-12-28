@@ -432,6 +432,23 @@ mod review {
         assert_eq!(matching(&store, &["/a/*/x/**"]), vec![p("/a/b/x/1")]);
     }
 
+    #[test]
+    fn a_glob_lists_names_with_separators_in_them() {
+        let mut store = Store::new(None, BTreeMap::new());
+        let pb = publisher(1);
+        let (host, ad) = (r"/users/root\/srv@R", r"/users/AD\\eric");
+        let paths = [host, ad].map(|user| p(&format!("{user}/x")));
+        for path in &paths {
+            store.publish(path.clone(), &pb, false, None)
+        }
+        let [host, ad] = [host, ad].map(|user| matching(&store, &[&format!("{user}/*")]));
+        assert_eq!((host, ad), (vec![paths[0].clone()], vec![paths[1].clone()]));
+        let mut all = paths.to_vec();
+        all.sort();
+        assert_eq!(matching(&store, &["/users/*/x"]), all);
+        assert_eq!(matching(&store, &["/users/*"]), vec![]);
+    }
+
     /// `check_changed` promises that `false` means nothing changed.
     #[test]
     fn a_change_number_is_not_used_again() {
