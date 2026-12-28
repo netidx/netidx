@@ -74,19 +74,20 @@ fn field(s: &str) -> Option<(&str, &str)> {
     })
 }
 
-// CR gemini for claude: [bug/low] names does not require at least one ASCII digit for
-// each entry (including after `,`) or trailing whitespace/EOF at the end of a field, so
-// malformed id-map output like `groups=1(a),foo=bar`, `groups=1(a),`, or
-// `uid=1gid=2(a)` is accepted instead of refused. Cannot be triggered from inside a
-// parenthesized name, since end_of_name enforces is_entry and leading whitespace. Fix:
-// bail if an entry has no leading digits, and bail on exit if `s` is neither empty nor
-// starting with whitespace. (rv-chan-28)
 /// The names in the list that `s` starts with, such as `100(users),9999,101(staff)`, and
 /// what follows it.
 fn names(mut s: &str) -> Result<(Vec<ArcStr>, &str)> {
     let mut names = Vec::new();
+    let at_end = |s: &str| s.chars().next().is_none_or(char::is_whitespace);
+    if at_end(s) {
+        return Ok((names, s));
+    }
     loop {
+        let id = s;
         s = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        if s.len() == id.len() {
+            bail!("invalid id command output, expected an id at {id:?}")
+        }
         if let Some(name) = s.strip_prefix('(') {
             let end = end_of_name(name)
                 .ok_or_else(|| anyhow!("invalid id command output, expected ')'"))?;
@@ -95,7 +96,8 @@ fn names(mut s: &str) -> Result<(Vec<ArcStr>, &str)> {
         }
         match s.strip_prefix(',') {
             Some(next) => s = next,
-            None => return Ok((names, s)),
+            None if at_end(s) => return Ok((names, s)),
+            None => bail!("invalid id command output, unexpected {s:?}"),
         }
     }
 }
@@ -200,6 +202,17 @@ pub(crate) use crate::os::windows::Mapper;
 mod test {
     use super::IdOutput;
     use proptest::{collection::vec, prelude::*, sample::select};
+
+    #[test]
+    fn a_malformed_list_is_refused() {
+        for groups in ["1(a),foo=bar", "1(a),", "(a)", "a", "1(a)b", ",1(a)"] {
+            let out = format!("uid=1(e) gid=2(all) groups={groups}");
+            assert!(IdOutput::parse(&out).is_err(), "{out}");
+        }
+        assert!(IdOutput::parse("uid=1gid=2(a)").is_err());
+        let none = IdOutput::parse("uid=1(e) gid=2(all) groups=").unwrap();
+        assert!(none.groups.is_empty());
+    }
 
     #[test]
     fn names_in_id_output() {

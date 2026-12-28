@@ -26,7 +26,7 @@ use nohash::IntSet;
 use parking_lot::Mutex as SyncMutex;
 use poolshark::global::{GPooled, Pool};
 use rand::{RngExt, rng};
-use secctx::{K5SecData, LocalSecData, SecCtx, TlsSecData, user_info};
+use secctx::{K5SecData, Krb5Ctx, LocalCtx, LocalSecData, SecCtx, TlsCtx, TlsSecData};
 use shard_store::Store;
 use std::{
     collections::{BTreeSet, hash_map::Entry},
@@ -42,7 +42,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex, RwLock},
+    sync::Mutex,
     task,
     time::{self, Instant},
 };
@@ -375,21 +375,11 @@ async fn client_loop_write(
                 Ok(()) => {
                     trace!("{:?} received a batch {batch:?}", connection_id);
                     act = true;
-                    // CR gemini for claude: [risk/low] A lone ToWrite::Heartbeat sets
-                    // `act = true` and skips `ctx.secctx.current`, so a writer that
-                    // keeps one connection open with heartbeats keeps its published
-                    // paths alive even after its account is removed from the id map
-                    // (netidx's WriteClient disconnects on linger_interval and re-checks
-                    // on AuthWrite::Reuse, so only a continuously connected writer is
-                    // affected; see also (rv-server-28)). Fix: refresh `uifo` via
-                    // `ctx.secctx.current` before the heartbeat early-continue (or
-                    // disconnect on error before setting `act = true`). (rv-server-39)
-                    if batch.len() == 1 && batch[0] == ToWrite::Heartbeat {
-                        trace!("{:?} batch is just a heartbeat", connection_id);
-                        continue 'main
-                    }
                     uifo = match ctx.secctx.current(ctx.id, &uifo).await {
-                        Ok(uifo) => uifo,
+                        Ok(uifo) => {
+                            ctx.secctx.set_user(&publisher.id, &uifo).await;
+                            uifo
+                        }
                         Err(e) => {
                             error!(
                                 "disconnecting publisher {}, could not authorize it: {e:#}",
@@ -401,6 +391,11 @@ async fn client_loop_write(
                             continue 'main;
                         }
                     };
+                    if batch.len() == 1 && batch[0] == ToWrite::Heartbeat {
+                        trace!("{:?} batch is just a heartbeat", connection_id);
+                        batch.clear();
+                        continue 'main
+                    }
                     let c = match con.as_mut() {
                         Some(c) => c,
                         None => unreachable!("bug, con is none and we received a batch"),
@@ -632,7 +627,7 @@ async fn write_client_anonymous_auth(
 async fn write_client_local_auth(
     ctx: &Arc<Ctx>,
     mut con: TcpStream,
-    a: &Arc<(secctx::LocalAuth, RwLock<secctx::SecCtxData<secctx::LocalSecData>>)>,
+    a: &LocalCtx,
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
@@ -641,8 +636,8 @@ async fn write_client_local_auth(
     // building it here changes no bytes and lets everything below refuse
     // through the same path
     let mut con = Channel::new::<ServerCtx, TcpStream>(None, con);
-    let cred = a.0.authenticate(&*tok)?;
-    let uifo = user_info(&a.1, ctx.id, Some(&cred.user)).await;
+    let cred = a.auth.authenticate(&*tok)?;
+    let uifo = a.users.ifo(ctx.id, Some(&cred.user)).await;
     let uifo =
         authorized(ctx, &mut con, AuthWrite::Local, hello.write_addr, uifo).await?;
     if let Some(r) = refused {
@@ -656,21 +651,21 @@ async fn write_client_local_auth(
     let (publisher, _, rx_stop) =
         ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
     let d = LocalSecData { user: cred.user, secret };
-    a.1.write().await.insert(publisher.id, d);
+    a.data.write().await.insert(publisher.id, d, uifo.clone());
     Ok((con, uifo, publisher, rx_stop))
 }
 
 async fn write_client_reuse_local(
     ctx: &Arc<Ctx>,
     con: TcpStream,
-    a: &Arc<(secctx::LocalAuth, RwLock<secctx::SecCtxData<secctx::LocalSecData>>)>,
+    a: &LocalCtx,
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
     let wa = &hello.write_addr;
     let id = ctx.clinfos.lock().await.id(wa).ok_or_else(|| anyhow!("missing"))?;
-    let d = a.1.read().await.get(&id).ok_or_else(|| anyhow!("missing"))?.clone();
-    let uifo = user_info(&a.1, ctx.id, Some(&*d.user)).await;
+    let d = a.data.read().await.get(&id).ok_or_else(|| anyhow!("missing"))?.clone();
+    let uifo = a.users.ifo(ctx.id, Some(&*d.user)).await;
     let mut con = Channel::new::<ServerCtx, TcpStream>(None, con);
     challenge_auth(&ctx.cfg, &mut con, d.secret).await?;
     let uifo =
@@ -698,12 +693,13 @@ async fn write_client_reuse_local(
 async fn write_client_krb5_auth(
     ctx: &Arc<Ctx>,
     mut con: TcpStream,
-    a: &Arc<(ArcStr, RwLock<secctx::SecCtxData<secctx::K5SecData>>)>,
+    a: &Krb5Ctx,
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
     info!("hello_write initiating new krb5 context for {:?}", hello.write_addr);
-    let k5ctx = krb5_authentication(ctx.cfg.hello_timeout, Some(&*a.0), &mut con).await?;
+    let k5ctx =
+        krb5_authentication(ctx.cfg.hello_timeout, Some(&*a.auth), &mut con).await?;
     let k5ctx = K5CtxWrap::new(k5ctx);
     let mut con = Channel::new(Some(k5ctx.clone()), con);
     info!("hello_write all traffic now encrypted");
@@ -723,7 +719,7 @@ async fn write_client_krb5_auth(
     let (publisher, _, rx_stop) =
         ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
     let d = K5SecData { ctx: k5ctx, secret };
-    a.1.write().await.insert(publisher.id, d);
+    a.data.write().await.insert(publisher.id, d, uifo.clone());
     Ok((con, uifo, publisher, rx_stop))
 }
 
@@ -732,22 +728,22 @@ async fn write_client_krb5_auth(
 async fn krb5_uifo(
     id: SocketAddr,
     k5ctx: &K5CtxWrap<ServerCtx>,
-    a: &Arc<(ArcStr, RwLock<secctx::SecCtxData<secctx::K5SecData>>)>,
+    a: &Krb5Ctx,
 ) -> Result<Arc<UserInfo>> {
     let client = k5ctx.lock().client().context("getting the krb5 client name")?;
-    user_info(&a.1, id, Some(&client)).await.context("getting user info")
+    a.users.ifo(id, Some(&client)).await.context("getting user info")
 }
 
 async fn write_client_reuse_krb5(
     ctx: &Arc<Ctx>,
     con: TcpStream,
-    a: &Arc<(ArcStr, RwLock<secctx::SecCtxData<secctx::K5SecData>>)>,
+    a: &Krb5Ctx,
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
     let wa = &hello.write_addr;
     let id = ctx.clinfos.lock().await.id(wa).ok_or_else(|| anyhow!("missing"))?;
-    let d = a.1.read().await.get(&id).ok_or_else(|| anyhow!("missing"))?.clone();
+    let d = a.data.read().await.get(&id).ok_or_else(|| anyhow!("missing"))?.clone();
     let uifo = krb5_uifo(ctx.id, &d.ctx, a).await;
     let mut con = Channel::new(Some(d.ctx), con);
     info!("hello_write all traffic now encrypted");
@@ -790,13 +786,14 @@ async fn accept_tls(
 async fn get_tls_uifo(
     id: SocketAddr,
     tls: &TlsStream<TcpStream>,
-    a: &Arc<(tls::CrlWatchingAcceptor, RwLock<secctx::SecCtxData<secctx::TlsSecData>>)>,
+    a: &TlsCtx,
 ) -> Result<Arc<UserInfo>> {
     let (_, server_con) = tls.get_ref();
     match server_con.peer_certificates() {
         Some([cert, ..]) => {
             let names = tls::get_names(&*cert).context("getting tls names")?;
-            user_info(&a.1, id, names.as_ref().map(|names| names.cn.as_str()))
+            a.users
+                .ifo(id, names.as_ref().map(|names| names.cn.as_str()))
                 .await
                 .context("getting user info")
         }
@@ -807,11 +804,11 @@ async fn get_tls_uifo(
 async fn write_client_tls_auth(
     ctx: &Arc<Ctx>,
     con: TcpStream,
-    a: &Arc<(tls::CrlWatchingAcceptor, RwLock<secctx::SecCtxData<secctx::TlsSecData>>)>,
+    a: &TlsCtx,
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
-    let tls = accept_tls(ctx, &a.0, con).await?;
+    let tls = accept_tls(ctx, &a.auth, con).await?;
     // held rather than propagated: the answer needs the channel that the
     // stream is about to become before it can be sent
     let uifo = get_tls_uifo(ctx.id, &tls, a).await;
@@ -830,21 +827,21 @@ async fn write_client_tls_auth(
     let (publisher, _, rx_stop) =
         ctx.clinfos.lock().await.insert(&ctx, &uifo, hello).await?;
     let d = TlsSecData(secret);
-    a.1.write().await.insert(publisher.id, d);
+    a.data.write().await.insert(publisher.id, d, uifo.clone());
     Ok((con, uifo, publisher, rx_stop))
 }
 
 async fn write_client_reuse_tls(
     ctx: &Arc<Ctx>,
     con: TcpStream,
-    a: &Arc<(tls::CrlWatchingAcceptor, RwLock<secctx::SecCtxData<secctx::TlsSecData>>)>,
+    a: &TlsCtx,
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
 ) -> AuthResult {
-    let tls = accept_tls(ctx, &a.0, con).await?;
+    let tls = accept_tls(ctx, &a.auth, con).await?;
     let wa = &hello.write_addr;
     let id = ctx.clinfos.lock().await.id(wa).ok_or_else(|| anyhow!("missing"))?;
-    let d = a.1.read().await.get(&id).ok_or_else(|| anyhow!("missing"))?.clone();
+    let d = a.data.read().await.get(&id).ok_or_else(|| anyhow!("missing"))?.clone();
     let uifo = get_tls_uifo(ctx.id, &tls, a).await;
     let mut con = Channel::new::<ServerCtx, TlsStream<TcpStream>>(None, tls);
     info!("hello_write all traffic now encrypted");
@@ -923,6 +920,7 @@ async fn hello_client_write(
             SecCtx::Anonymous => bail!(NO),
         },
     };
+    ctx.secctx.set_user(&publisher.id, &uifo).await;
     Ok(client_loop_write(ctx, connection_id, con, server_stop, rx_stop, uifo, publisher)
         .await?)
 }
@@ -983,8 +981,8 @@ async fn hello_client_read(
             SecCtx::Local(a) => {
                 let tok: BoundedBytes<TOKEN_MAX> =
                     recv(ctx.cfg.hello_timeout, &mut con).await?;
-                let cred = a.0.authenticate(&*tok)?;
-                let uifo = user_info(&a.1, ctx.id, Some(&cred.user)).await?;
+                let cred = a.auth.authenticate(&*tok)?;
+                let uifo = a.users.ifo(ctx.id, Some(&cred.user)).await?;
                 send(ctx.cfg.hello_timeout, &mut con, &AuthRead::Local).await?;
                 (Channel::new::<ServerCtx, TcpStream>(None, con), uifo)
             }
@@ -993,20 +991,20 @@ async fn hello_client_read(
         AuthRead::Krb5 => match &ctx.secctx {
             SecCtx::Krb5(a) => {
                 let k5ctx =
-                    krb5_authentication(ctx.cfg.hello_timeout, Some(&*a.0), &mut con)
+                    krb5_authentication(ctx.cfg.hello_timeout, Some(&*a.auth), &mut con)
                         .await?;
                 send(ctx.cfg.hello_timeout, &mut con, &AuthRead::Krb5).await?;
                 let k5ctx = K5CtxWrap::new(k5ctx);
                 let con = Channel::new::<ServerCtx, TcpStream>(Some(k5ctx.clone()), con);
                 let client = k5ctx.lock().client()?;
-                let uifo = user_info(&a.1, ctx.id, Some(&client)).await?;
+                let uifo = a.users.ifo(ctx.id, Some(&client)).await?;
                 (con, uifo)
             }
             SecCtx::Anonymous | SecCtx::Local(_) | SecCtx::Tls(_) => bail!(NO),
         },
         AuthRead::Tls => match &ctx.secctx {
             SecCtx::Tls(a) => {
-                let tls = accept_tls(&ctx, &a.0, con).await?;
+                let tls = accept_tls(&ctx, &a.auth, con).await?;
                 let uifo =
                     get_tls_uifo(ctx.id, &tls, a).await.context("getting tls info")?;
                 let mut con = Channel::new::<ServerCtx, TlsStream<TcpStream>>(None, tls);

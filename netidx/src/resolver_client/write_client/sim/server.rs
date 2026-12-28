@@ -299,6 +299,7 @@ impl SimServer {
             return FromWrite::Referral(r);
         }
         if self.is_denied(path, default) {
+            self.remove(write_addr, path, default);
             return FromWrite::Denied;
         }
         let pub_state = self.publishers.get_mut(&write_addr).unwrap();
@@ -329,19 +330,17 @@ impl SimServer {
         if let Some(r) = self.check_referral(path) {
             return FromWrite::Referral(r);
         }
-        let removed = if let Some(pub_state) = self.publishers.get_mut(&write_addr) {
-            if default {
-                pub_state.defaults.remove(path)
-            } else {
-                pub_state.values.remove(path)
-            }
-        } else {
-            false
-        };
+        self.remove(write_addr, path, default);
+        FromWrite::Unpublished
+    }
+
+    fn remove(&mut self, write_addr: SocketAddr, path: &Path, default: bool) {
+        let removed = self.publishers.get_mut(&write_addr).is_some_and(|p| {
+            if default { p.defaults.remove(path) } else { p.values.remove(path) }
+        });
         if removed {
             self.gc_flag(path);
         }
-        FromWrite::Unpublished
     }
 
     pub(super) fn lists(
@@ -391,34 +390,19 @@ impl SimServer {
         if !by.is_empty() {
             return (by, self.flags_of(path), None);
         }
-        // Mirror Store::resolve_default (including rv-server-08 semantics for exact match)
-        let mut best: Option<&Path> = None;
-        for p in self.publishers.values() {
-            if let Some(cand) = p
-                .defaults
-                .range::<str, _>((
-                    std::ops::Bound::Unbounded,
-                    std::ops::Bound::Included(path.as_ref()),
-                ))
-                .next_back()
-            {
-                if best.is_none_or(|b| cand > b) {
-                    best = Some(cand);
-                }
-            }
-        }
-        if let Some(dp) = best
-            && Path::is_parent(dp, path)
-        {
+        for dp in Path::dirnames(path).rev() {
             for (&addr, p) in self.publishers.iter() {
                 if p.defaults.contains(dp) {
                     by.insert(addr);
                 }
             }
-            let all_f = self.flags_of(dp);
-            let def_f = self.default_flags.get(dp).copied().unwrap_or(0);
-            let alt = (dp != path && def_f != all_f).then_some(def_f);
-            return (by, all_f, alt);
+            if !by.is_empty() {
+                let dp = Path::from_str(dp);
+                let all_f = self.flags_of(&dp);
+                let def_f = self.default_flags.get(&dp).copied().unwrap_or(0);
+                let alt = (dp != *path && def_f != all_f).then_some(def_f);
+                return (by, all_f, alt);
+            }
         }
         (by, 0, None)
     }

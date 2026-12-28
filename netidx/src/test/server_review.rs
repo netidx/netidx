@@ -12,7 +12,9 @@ use crate::{
             PublisherPriority, ServerHelloWrite, ToRead, ToWrite,
         },
     },
-    resolver_client::{ChangeTracker, DesiredAuth, ResolverRead, ResolverWrite},
+    resolver_client::{
+        ChangeTracker, DesiredAuth, PublisherKey, ResolverRead, ResolverWrite,
+    },
     resolver_server::{
         Server,
         config::{Config as ServerConfig, ReadGate, file as sfile},
@@ -807,9 +809,15 @@ async fn a_closed_connection_leaves_nothing_behind() -> Result<()> {
     Ok(())
 }
 
+async fn publishers(r: &ResolverRead, path: &str) -> Vec<SocketAddr> {
+    let (publishers, mut found) = r.resolve([p(path)]).await.unwrap();
+    let found = found.pop().unwrap().unwrap();
+    let key = |id| PublisherKey::new(found.resolver, id);
+    found.publishers.iter().map(|r| publishers[&key(r.id)].addr).collect()
+}
+
 /// A publisher that may no longer publish what it has.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "undecided, rv-server-28"]
 async fn a_path_that_may_no_longer_be_published_is_not_served() -> Result<()> {
     time::timeout(TO, async {
         let port = free_port();
@@ -821,8 +829,148 @@ async fn a_path_that_may_no_longer_be_published_is_not_served() -> Result<()> {
         time::sleep(Duration::from_secs(1)).await;
         assert!(w.publish([p("/y")]).await.is_err());
         let r = ResolverRead::new(cfg, TLS);
-        let n = r.resolve([p("/x")]).await?.1[0].as_ref().unwrap().publishers.len();
-        assert_eq!(n, 0, "publishers of /x, who may not publish it");
+        assert_eq!(publishers(&r, "/x").await, [], "may not publish /x");
+        // what it has comes back with the right to publish it
+        server.reload(&tls_cluster(&[port], &[("/", "swlpd")])).await?;
+        assert_eq!(publishers(&r, "/x").await.len(), 1);
+        // but not what it was refused since, which it doesn't think it has
+        server.reload(&tls_cluster(&[port], &[("/", "swl")])).await?;
+        assert!(w.publish([p("/x")]).await.is_err());
+        server.reload(&tls_cluster(&[port], &[("/", "swlpd")])).await?;
+        assert_eq!(publishers(&r, "/x").await, [], "was refused");
+        w.publish([p("/x")]).await?;
+        assert_eq!(publishers(&r, "/x").await.len(), 1);
+        Ok(())
+    })
+    .await?
+}
+
+/// Each publisher of a path is judged by its own rights, someone unknown by those of
+/// anonymous users.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_publisher_that_lost_its_right_is_not_served() -> Result<()> {
+    time::timeout(TO, async {
+        let port = free_port();
+        let perms = |user: &str| {
+            let mut cfg = tls_cluster(&[port], &[("/", user)]);
+            let root = cfg.perms.0.get_mut("/").unwrap();
+            root.insert(literal!(""), literal!("slpd"));
+            cfg
+        };
+        let server = start(perms("swlpd")).await;
+        let cfg = tls_client(&[port])?;
+        let known = owned_writer(&cfg).await?;
+        let unknown = writer(cfg.clone(), 1);
+        for w in [&known, &unknown] {
+            w.publish([p("/x")]).await?;
+            w.publish_default([p("/d")]).await?;
+        }
+        let r = ResolverRead::new(cfg, TLS);
+        for path in ["/x", "/d/y"] {
+            assert_eq!(publishers(&r, path).await.len(), 2, "{path}");
+        }
+        server.reload(&perms("swl")).await?;
+        for path in ["/x", "/d/y"] {
+            assert_eq!(publishers(&r, path).await, [addr(1)], "{path}");
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Nobody publishes it again: the client finds out by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_path_is_published_once_it_may_be() -> Result<()> {
+    time::timeout(TO, async {
+        let port = free_port();
+        let perms = |user: &str| {
+            let mut cfg = tls_cluster(&[port], &[("/", user)]);
+            cfg.member_servers[0].writer_ttl = 2;
+            cfg
+        };
+        let server = start(perms("swl")).await;
+        let cfg = tls_client(&[port])?;
+        let w = owned_writer(&cfg).await?;
+        assert!(w.publish([p("/x")]).await.is_err());
+        assert!(w.publish_default([p("/d")]).await.is_err());
+        server.reload(&perms("swlpd")).await?;
+        let r = ResolverRead::new(cfg, TLS);
+        for path in ["/x", "/d/y"] {
+            while publishers(&r, path).await.is_empty() {
+                time::sleep(Duration::from_millis(100)).await
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Take over the connection of the publisher at `write_addr`, whose secret is `secret`.
+#[cfg(unix)]
+async fn reuse(
+    cfg: &ClientConfig,
+    write_addr: SocketAddr,
+    secret: u128,
+) -> Result<Channel> {
+    use crate::{protocol::resolver::AuthChallenge, tls::CachedConnector};
+    let hello = ClientHello::WriteOnly(ClientHelloWrite {
+        write_addr,
+        auth: AuthWrite::Reuse,
+        priority: PublisherPriority::Normal,
+    });
+    let con = connect(cfg.addrs[0].0, &hello).await?;
+    let tls = CachedConnector::new(cfg.tls.clone().unwrap());
+    let name = "resolver.example.com".try_into()?;
+    let con = tls.load("resolver.example.com")?.connect(name, con).await?;
+    let mut con = Channel::new::<ClientCtx, _>(None, con);
+    let c: AuthChallenge = con.receive().await?;
+    let answer = crate::utils::make_sha3_token([
+        &c.challenge.to_be_bytes()[..],
+        &secret.to_be_bytes()[..],
+    ]);
+    con.send_one(&answer).await?;
+    con.receive::<ServerHelloWrite>().await?;
+    Ok(con)
+}
+
+/// Someone taken out of a group while connected, or before connecting again, who only
+/// ever sends heartbeats.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publisher_that_left_a_group_is_not_served() -> Result<()> {
+    time::timeout(TO, async {
+        for connected in [true, false] {
+            let port = free_port();
+            let map = IdMap::new(",50(staff)");
+            let mut server_cfg = staff_cfg(port, &map, 1);
+            let root = server_cfg.perms.0.get_mut("/").unwrap();
+            root.insert(literal!("user"), literal!("sl"));
+            let _server = start(server_cfg).await;
+            let cfg = tls_client(&[port])?;
+            let w = owned_writer(&cfg).await?;
+            w.publish([p("/x")]).await?;
+            let secret = *w.secrets().read().values().next().unwrap();
+            drop(w);
+            let r = ResolverRead::new(cfg.clone(), TLS);
+            let write_addr = publishers(&r, "/x").await[0];
+            let mut con = match connected {
+                true => Some(reuse(&cfg, write_addr, secret).await?),
+                false => None,
+            };
+            map.set("");
+            // twice as long as an answer may be cached
+            for _ in 0..8 {
+                time::sleep(Duration::from_millis(250)).await;
+                if let Some(con) = &mut con {
+                    con.send_one(&ToWrite::Heartbeat).await?
+                }
+            }
+            if !connected {
+                con = Some(reuse(&cfg, write_addr, secret).await?);
+            }
+            assert_eq!(publishers(&r, "/x").await, [], "connected: {connected}");
+            drop(con)
+        }
         Ok(())
     })
     .await?

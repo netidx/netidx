@@ -216,6 +216,7 @@ impl Shard {
                                     let (flags, publishers) = store.resolve_and_sign(
                                         &mut resp.publishers,
                                         &secctx,
+                                        pmap,
                                         &uifo,
                                         now,
                                         perm,
@@ -360,6 +361,8 @@ impl Shard {
                     s.publish(path, &publisher, default, flags);
                     FromWrite::Published
                 } else {
+                    // a client never unpublishes what it was refused
+                    s.unpublish(&publisher, default, path);
                     FromWrite::Denied
                 }
             }

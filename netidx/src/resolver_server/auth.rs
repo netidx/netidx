@@ -491,11 +491,6 @@ impl PMap {
             && !user.user_info.as_ref().is_some_and(by_template)
     }
 
-    // CR claude for eric: [risk/medium] After a reload takes away the right to publish
-    // /x, what is already published there is still served. The book says permission
-    // changes apply live. Do you want existing paths withdrawn? Test, if so:
-    // a_path_that_may_no_longer_be_published_is_not_served. I would withdraw them: a deny
-    // that waits for the publisher to restart is easy to miss. (rv-server-28)
     pub(crate) fn permissions(&self, path: &str, user: &UserInfo) -> Permissions {
         let mut rights = Permissions::empty();
         // those kept under a parent of the path being looked at

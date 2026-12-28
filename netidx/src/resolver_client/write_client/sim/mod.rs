@@ -137,6 +137,7 @@ impl Core {
                     unavailable: con.unavailable,
                     reconnecting: con.reconnecting,
                     refused: con.refused.clone(),
+                    refused_retry: con.refused_retry,
                     referred: clone_member_referrals(&con.referred),
                     in_flight: con.in_flight,
                     sent_keys: con.sent_keys.clone(),
@@ -1904,6 +1905,22 @@ impl SimWorld {
                     );
                 }
             }
+            // A path that was refused and wouldn't be now is still to be asked about.
+            for (&addr, con) in w.core.members.iter() {
+                let srv = &self.servers[&addr];
+                if let Some(key) = con.refused.keys().find(|k| {
+                    self.server_reachable(addr)
+                        && Path::is_absolute(&*k.path)
+                        && srv.check_referral(&k.path).is_none()
+                        && !srv.is_denied(&k.path, k.kind == PubKind::Default)
+                }) {
+                    unsettled!(
+                        "w{w_idx} member {addr} would take {} now (retry={:?})",
+                        key.path,
+                        con.refused_retry
+                    );
+                }
+            }
             for g in w.core.groups.values() {
                 if g.retry_at.is_some() {
                     let retry_is_for_down = match &g.target {
@@ -2303,6 +2320,10 @@ impl SimWorld {
                                 (pub_val && srv.is_denied(&path, false))
                                     || (pub_def && srv.is_denied(&path, true))
                             })
+                    }) || w.core.members.iter().any(|(&addr, con)| {
+                        // what it last said stands while it can't be asked
+                        !self.server_reachable(addr)
+                            && con.refused.keys().any(|k| k.path == path)
                     });
                     let invalid_path = !Path::is_absolute(&*path);
                     for err in told.0.iter() {

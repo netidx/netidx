@@ -1,5 +1,5 @@
 use super::{
-    auth::{Permissions, UserInfo},
+    auth::{PMap, Permissions, UserInfo},
     secctx::SecCtxDataReadGuard,
 };
 use crate::{
@@ -147,6 +147,8 @@ pub(crate) fn check_referral(
     // is in resolve_default, publisher subscribe, check_referrals, netidx-container
     // get_root and netidx-archive record.rs, so give it one home. In 0.32.0.
     // (rv-server-05)
+    // 2026-12-28 claude: Store::find_publishers, which replaces resolve_default, now
+    // walks up Path::dirnames(path).rev().
     let r = children
         .range::<str, (Bound<&str>, Bound<&str>)>((Unbounded, Included(path.as_ref())))
         .next_back();
@@ -562,64 +564,46 @@ impl Store {
         self.flags_by_path.get(path).copied().unwrap_or(0)
     }
 
-    fn record_publisher(
+    /// The publishers of `path`, with those of the nearest default publisher's base at or
+    /// above it. `publisher` is given what each published and the right that takes, and
+    /// one it answers `None` for is as good as absent.
+    fn find_publishers(
         &self,
-        sec: Option<(&SecCtxDataReadGuard, &UserInfo, u64)>,
-        publishers: &mut IntMap<PublisherId, Publisher>,
-        id: &PublisherId,
-    ) {
-        publishers.entry(*id).or_insert_with(|| {
-            let mut pb = (*self.publishers_by_id[id]).clone();
-            if let Some((sec, uifo, now)) = sec {
-                let secret = match sec {
-                    SecCtxDataReadGuard::Anonymous => None,
-                    SecCtxDataReadGuard::Local(sec) => sec.secret(id),
-                    SecCtxDataReadGuard::Krb5(sec) => sec.secret(id),
-                    SecCtxDataReadGuard::Tls(sec) => sec.secret(id),
-                };
-                let user_info = uifo.user_info.clone();
-                if let (Some(secret), Some(mut user_info)) = (secret, user_info) {
-                    user_info.sign(secret, now);
-                    pb.user_info = Some(user_info);
+        path: &Path,
+        mut publisher: impl FnMut(PublisherId, &str, Permissions) -> Option<PublisherRef>,
+    ) -> (u32, GPooled<Vec<PublisherRef>>) {
+        let mut pubs = SIGNED_PUBS_POOL.take();
+        let mut flags = 0;
+        if !self.defaults.is_empty() {
+            for base in Path::dirnames(path).rev() {
+                if let Some(ids) = self.defaults.get(base) {
+                    pubs.extend(ids.into_iter().filter_map(|id| {
+                        publisher(*id, base, Permissions::PUBLISH_DEFAULT)
+                    }));
+                    if !pubs.is_empty() {
+                        flags = self.get_flags(base);
+                        break;
+                    }
                 }
             }
-            pb
-        });
-    }
-
-    fn resolve_default(
-        &self,
-        sec: Option<(&SecCtxDataReadGuard, &UserInfo, u64)>,
-        publishers: &mut IntMap<PublisherId, Publisher>,
-        path: &Path,
-    ) -> (u32, GPooled<Vec<PublisherRef>>) {
-        // CR claude for claude: [bug/high] The mistake in (rv-server-05), for default
-        // publishers: /app does not answer for /app/x if /app-two is also a default, nor
-        // for /app/b/x if /app/a is. Any publisher's default can hide another's. Tests:
-        // a_default_publisher_answers_beside_a_nested_one,
-        // a_default_beside_a_longer_name_still_answers,
-        // a_default_holding_another_default_still_answers. See also (rv-pub-05). In
-        // 0.32.0. (rv-server-08)
-        let default = self
-            .defaults
-            .range::<str, (Bound<&str>, Bound<&str>)>((
-                Unbounded,
-                Included(path.as_ref()),
-            ))
-            .next_back();
-        match default {
-            None => (0, SIGNED_PUBS_POOL.take()),
-            Some((p, ids)) if Path::is_parent(p, path) => {
-                let mut pubs = SIGNED_PUBS_POOL.take();
-                let refs = ids.into_iter().map(|id| {
-                    self.record_publisher(sec, publishers, id);
-                    PublisherRef { id: *id, token: Bytes::new() }
-                });
-                pubs.extend(refs);
-                (self.get_flags(p.as_ref()), pubs)
-            }
-            Some(_) => (0, SIGNED_PUBS_POOL.take()),
         }
+        if let Some(ids) = self.published_by_path.get(path) {
+            let mut here = ids
+                .into_iter()
+                .filter_map(|id| publisher(*id, path, Permissions::PUBLISH))
+                .peekable();
+            if here.peek().is_some() {
+                flags = self.get_flags(path);
+                if pubs.is_empty() {
+                    pubs.extend(here)
+                } else {
+                    let mut by_id = BY_ID_POOL.take();
+                    by_id.extend(pubs.drain(..).chain(here).map(|r| (r.id, r)));
+                    pubs.extend(by_id.drain().map(|(_, r)| r));
+                }
+            }
+        }
+        (flags, pubs)
     }
 
     pub(super) fn resolve(
@@ -627,87 +611,50 @@ impl Store {
         publishers: &mut IntMap<PublisherId, Publisher>,
         path: &Path,
     ) -> (u32, GPooled<Vec<PublisherRef>>) {
-        let (flags, mut pubs) = self.resolve_default(None, publishers, path);
-        let flags = match self.published_by_path.get(path.as_ref()) {
-            None => flags,
-            Some(ids) => {
-                if pubs.len() == 0 {
-                    pubs.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(None, publishers, id);
-                        PublisherRef { id: *id, token: Bytes::new() }
-                    }));
-                    self.get_flags(path.as_ref())
-                } else {
-                    let mut by_id = BY_ID_POOL.take();
-                    by_id.extend(pubs.drain(..).map(|r| (r.id, r)));
-                    by_id.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(None, publishers, id);
-                        (*id, PublisherRef { id: *id, token: Bytes::new() })
-                    }));
-                    pubs.extend(by_id.drain().map(|(_, r)| r));
-                    self.get_flags(path.as_ref())
-                }
-            }
-        };
-        (flags, pubs)
+        self.find_publishers(path, |id, _, _| {
+            publishers.entry(id).or_insert_with(|| (*self.publishers_by_id[&id]).clone());
+            Some(PublisherRef { id, token: Bytes::new() })
+        })
     }
 
+    /// Leaves out a publisher that may no longer publish what it has here. The right may
+    /// come back, so what it published stays in the store.
     pub(super) fn resolve_and_sign(
         &self,
         publishers: &mut IntMap<PublisherId, Publisher>,
         sec: &SecCtxDataReadGuard,
+        pmap: &PMap,
         uifo: &UserInfo,
         now: u64,
         perm: Permissions,
         path: &Path,
     ) -> (u32, GPooled<Vec<PublisherRef>>) {
-        let sign = |id: PublisherId| {
-            let secret = match sec {
-                SecCtxDataReadGuard::Anonymous => None,
-                SecCtxDataReadGuard::Local(sec) => sec.secret(&id),
-                SecCtxDataReadGuard::Krb5(sec) => sec.secret(&id),
-                SecCtxDataReadGuard::Tls(sec) => sec.secret(&id),
-            };
-            match secret {
-                None => PublisherRef { id, token: Bytes::new() },
-                Some(secret) => PublisherRef {
-                    id,
-                    token: utils::make_sha3_token([
-                        &secret.to_be_bytes(),
-                        &now.to_be_bytes()[..],
-                        &perm.bits().to_be_bytes(),
-                        path.as_bytes(),
-                    ]),
-                },
+        self.find_publishers(path, |id, at, right| {
+            let (secret, user) = sec.publisher(&id);
+            if !pmap.allowed(at, right, user) {
+                return None;
             }
-        };
-        let (flags, mut pubs) =
-            self.resolve_default(Some((sec, uifo, now)), publishers, path);
-        for i in 0..pubs.len() {
-            pubs[i] = sign(pubs[i].id);
-        }
-        let flags = match self.published_by_path.get(&*path) {
-            None => flags,
-            Some(ids) => {
-                if pubs.len() == 0 {
-                    pubs.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(Some((sec, uifo, now)), publishers, id);
-                        sign(*id)
-                    }));
-                    self.get_flags(&*path)
-                } else {
-                    let mut by_id = BY_ID_POOL.take();
-                    by_id.extend(pubs.drain(..).map(|r| (r.id, r)));
-                    by_id.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(Some((sec, uifo, now)), publishers, id);
-                        (*id, sign(*id))
-                    }));
-                    pubs.extend(by_id.drain().map(|(_, r)| r));
-                    self.get_flags(&*path)
+            publishers.entry(id).or_insert_with(|| {
+                let mut pb = (*self.publishers_by_id[&id]).clone();
+                if let (Some(secret), Some(mut user_info)) =
+                    (secret, uifo.user_info.clone())
+                {
+                    user_info.sign(secret, now);
+                    pb.user_info = Some(user_info);
                 }
-            }
-        };
-        (flags, pubs)
+                pb
+            });
+            let token = match secret {
+                None => Bytes::new(),
+                Some(secret) => utils::make_sha3_token([
+                    &secret.to_be_bytes(),
+                    &now.to_be_bytes()[..],
+                    &perm.bits().to_be_bytes(),
+                    path.as_bytes(),
+                ]),
+            };
+            Some(PublisherRef { id, token })
+        })
     }
 
     pub(super) fn list(&self, parent: &Path) -> GPooled<Vec<Path>> {

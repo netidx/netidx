@@ -206,7 +206,8 @@ impl Core {
                 in_flight_op: None,
                 unavailable: Some(Unavailable::Pending),
                 reconnecting: false,
-                refused: BTreeMap::new(),
+                refused: RefusedMap::default(),
+                refused_retry: RefusedRetry::FIRST,
                 referred: MemberReferrals::default(),
                 in_flight: 0,
                 sent_keys: SentKeys::Empty,
@@ -661,7 +662,7 @@ impl Core {
             Some(e) => {
                 if holds {
                     if let Some(con) = self.members.get_mut(&addr)
-                        && con.refused.insert(key.clone(), e) != Some(e)
+                        && con.refuse(key, e)
                     {
                         dirty.push(key.path.clone());
                     }
@@ -669,13 +670,13 @@ impl Core {
                         self.clear_member_referred(addr, &key.path, cleared_prefixes);
                     }
                 } else if let Some(con) = self.members.get_mut(&addr) {
-                    con.refused.remove(key);
+                    con.refused.swap_remove(key);
                 }
                 !matches!(e, PublishError::Denied | PublishError::InvalidPath)
             }
             None => {
                 if let Some(con) = self.members.get_mut(&addr)
-                    && con.refused.remove(key).is_some()
+                    && con.refused.swap_remove(key).is_some()
                 {
                     dirty.push(key.path.clone());
                 }
@@ -967,7 +968,7 @@ impl Core {
             if let FromWrite::Referral(r) = reply {
                 rejected_keys.push(key.clone());
                 if let Some(con) = self.members.get_mut(&addr)
-                    && con.refused.remove(&key).is_some()
+                    && con.refused.swap_remove(&key).is_some()
                 {
                     dirty.push(key.path.clone());
                 }
@@ -1005,11 +1006,12 @@ impl Core {
                         }
                     }
                     for k in cleared.drain(..) {
-                        con.refused.remove(&k);
+                        con.refused.swap_remove(&k);
                         dirty.push(k.path);
                     }
                 }
                 con.degraded = !(all_prefix_settled && all_pub_settled);
+                con.refused_retry = RefusedRetry::FIRST;
                 con.state = ConnState::Ready(con_id);
                 con.hb_interval = Duration::from_secs(max(1, ttl / 2));
                 con.linger_interval = Duration::from_secs(max(1, ttl / 10));
@@ -1227,7 +1229,7 @@ impl Core {
                         let key = PubKey::from_write(msg).unwrap();
                         if let FromWrite::Referral(r) = rx {
                             if let Some(con) = self.members.get_mut(&addr)
-                                && con.refused.remove(&key).is_some()
+                                && con.refused.swap_remove(&key).is_some()
                             {
                                 dirty.push(key.path.clone());
                             }
@@ -1273,7 +1275,7 @@ impl Core {
                     ToWrite::Unpublish(_) | ToWrite::UnpublishDefault(_) => {
                         let key = PubKey::from_write(msg).unwrap();
                         if let Some(con) = self.members.get_mut(&addr)
-                            && con.refused.remove(&key).is_some()
+                            && con.refused.swap_remove(&key).is_some()
                         {
                             dirty.push(key.path);
                         }
@@ -1324,9 +1326,29 @@ impl Core {
             {
                 self.handle_member_referred(now, addr, referred, out);
             }
+        } else {
+            // Asked to take a path back, a member drops what it refuses.
+            let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+            for ((_, msg), rx) in queued.batch.iter().zip(replies.iter()) {
+                if *rx == FromWrite::Denied
+                    && PubKey::is_publish(msg)
+                    && let Some(key) = PubKey::from_write(msg)
+                {
+                    self.note_member_reply(
+                        addr,
+                        &key,
+                        rx,
+                        &mut dirty,
+                        &mut cleared_prefixes,
+                    );
+                }
+            }
+            self.sync_paths_errors(dirty.drain(..), out);
         }
 
+        let accepted = replies.contains(&FromWrite::Published);
         self.handle_batch_reply(now, addr, queued.op, queued.is_wave, Ok(replies), out);
+        self.refused_retry_answered(now, addr, queued.op, accepted, out);
         if !cleared_prefixes.is_empty() {
             for p in cleared_prefixes.drain(..) {
                 self.reconcile_groups(now, Some(&p), out);
@@ -1724,6 +1746,10 @@ impl Core {
             }
             if con.heartbeat_at <= now {
                 con.heartbeat_at = now + con.hb_interval;
+                if self.retry_refused(now, addr, out) {
+                    continue;
+                }
+                let Some(con) = self.members.get_mut(&addr) else { continue };
                 if con.active && !con.degraded {
                     con.active = false;
                 } else {

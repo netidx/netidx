@@ -67,13 +67,13 @@ async fn watch(socket: PathBuf, secctx: SecCtx) {
                 connected_before = true;
                 // On connect as well as on each message: while we were away
                 // the map may have changed, and the daemon does not replay.
-                secctx.flush_user_cache().await;
+                secctx.flush_user_cache();
                 let mut lines = BufReader::new(stream).lines();
                 loop {
                     match lines.next_line().await {
                         Ok(Some(line)) => {
                             debug!("id-map: {line} — flushing the group cache");
-                            secctx.flush_user_cache().await;
+                            secctx.flush_user_cache();
                         }
                         Ok(None) => {
                             warn!("id-map: invalidation stream closed, reconnecting");

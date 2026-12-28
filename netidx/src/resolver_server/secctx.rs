@@ -52,8 +52,52 @@ pub(super) trait SecDataCommon {
     fn secret(&self) -> u128;
 }
 
+/// How clients prove who they are, who is in which group, and what is known about the
+/// publishers that did.
+pub(super) struct AuthCtx<A, S: 'static> {
+    pub(super) auth: A,
+    pub(super) users: UserDb,
+    pub(super) data: RwLock<SecCtxData<S>>,
+}
+
+pub(super) type LocalCtx = AuthCtx<LocalAuth, LocalSecData>;
+pub(super) type Krb5Ctx = AuthCtx<ArcStr, K5SecData>;
+pub(super) type TlsCtx = AuthCtx<tls::CrlWatchingAcceptor, TlsSecData>;
+
+impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
+    async fn new(auth: A, cfg: &Config, member: &MemberServer) -> Result<Self> {
+        let users = UserDb::new(
+            member.id_map_timeout,
+            member.hello_timeout,
+            Mapper::new(cfg, member).await?,
+        );
+        let data = RwLock::new(SecCtxData {
+            pmap: PMap::from_file(&cfg.perms, &users, cfg.root(), &cfg.children)?,
+            root: Path::from(ArcStr::from(cfg.root())),
+            children: cfg.children.clone(),
+            data: HashMap::default(),
+        });
+        Ok(Self { auth, users, data })
+    }
+
+    async fn reload_pmap(&self, new_perms: &config::PMap) -> Result<()> {
+        let mut data = self.data.write().await;
+        data.pmap = PMap::from_file(new_perms, &self.users, &*data.root, &data.children)?;
+        Ok(())
+    }
+
+    /// `user` is who `id` is from now on. The groups of a publisher rarely change, so
+    /// the write lock, which stops every request, is only taken if they did.
+    async fn set_user(&self, id: &PublisherId, user: &Arc<UserInfo>) {
+        let stale = |d: &PublisherData<S>| !Arc::ptr_eq(&d.user, user);
+        let stale = self.data.read().await.data.get(id).is_some_and(stale);
+        if stale && let Some(d) = self.data.write().await.data.get_mut(id) {
+            d.user = user.clone()
+        }
+    }
+}
+
 pub(super) struct SecCtxData<S: 'static> {
-    users: Arc<UserDb>,
     pub(super) pmap: PMap,
     /// Cluster root path captured at construction. Used as the
     /// `root` argument to `PMap::from_file` on perms reload so the
@@ -64,49 +108,29 @@ pub(super) struct SecCtxData<S: 'static> {
     /// Cluster children captured at construction; same rationale as
     /// `root`.
     pub(super) children: BTreeMap<Path, Referral>,
-    data: IntMap<PublisherId, S>,
+    data: IntMap<PublisherId, PublisherData<S>>,
+}
+
+struct PublisherData<S> {
+    auth: S,
+    user: Arc<UserInfo>,
 }
 
 impl<S: 'static + SecDataCommon> SecCtxData<S> {
-    pub(super) async fn new(cfg: &Config, member: &MemberServer) -> Result<Self> {
-        let users = UserDb::new(
-            member.id_map_timeout,
-            member.hello_timeout,
-            Mapper::new(cfg, member).await?,
-        );
-        let pmap = PMap::from_file(&cfg.perms, &users, cfg.root(), &cfg.children)?;
-        Ok(Self {
-            users: Arc::new(users),
-            pmap,
-            root: Path::from(ArcStr::from(cfg.root())),
-            children: cfg.children.clone(),
-            data: HashMap::default(),
-        })
-    }
-
     pub(super) fn remove(&mut self, id: &PublisherId) {
         self.data.remove(&id);
     }
 
-    pub(super) fn insert(&mut self, id: PublisherId, data: S) {
-        self.remove(&id);
-        self.data.insert(id, data);
+    pub(super) fn insert(&mut self, id: PublisherId, auth: S, user: Arc<UserInfo>) {
+        self.data.insert(id, PublisherData { auth, user });
     }
 
-    pub(super) fn secret(&self, id: &PublisherId) -> Option<u128> {
-        self.data.get(id).map(|d| d.secret())
+    fn publisher(&self, id: &PublisherId) -> (Option<u128>, &UserInfo) {
+        match self.data.get(id) {
+            Some(d) => (Some(d.auth.secret()), &d.user),
+            None => (None, &ANONYMOUS),
+        }
     }
-}
-
-/// See [`UserDb::ifo`]. The lock is released before the mapper is asked, since every
-/// request takes it.
-pub(super) async fn user_info<S: 'static>(
-    store: &RwLock<SecCtxData<S>>,
-    resolver: SocketAddr,
-    user: Option<&str>,
-) -> Result<Arc<UserInfo>> {
-    let users = store.read().await.users.clone();
-    users.ifo(resolver, user).await
 }
 
 #[derive(Debug, Clone)]
@@ -123,8 +147,8 @@ impl SecDataCommon for K5SecData {
 
 impl SecCtxData<K5SecData> {
     pub(super) fn get(&self, id: &PublisherId) -> Option<&K5SecData> {
-        self.data.get(id).and_then(|r| match r.ctx.lock().ttl() {
-            Ok(ttl) if ttl.as_secs() > 0 => Some(r),
+        self.data.get(id).and_then(|r| match r.auth.ctx.lock().ttl() {
+            Ok(ttl) if ttl.as_secs() > 0 => Some(&r.auth),
             _ => None,
         })
     }
@@ -144,7 +168,7 @@ impl SecDataCommon for LocalSecData {
 
 impl SecCtxData<LocalSecData> {
     pub(super) fn get(&self, id: &PublisherId) -> Option<&LocalSecData> {
-        self.data.get(id)
+        self.data.get(id).map(|d| &d.auth)
     }
 }
 
@@ -159,7 +183,7 @@ impl SecDataCommon for TlsSecData {
 
 impl SecCtxData<TlsSecData> {
     pub(super) fn get(&self, id: &PublisherId) -> Option<&TlsSecData> {
-        self.data.get(id)
+        self.data.get(id).map(|d| &d.auth)
     }
 }
 
@@ -179,34 +203,34 @@ impl<'a> SecCtxDataReadGuard<'a> {
             SecCtxDataReadGuard::Tls(r) => Some(&r.pmap),
         }
     }
+
+    /// The secret shared with a publisher, if it has one, and who it is.
+    pub(super) fn publisher(&self, id: &PublisherId) -> (Option<u128>, &UserInfo) {
+        match self {
+            SecCtxDataReadGuard::Anonymous => (None, &ANONYMOUS),
+            SecCtxDataReadGuard::Krb5(r) => r.publisher(id),
+            SecCtxDataReadGuard::Local(r) => r.publisher(id),
+            SecCtxDataReadGuard::Tls(r) => r.publisher(id),
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(super) enum SecCtx {
     Anonymous,
-    Krb5(Arc<(ArcStr, RwLock<SecCtxData<K5SecData>>)>),
-    Local(Arc<(LocalAuth, RwLock<SecCtxData<LocalSecData>>)>),
-    Tls(Arc<(tls::CrlWatchingAcceptor, RwLock<SecCtxData<TlsSecData>>)>),
+    Krb5(Arc<Krb5Ctx>),
+    Local(Arc<LocalCtx>),
+    Tls(Arc<TlsCtx>),
 }
 
 impl SecCtx {
     /// Replace the in-memory `PMap` with one rebuilt from `new_perms`.
     pub(crate) async fn reload_pmap(&self, new_perms: &config::PMap) -> Result<()> {
-        async fn swap_one<S: 'static>(
-            store: &RwLock<SecCtxData<S>>,
-            new_perms: &config::PMap,
-        ) -> Result<()> {
-            let mut w = store.write().await;
-            let SecCtxData { users, root, children, .. } = &mut *w;
-            let rebuilt = PMap::from_file(new_perms, users, &*root, children)?;
-            w.pmap = rebuilt;
-            Ok(())
-        }
         match self {
             SecCtx::Anonymous => Ok(()),
-            SecCtx::Krb5(a) => swap_one(&a.1, new_perms).await,
-            SecCtx::Local(a) => swap_one(&a.1, new_perms).await,
-            SecCtx::Tls(a) => swap_one(&a.1, new_perms).await,
+            SecCtx::Krb5(a) => a.reload_pmap(new_perms).await,
+            SecCtx::Local(a) => a.reload_pmap(new_perms).await,
+            SecCtx::Tls(a) => a.reload_pmap(new_perms).await,
         }
     }
 
@@ -218,23 +242,18 @@ impl SecCtx {
     /// out — the change having reached the daemon says nothing about the
     /// resolver having noticed.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) async fn flush_user_cache(&self) {
-        if let Some(users) = self.users().await {
+    pub(crate) fn flush_user_cache(&self) {
+        if let Some(users) = self.users() {
             users.flush()
         }
     }
 
-    // CR gemini for claude: [perf/low] SecCtx::current acquires the SecCtxData RwLock
-    // read guard on every read and write batch just to clone `Arc<UserDb>`, even though
-    // `users` never changes after startup (reload_pmap swaps only `pmap`). Fix: keep
-    // `Arc<UserDb>` beside the RwLock in SecCtx, or hand it to client_loop_read and
-    // client_loop_write once at hello. (rv-server-38)
-    async fn users(&self) -> Option<Arc<UserDb>> {
+    fn users(&self) -> Option<&UserDb> {
         match self {
             SecCtx::Anonymous => None,
-            SecCtx::Krb5(a) => Some(a.1.read().await.users.clone()),
-            SecCtx::Local(a) => Some(a.1.read().await.users.clone()),
-            SecCtx::Tls(a) => Some(a.1.read().await.users.clone()),
+            SecCtx::Krb5(a) => Some(&a.users),
+            SecCtx::Local(a) => Some(&a.users),
+            SecCtx::Tls(a) => Some(&a.users),
         }
     }
 
@@ -244,7 +263,7 @@ impl SecCtx {
         resolver: SocketAddr,
         user: &UserInfo,
     ) -> Result<Arc<UserInfo>> {
-        match self.users().await {
+        match self.users() {
             None => Ok(ANONYMOUS.clone()),
             Some(users) => {
                 let name = user.user_info.as_ref().map(|u| u.name.as_str());
@@ -259,13 +278,11 @@ impl SecCtx {
             Auth::Local { path } => {
                 debug!("starting local authenticator process");
                 let auth = LocalAuth::new(&path, cfg, member).await?;
-                let store = RwLock::new(SecCtxData::new(cfg, member).await?);
-                SecCtx::Local(Arc::new((auth, store)))
+                SecCtx::Local(Arc::new(AuthCtx::new(auth, cfg, member).await?))
             }
             Auth::Krb5 { spn } => {
                 debug!("creating kerberos context with spn {}", spn);
-                let store = RwLock::new(SecCtxData::new(cfg, member).await?);
-                SecCtx::Krb5(Arc::new((spn.clone(), store)))
+                SecCtx::Krb5(Arc::new(AuthCtx::new(spn.clone(), cfg, member).await?))
             }
             Auth::Tls { name: _, trusted, certificate, private_key } => {
                 debug!("creating tls acceptor");
@@ -278,8 +295,7 @@ impl SecCtx {
                     certificate,
                     private_key,
                 )?;
-                let store = RwLock::new(SecCtxData::new(cfg, member).await?);
-                SecCtx::Tls(Arc::new((auth, store)))
+                SecCtx::Tls(Arc::new(AuthCtx::new(auth, cfg, member).await?))
             }
         };
         Ok(t)
@@ -288,17 +304,27 @@ impl SecCtx {
     pub(super) async fn read<'a>(&'a self) -> SecCtxDataReadGuard<'a> {
         match self {
             SecCtx::Anonymous => SecCtxDataReadGuard::Anonymous,
-            SecCtx::Krb5(a) => SecCtxDataReadGuard::Krb5(a.1.read().await),
-            SecCtx::Local(a) => SecCtxDataReadGuard::Local(a.1.read().await),
-            SecCtx::Tls(a) => SecCtxDataReadGuard::Tls(a.1.read().await),
+            SecCtx::Krb5(a) => SecCtxDataReadGuard::Krb5(a.data.read().await),
+            SecCtx::Local(a) => SecCtxDataReadGuard::Local(a.data.read().await),
+            SecCtx::Tls(a) => SecCtxDataReadGuard::Tls(a.data.read().await),
+        }
+    }
+
+    /// See [`AuthCtx::set_user`].
+    pub(super) async fn set_user(&self, id: &PublisherId, user: &Arc<UserInfo>) {
+        match self {
+            SecCtx::Krb5(a) => a.set_user(id, user).await,
+            SecCtx::Local(a) => a.set_user(id, user).await,
+            SecCtx::Tls(a) => a.set_user(id, user).await,
+            SecCtx::Anonymous => (),
         }
     }
 
     pub(super) async fn remove(&self, id: &PublisherId) {
         match self {
-            SecCtx::Krb5(a) => a.1.write().await.remove(id),
-            SecCtx::Local(a) => a.1.write().await.remove(id),
-            SecCtx::Tls(a) => a.1.write().await.remove(id),
+            SecCtx::Krb5(a) => a.data.write().await.remove(id),
+            SecCtx::Local(a) => a.data.write().await.remove(id),
+            SecCtx::Tls(a) => a.data.write().await.remove(id),
             SecCtx::Anonymous => (),
         }
     }

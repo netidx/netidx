@@ -267,9 +267,9 @@ impl Core {
         addr: SocketAddr,
         items: GPooled<Vec<(u64, ToWrite)>>,
         out: &mut Vec<Output>,
-    ) {
+    ) -> Option<WaveId> {
         if items.is_empty() {
-            return;
+            return None;
         }
         let has_removal = items
             .iter()
@@ -278,7 +278,7 @@ impl Core {
         let wire = Arc::new(items);
         let pub_empty = self.member_published_is_empty(addr);
         let enqueued = {
-            let Some(con) = self.members.get_mut(&addr) else { return };
+            let con = self.members.get_mut(&addr)?;
             if con.lagged || con.queued.len() >= self.max_queue {
                 con.lagged = true;
                 if con.has_possible_publish() {
@@ -308,6 +308,7 @@ impl Core {
             self.record_fire_and_forget_wire(addr, &wire, op);
         }
         self.drive_member(now, addr, out);
+        enqueued.then_some(op_id)
     }
 
     pub(super) fn send_fire_and_forget_by_member(
@@ -1779,7 +1780,7 @@ impl Core {
                                 .remove_published(&key);
                             for &m in old_members.iter() {
                                 if let Some(con) = self.members.get_mut(&m) {
-                                    con.refused.remove(&key);
+                                    con.refused.swap_remove(&key);
                                 }
                                 extra_unpubs.push((m, key.clone(), seq));
                             }
@@ -1805,7 +1806,7 @@ impl Core {
                                 .remove_published(&key);
                             for &m in self.target_members(&old_target).iter() {
                                 if let Some(con) = self.members.get_mut(&m) {
-                                    con.refused.remove(&key);
+                                    con.refused.swap_remove(&key);
                                 }
                             }
                             let mut held = self.migrating.remove(&key);
@@ -1813,7 +1814,7 @@ impl Core {
                                 for &m in holders.iter() {
                                     if let Some(con) = self.members.get_mut(&m) {
                                         con.holding.swap_remove(&key);
-                                        con.refused.remove(&key);
+                                        con.refused.swap_remove(&key);
                                     }
                                 }
                             }

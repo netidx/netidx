@@ -62,6 +62,8 @@ struct SimPlanRunner {
     writer_clusters: [Option<(usize, Cluster)>; WRITERS],
     rng: StdRng,
     max_queue: usize,
+    /// servers change what may be published while the plan runs
+    permissions: bool,
 }
 
 impl SimPlanRunner {
@@ -86,6 +88,27 @@ impl SimPlanRunner {
             writer_clusters: std::array::from_fn(|_| None),
             rng,
             max_queue,
+            permissions: false,
+        }
+    }
+
+    /// Take a right away on one server, or give it back.
+    fn change_permission(&mut self) {
+        let h = self.rng.random_range(0..MAX_HOSTS);
+        let path = &NAMES[self.rng.random_range(0..NAMES.len())].path;
+        let default = self.rng.random_bool(0.3);
+        let srv = self.world.servers.get_mut(&host_addr(h)).unwrap();
+        let denied =
+            if default { &mut srv.denied_default } else { &mut srv.denied_publish };
+        let deny = !denied.remove(path);
+        if deny {
+            denied.insert(path.clone());
+        }
+        if self.world.record_trace {
+            let what = if deny { "deny" } else { "allow" };
+            self.world
+                .output_trace
+                .push(format!("  h{h}: {what} {path} default={default}"));
         }
     }
 
@@ -327,6 +350,9 @@ impl SimPlanRunner {
             if trace {
                 self.world.output_trace.push(format!("=== OP {idx}: {op:?} ==="));
             }
+            if self.permissions && self.rng.random_bool(0.25) {
+                self.change_permission();
+            }
             self.step_op(op).map_err(|e| {
                 if trace {
                     anyhow!(
@@ -340,6 +366,12 @@ impl SimPlanRunner {
             })?;
         }
         self.settle_plan();
+        if self.permissions && self.rng.random_bool(0.5) {
+            for srv in self.world.servers.values_mut() {
+                srv.denied_publish.clear();
+                srv.denied_default.clear();
+            }
+        }
         self.world.check_settles(20_000).map_err(|e| {
             if trace {
                 anyhow!(
@@ -608,15 +640,21 @@ fn core_fork_does_not_share_published_maps() {
     assert_eq!(forked.groups[&forked.members[&r0].groups[0]].published.len(), 2);
 }
 
-fn run_seed(seed: u64, trace: bool) -> Result<()> {
+fn run_plan(seed: u64, trace: bool, permissions: bool) -> Result<()> {
     let max_queue = if seed % 8 == 0 { 4 } else { DEFAULT_MAX_QUEUE };
     let plan = Plan::new(seed);
-    SimPlanRunner::new(plan.clone(), max_queue, trace).run().with_context(|| {
+    let mut runner = SimPlanRunner::new(plan.clone(), max_queue, trace);
+    runner.permissions = permissions;
+    runner.run().map(|_| ()).with_context(|| {
         format!(
             "layouts={:?} writers={:?} ops={:?}",
             plan.layouts, plan.writers, plan.ops
         )
-    })?;
+    })
+}
+
+fn run_seed(seed: u64, trace: bool) -> Result<()> {
+    run_plan(seed, trace, false)?;
     run_disagreeing_start_seed(seed, trace)
 }
 
@@ -652,12 +690,22 @@ fn run_seed(seed: u64, trace: bool) -> Result<()> {
 /// failing run did.
 #[test]
 fn sim_hammer_plans_and_disagreeing_starts() {
+    hammer(0..24_000, run_seed)
+}
+
+/// The same plans, while servers change what may be published.
+#[test]
+fn sim_hammer_changing_permissions() {
+    hammer(0..12_000, |seed, trace| run_plan(seed, trace, true))
+}
+
+fn hammer(seeds: std::ops::Range<u64>, run: fn(u64, bool) -> Result<()>) {
     let range = match std::env::var("NETIDX_SIM_HAMMER") {
         Ok(s) => {
             let (from, to) = s.split_once("..").expect("NETIDX_SIM_HAMMER is FROM..TO");
             from.parse::<u64>().unwrap()..to.parse::<u64>().unwrap()
         }
-        Err(_) => 0..24_000,
+        Err(_) => seeds,
     };
     let trace = std::env::var_os("NETIDX_SIM_TRACE").is_some();
     let next = AtomicU64::new(range.start);
@@ -671,7 +719,7 @@ fn sim_hammer_plans_and_disagreeing_starts() {
                     if seed >= range.end {
                         break;
                     }
-                    if let Err(e) = run_seed(seed, trace) {
+                    if let Err(e) = run(seed, trace) {
                         let e = match trace {
                             true => format!("{e:?}"),
                             false => format!("{:.300}", e.root_cause().to_string()),
@@ -739,7 +787,7 @@ fn sim_seeds_with_a_wrong_answer() {
     assert_seeds_pass(&[634880, 664727, 817203, 998262]);
 }
 
-// XCR claude for gemini: [bug/low] A path can still be taken off a server behind an
+// CR claude for gemini: [bug/low] A path can still be taken off a server behind an
 // outage, against Kept: 11 of 500000 plans, seeds 625000 to 1124999. The path comes
 // back when the cluster that is down does, so this only matters to a reader that
 // reaches the server some other way. I found the cause of three, and they differ.
@@ -776,6 +824,12 @@ fn sim_seeds_with_a_wrong_answer() {
 // absorb_cut_off_acceptor_ignores_restarted_member_without_key,
 // member_needed_by_walk_ignores_parent_referral_for_paths_under_own_mount, and
 // 0/500,000 failures on NETIDX_SIM_HAMMER=625000..1125000.
+// 2026-12-28 claude: Seed 333891 of sim_hammer_changing_permissions still breaks Kept,
+// one of 40000. The writer in it is never refused anything, so it is this bug.
+// NETIDX_SIM_TRACE=1 shows it: while the root can't be reached, 20003 and 20004 are
+// both asked to take /a/b/c/0. 20004 answers first, and the answer from 20003 then
+// makes the group the root and 20004 only, so the next publish of the path unpublishes
+// it from 20003. I have not reviewed the rest of the fix.
 #[test]
 fn sim_seeds_that_leave_a_cut_off_server() {
     assert_seeds_pass(&[

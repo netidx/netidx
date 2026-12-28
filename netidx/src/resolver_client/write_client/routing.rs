@@ -112,7 +112,7 @@ impl Core {
                 removed = true;
             }
             if !in_group {
-                con.refused.remove(key);
+                con.refused.swap_remove(key);
             }
         }
         if let Some(holders) = self.migrating.get_mut(key) {
@@ -144,7 +144,7 @@ impl Core {
             if let Some(con) = self.members.get_mut(&addr) {
                 con.holding.swap_remove(key);
                 if !in_group {
-                    con.refused.remove(key);
+                    con.refused.swap_remove(key);
                     extra_unpubs.push((addr, key.clone(), seq));
                 }
             }
@@ -234,11 +234,11 @@ impl Core {
                     || confirmed_ref
                     || !con.may_have_key(key)
                 {
-                    con.refused.remove(key);
+                    con.refused.swap_remove(key);
                     continue;
                 }
                 if failed {
-                    con.refused.remove(key);
+                    con.refused.swap_remove(key);
                     extra_unpubs.push((old_addr, key.clone(), seq));
                     continue;
                 }
@@ -1885,7 +1885,7 @@ impl Core {
                 self.detach_group_from_member(m, default_gid);
                 if let Some(con) = self.members.get_mut(&m) {
                     for (key, seq, _, _) in default_entries.iter() {
-                        con.refused.remove(key);
+                        con.refused.swap_remove(key);
                         removed_unpubs.push((m, key.clone(), *seq));
                     }
                 }

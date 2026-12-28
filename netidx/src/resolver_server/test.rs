@@ -189,7 +189,7 @@ mod review {
         CTracker, Clinfos, Ctx, Gate,
         auth::{PMap, Permissions, UserDb, UserInfo},
         config::{self, ReadGate, file as sfile},
-        secctx::SecCtx,
+        secctx::{SecCtx, SecCtxDataReadGuard},
         shard_store,
         store::Store,
     };
@@ -306,6 +306,55 @@ mod review {
         store.publish(p("/a/b"), &inner, true, None);
         assert_eq!(resolve(&store, "/a/b/x"), vec![inner.id]);
         assert_eq!(resolve(&store, "/a/c"), vec![outer.id]);
+    }
+
+    /// What a publisher may no longer publish is as good as absent, whether it is a
+    /// value or a default, and comes back with the right to publish it.
+    #[tokio::test]
+    async fn only_what_may_be_published_is_found() {
+        let mut store = Store::new(None, BTreeMap::new());
+        let (outer, inner, value) = (publisher(1), publisher(2), publisher(3));
+        store.publish(p("/a"), &outer, true, Some(1));
+        store.publish(p("/a/b"), &inner, true, Some(2));
+        store.publish(p("/a/b/x"), &value, false, Some(4));
+        store.publish(p("/a/b/x"), &inner, false, Some(4));
+        let check = async |denied: &[(&str, &str)], path: &str, found: &[_], flags| {
+            let mut entries = vec![("/", "", "swlpd")];
+            entries.extend(denied.iter().map(|(path, perms)| (*path, "", *perms)));
+            let (pmap, _) = pmap(&entries, "eric").await;
+            let mut publishers = HashMap::default();
+            let (f, r) = store.resolve_and_sign(
+                &mut publishers,
+                &SecCtxDataReadGuard::Anonymous,
+                &pmap,
+                &super::super::auth::ANONYMOUS,
+                0,
+                Permissions::SUBSCRIBE,
+                &p(path),
+            );
+            let mut ids = r.iter().map(|r| r.id).collect::<Vec<_>>();
+            ids.sort();
+            let mut found =
+                found.iter().map(|p: &&Arc<Publisher>| p.id).collect::<Vec<_>>();
+            found.sort();
+            assert_eq!((&ids, f), (&found, flags), "{path} with {denied:?}");
+            let mut described = publishers.keys().copied().collect::<Vec<_>>();
+            described.sort();
+            assert_eq!(described, found, "{path} with {denied:?}");
+        };
+        check(&[], "/a/b/x", &[&inner, &value], 4).await;
+        check(&[("/a/b/x", "!p")], "/a/b/x", &[&inner], 2).await;
+        check(&[("/a/b", "!d")], "/a/b/x", &[&outer, &inner, &value], 4).await;
+        check(&[("/a/b", "!d"), ("/a/b/x", "!p")], "/a/b/x", &[&outer], 1).await;
+        check(&[("/a", "!d")], "/a/b/x", &[&inner, &value], 4).await;
+        check(&[("/a", "!pd")], "/a/b/x", &[], 0).await;
+        check(&[], "/a/b/y", &[&inner], 2).await;
+        check(&[("/a/b", "!d")], "/a/b/y", &[&outer], 1).await;
+        // it is where the default is that counts
+        check(&[("/a/b/y", "!pd")], "/a/b/y", &[&inner], 2).await;
+        check(&[], "/a/c", &[&outer], 1).await;
+        check(&[("/a", "!d")], "/a/c", &[], 0).await;
+        check(&[], "/b", &[], 0).await;
     }
 
     #[test]

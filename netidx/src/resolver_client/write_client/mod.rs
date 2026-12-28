@@ -1,5 +1,6 @@
 mod driver;
 mod member;
+mod refused;
 mod routing;
 #[cfg(test)]
 mod sim;
@@ -32,6 +33,7 @@ use poolshark::{
     global::{GPooled, Pool},
     local::LPooled,
 };
+use refused::RefusedRetry;
 use smallvec::SmallVec;
 use std::{
     cmp::max,
@@ -482,13 +484,24 @@ impl RetryJitter {
         match self {
             #[cfg(test)]
             Self::Pinned(secs) => *secs,
+            Self::Rng(_) => 1 + self.next() % 11,
+        }
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn next(&mut self) -> u64 {
+        match self {
+            #[cfg(test)]
+            Self::Pinned(secs) => *secs,
             Self::Rng(state) => {
                 *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
                 let mut z = *state;
                 z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                 z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                z ^= z >> 31;
-                1 + (z % 11)
+                z ^ (z >> 31)
             }
         }
     }
@@ -622,6 +635,7 @@ const HB: Duration = Duration::from_secs(TTL / 2);
 const LINGER: Duration = Duration::from_secs(TTL / 10);
 
 type PublishedMap = IndexMap<PubKey, (u64, ToWrite), BuildHasherDefault<AHasher>>;
+type RefusedMap = IndexMap<PubKey, PublishError, BuildHasherDefault<AHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnState {
@@ -746,7 +760,8 @@ struct MemberCon {
     in_flight_op: Option<InFlightOp>,
     unavailable: Option<Unavailable>,
     reconnecting: bool,
-    refused: BTreeMap<PubKey, PublishError>,
+    refused: RefusedMap,
+    refused_retry: RefusedRetry,
     referred: MemberReferrals,
     in_flight: usize,
     sent_keys: SentKeys,

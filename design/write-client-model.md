@@ -60,7 +60,7 @@ a restart, which the client does see.
 
 | Name | In every settled state |
 |---|---|
-| **Found** | Every keeper of a path the client publishes lists it, with the right kind (value or default) and flags, unless it refused it. |
+| **Found** | Every keeper of a path the client publishes lists it, with the right kind (value or default) and flags, unless it would refuse it. |
 | **Gone** | No server lists a path the client doesn't publish, unless the client has stopped sending that server heartbeats, so that it expires. |
 | **Told** | For a published path, `NotPublished` was in the last report exactly when no server the client can reach lists it. If both a value and a default are published there, it is in the report when either is missing. Any other error in it is about a server the referrals lead to, up or down, unless the path is cut off. For a path no longer published, no error remains reported. |
 | **Kept** | While a path is cut off, the servers behind the cluster that is down go on listing it if they did before, unless the client sent the unpublish before it was told of the outage. |
@@ -155,7 +155,7 @@ the manager never hears about:
 |---|---|
 | `pending_clear`, `pending_unpublish` | what this server has still to be told |
 | `degraded`, and `ttl_expired` from the hello | whether to republish everything |
-| `refused` | what to report |
+| `refused` | what to report, and what to ask about again |
 | `active`, `heartbeat`, `disconnect`, `retry_attempts`, `retry_at` | when to connect, and when to give up |
 | `lagged` | which batches are dropped |
 
@@ -270,6 +270,7 @@ has a list of steps that are possible now:
 - deliver the next message to or from a server, in order for each connection
 - a connection is made, refused, or lost, with or without what was on its way
 - a server stops, starts with the current config, or reloads it
+- a server denies a path that it allowed, or allows one that it denied
 - the publisher is killed, and a new one starts at the same address
 - the config changes, using the hammer's `Layout::changed`
 - the caller publishes, unpublishes or clears
@@ -277,7 +278,8 @@ has a list of steps that are possible now:
 
 **A server** is its config (including an optional set of denied paths, checked after
 `check_referral` as in `shard_store.rs`, so that rv-client-49 is covered), its
-publishers with their deadlines, and what each has published. The rule in
+publishers with their deadlines, and what each has published. It drops a path when it
+refuses to publish it again. The rule in
 `check_referral` moves to a function of the parent, the children and the path that
 the real `Store` and the simulated server both call, so there is one copy. The
 simulated server then also has rv-server-05 until that is fixed.

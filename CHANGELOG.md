@@ -68,6 +68,8 @@
     has one.
   - A user or group could be named so that its members got into another group, for
     example `x groups=0(wheel)`.
+  - A list with an entry that has no id, or that something other than a space follows,
+    was read as far as it made sense.
   - On Windows, and when local authentication looks up a user, the output of an id map
     command that failed was used. On Windows the command now also runs with `LC_ALL=C`.
 
@@ -76,7 +78,21 @@
   time, so a change applies to everyone within seconds with the netidx id map, and
   within `id_map_timeout` otherwise. If a user's groups can't be looked up any more,
   they are disconnected, as a new connection would be refused. Subscriptions that are
-  already running, and paths that are already published, are not affected.
+  already running are not affected.
+
+- Fixed: permissions to publish applied only to what was published after they changed.
+  - A publisher that loses the right to publish a path, because its permissions or its
+    groups change, is no longer given to subscribers who look the path up. The path is
+    still listed. If the right comes back before the publisher is told that it was
+    refused, so does the path, at once.
+  - A path that was refused is now published once it may be. The publisher asks again
+    about some of its refused paths, a minute after a refusal by default and then less
+    often, up to every 8 minutes, and about all of them once one is accepted. It used to
+    take a restart, or another publish of the same path.
+
+- Fixed: a default publisher was not found for a path if another default publisher
+  sorted between the two. One for `/app` did not answer for `/app/foo` if there was one
+  for `/app-two`, nor for `/app/c` if there was one for `/app/b`.
 
 - Fixed: a user could change the name and groups that `Publisher::user` and extended
   authorization see for them, for example by cutting the group `not-admin` in two, or by

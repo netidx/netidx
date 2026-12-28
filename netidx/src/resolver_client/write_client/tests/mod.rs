@@ -1,4 +1,5 @@
 mod invariants;
+mod refused;
 mod routing;
 
 use super::{
@@ -518,7 +519,7 @@ async fn val_and_default_errors_are_tracked_separately() {
 
     h.core_mut().desired.remove(&val_key);
     h.core_mut().groups.get_mut(&def_gid).unwrap().published.swap_remove(&val_key);
-    h.core_mut().members.get_mut(&addr(1)).unwrap().refused.remove(&val_key);
+    h.core_mut().members.get_mut(&addr(1)).unwrap().refused.swap_remove(&val_key);
     h.run(|core, _, out| core.sync_paths_errors([path.clone()], out));
     assert!(h.core().groups[&def_gid].published.contains_key(&def_key));
     assert!(h.errors().is_empty());

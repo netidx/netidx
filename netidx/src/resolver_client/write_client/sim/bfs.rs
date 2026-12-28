@@ -154,6 +154,13 @@ struct CanonicalMemberReferrals {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CanonicalRefusedRetry {
+    Wait { heartbeats: u8, backoff: u8 },
+    Sample { op: Option<usize>, backoff: u8 },
+    All { op: Option<usize>, rest: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CanonicalMemberCon {
     auth: CanonicalAuth,
     mount: Option<Path>,
@@ -176,7 +183,9 @@ struct CanonicalMemberCon {
     in_flight_op: Option<CanonicalInFlightOp>,
     unavailable: Option<CanonicalUnavailable>,
     reconnecting: bool,
-    refused: BTreeMap<PubKey, u64>,
+    /// Preserves exact `IndexMap` order because a retry picks refused paths by position.
+    refused: Vec<(PubKey, u64)>,
+    refused_retry: CanonicalRefusedRetry,
     referred: CanonicalMemberReferrals,
     in_flight: usize,
     sent_keys: SentKeys,
@@ -920,6 +929,7 @@ impl SimWorld {
                         unavailable,
                         reconnecting,
                         refused,
+                        refused_retry,
                         referred,
                         in_flight,
                         sent_keys,
@@ -1002,6 +1012,19 @@ impl SimWorld {
                                 .iter()
                                 .map(|(k, &e)| (k.clone(), e as u64))
                                 .collect(),
+                            refused_retry: match *refused_retry {
+                                RefusedRetry::Wait { heartbeats, backoff } => {
+                                    CanonicalRefusedRetry::Wait { heartbeats, backoff }
+                                }
+                                RefusedRetry::Sample { op, backoff } => {
+                                    let op = wave_ranks.get(&op).copied();
+                                    CanonicalRefusedRetry::Sample { op, backoff }
+                                }
+                                RefusedRetry::All { op, rest } => {
+                                    let op = wave_ranks.get(&op).copied();
+                                    CanonicalRefusedRetry::All { op, rest }
+                                }
+                            },
                             referred: canon_referred,
                             in_flight: *in_flight,
                             sent_keys: sent_keys.clone(),
