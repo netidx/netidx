@@ -597,6 +597,20 @@ mod test {
     use super::*;
 
     #[test]
+    fn a_path_keeps_the_names_it_is_made_of() {
+        let chars = ["a", "é", "/", "\\"];
+        let two = chars.iter().flat_map(|a| chars.iter().map(move |b| format!("{a}{b}")));
+        let names = chars.iter().map(|c| c.to_string()).chain(two).collect::<Vec<_>>();
+        for (a, b) in names.iter().flat_map(|a| names.iter().map(move |b| (a, b))) {
+            let names = [a.as_str(), b, a];
+            let path = names.into_iter().collect::<Path>();
+            assert_eq!(Path::from(ArcStr::from(&*path)), path);
+            assert_eq!(Path::levels(&path), 3, "{path}");
+            assert!(Path::parts(&path).map(Path::unescape).eq(names), "{path}");
+        }
+    }
+
+    #[test]
     fn dirnames_are_the_parents_of_a_path() {
         let chars = ["a", "é", r"\/", r"\\"];
         let two = chars.iter().flat_map(|a| chars.iter().map(move |b| format!("{a}{b}")));

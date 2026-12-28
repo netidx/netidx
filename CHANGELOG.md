@@ -59,6 +59,22 @@
     to publish and subscribe under the new path. `root/server@REALM` had no path before,
     and now has `/users/root\/server@REALM`.
 
+- Fixed: `*`, `?` and `[!..]` in a glob also matched `/`, though the docs say they
+  don't, so `/a/*/x/**` matched `/a/b/c/x/1`. They now stay within one name. **Check
+  the globs you have before you upgrade, since some now match less than they did.** Use
+  `**` where any number of levels is meant. For `list_matching` it is the version of the
+  resolver server that counts, and for the recorder's filters that of the recorder.
+  - A `/` that is part of a name, as in `/users/root\/server`, is not a separator, so
+    `/users/*` still matches it.
+  - A name with an escaped `/` or `\` is written in a glob as it is in the path. Such a
+    glob used to match nothing, so `/users/AD\\eric/*` did not list what is in
+    `/users/AD\\eric`.
+
+- Fixed: a path was misread if a name in it has a `/` that another `/` or a `\` follows,
+  or that is the last of the name. `Path::from` could change such a path, so the name `//`
+  could not be published, and it could be listed at the wrong level. The cause was in the
+  `escaping` crate, and 0.2.4 fixes it.
+
 - Fixed: what the id map says about a user could be misread. **If you use your own id
   map, check that it prints what `id` does**, since a user whose answer isn't clear is
   now refused.
