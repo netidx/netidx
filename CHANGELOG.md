@@ -42,6 +42,13 @@
   they are disconnected, as a new connection would be refused. Subscriptions that are
   already running, and paths that are already published, are not affected.
 
+- Fixed: a user could change the name and groups that `Publisher::user` and extended
+  authorization see for them, for example by cutting the group `not-admin` in two, or by
+  presenting the token for a path that ends in a group's name. Permissions on paths were
+  not affected, and their tokens have not changed. **While only one of a resolver and a
+  publisher is upgraded, the publisher gets no user**, so `Publisher::user` returns
+  `None` and an extended authorization that needs a user will refuse.
+
 - Fixed: a parent referral (`"/"`) from a server further down the tree no
   longer overwrites the client's own root (or caches `"/"` from non-default
   servers) in the referral router for either `ResolverRead` or `ResolverWrite`.

@@ -6,6 +6,7 @@ use netidx_core::{
         Pack, PackError, Z64, len_wrapped_decode, len_wrapped_encode, len_wrapped_len,
     },
     path::Path,
+    utils::make_sha3_token,
 };
 use netidx_derive::Pack;
 use poolshark::global::GPooled;
@@ -244,6 +245,22 @@ pub struct UserInfo {
     pub groups: SmallVec<[ArcStr; 16]>,
     pub resolver: SocketAddr,
     pub token: Bytes,
+}
+
+impl UserInfo {
+    /// The token that vouches for these names to the publisher `secret` is shared with.
+    ///
+    /// No string holds the byte 0xff, so no other names have the same token, and nor does
+    /// a path, whose token has a timestamp in place of the label.
+    pub fn sign(&self, secret: u128) -> Bytes {
+        let secret = secret.to_be_bytes();
+        let names = [&self.name, &self.primary_group].into_iter().chain(&self.groups);
+        make_sha3_token(
+            [&secret[..], b"\xffuser info\xff"]
+                .into_iter()
+                .chain(names.flat_map(|n| [n.as_bytes(), b"\xff"])),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pack)]

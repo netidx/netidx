@@ -1239,7 +1239,7 @@ async fn a_user_info_token_is_good_only_for_its_user() -> Result<()> {
     let p = publishers.values().next().unwrap();
     let mut me = p.user_info.clone().unwrap();
     assert_eq!(&me.name, "publisher.example.com");
-    // the token covers the names run together, so cut them elsewhere
+    // the same text, cut elsewhere
     me.name = literal!("publisher");
     me.primary_group = ArcStr::from(format!(".example.com{}", me.primary_group));
     let mut con = TcpStream::connect(pb.addr()).await?;
@@ -1266,6 +1266,68 @@ async fn a_user_info_token_is_good_only_for_its_user() -> Result<()> {
         }
     }
     drop(server);
+    Ok(())
+}
+
+/// Everything a user could make of the tokens that a resolver gives them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolvers_token_opens_only_what_it_was_given_for() -> Result<()> {
+    use crate::{
+        channel::{Channel, read_raw, write_raw},
+        protocol::publisher::{From, Hello, To},
+    };
+    use cross_krb5::ClientCtx;
+    use tokio::net::TcpStream;
+
+    const WRITE: u32 = 0x04;
+    let port = crate::testing::free_port();
+    let perms = [("/app", "slpd"), ("/app/secret", "!s")];
+    let _server = start(tls_cluster(&[port], &perms), 0).await;
+    let cfg = tls_client(&[port])?;
+    let auth = DesiredAuth::Tls { identity: None };
+    let pb = publisher(&cfg, auth.clone()).await?;
+    let (open, secret) = (Path::from("/app/open"), Path::from("/app/secret"));
+    let _open = pb.publish(open.clone(), 1i64)?;
+    let _secret = pb.publish(secret.clone(), 2i64)?;
+    pb.flushed().await;
+    let resolver = ResolverRead::new(cfg.clone(), auth);
+    let (publishers, r) = resolver.resolve([open.clone(), secret.clone()]).await?;
+    assert!(r[1].is_err(), "the resolver gave out a token for {secret}");
+    let r = r[0].as_ref().unwrap();
+    assert_eq!(r.permissions & WRITE, 0);
+    let me = publishers.values().next().unwrap().user_info.clone().unwrap();
+    let real = (open.clone(), r.timestamp, r.permissions, r.publishers[0].token.clone());
+    let (_, time, perm, token) = real.clone();
+    let cases = [
+        (real, true),
+        ((secret.clone(), time, perm, token.clone()), false),
+        ((Path::from("/app"), time, perm, token.clone()), false),
+        ((open.clone(), time, perm | WRITE, token.clone()), false),
+        ((open.clone(), time + 1, perm, token.clone()), false),
+        ((open.clone(), time - 1, perm, token), false),
+        ((open, time, perm, me.token.clone()), false),
+        ((secret, time, perm, me.token), false),
+    ];
+    for ((path, timestamp, permissions, token), ok) in cases {
+        let mut con = TcpStream::connect(pb.addr()).await?;
+        write_raw(&mut con, &3u64).await?;
+        assert_eq!(read_raw::<u64, _, 1024>(&mut con).await?, 3);
+        write_raw(&mut con, &Hello::Local(None)).await?;
+        let _ = read_raw::<Hello, _, 1024>(&mut con).await?;
+        let mut con = Channel::new::<ClientCtx, TcpStream>(None, con);
+        let what = format!("{path} at {timestamp} with {permissions:x}");
+        let resolver = r.resolver;
+        con.send_one(&To::Subscribe { path, resolver, timestamp, permissions, token })
+            .await?;
+        loop {
+            match time::timeout(TO, con.receive::<From>()).await?? {
+                From::Heartbeat => (),
+                From::Subscribed(..) if ok => break,
+                From::Denied(_) if !ok => break,
+                m => panic!("{what}: {m:?}"),
+            }
+        }
+    }
     Ok(())
 }
 

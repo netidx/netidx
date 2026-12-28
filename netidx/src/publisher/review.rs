@@ -574,17 +574,14 @@ fn signed(path: &str, resolver: SocketAddr, secret: u128, perms: Permissions) ->
 #[tokio::test(flavor = "multi_thread")]
 async fn a_user_can_not_reword_its_groups() -> Result<()> {
     let (_env, pb, resolver, secret) = secured().await?;
-    // as resolver_server::store::record_publisher signs it
-    let token = crate::utils::make_sha3_token(
-        [&secret.to_be_bytes()[..], b"eve", b"users", b"not-admin"].into_iter(),
-    );
-    let real = UserInfo {
+    let mut real = UserInfo {
         name: "eve".into(),
         primary_group: "users".into(),
         groups: smallvec!["not-admin".into()],
         resolver,
-        token,
+        token: Bytes::new(),
     };
+    real.token = real.sign(secret);
     let forged =
         UserInfo { groups: smallvec!["not-".into(), "admin".into()], ..real.clone() };
     let root = UserInfo {

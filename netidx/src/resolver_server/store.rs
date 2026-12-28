@@ -579,13 +579,7 @@ impl Store {
                 };
                 let user_info = uifo.user_info.clone();
                 if let (Some(secret), Some(mut user_info)) = (secret, user_info) {
-                    let token = utils::make_sha3_token(
-                        iter::once(&secret.to_be_bytes()[..])
-                            .chain(iter::once(user_info.name.as_bytes()))
-                            .chain(iter::once(user_info.primary_group.as_bytes()))
-                            .chain(user_info.groups.iter().map(|s| s.as_bytes())),
-                    );
-                    user_info.token = token;
+                    user_info.token = user_info.sign(secret);
                     pb.user_info = Some(user_info);
                 }
             }

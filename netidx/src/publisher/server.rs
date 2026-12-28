@@ -405,23 +405,14 @@ impl ClientCtx {
     fn set_user(&mut self, ifo: Option<UserInfo>) {
         if let Some(ifo) = ifo {
             if let Some(secret) = self.secrets.read().get(&ifo.resolver).copied() {
-                // CR claude for eric: [bug/high] The token covers the name, primary group
-                // and groups run together with no lengths, so a user can move the
-                // boundaries: ["not-admin"] passes as ["not-", "admin"], and
-                // publisher.example.com passes as publisher. It affects Publisher::user()
-                // and extended authorization; path permissions use another token. Tests:
-                // a_user_can_not_reword_its_groups,
-                // a_user_info_token_is_good_only_for_its_user. Fix: hash the lengths too,
-                // here and in Store::record_publisher. With one side old and the other
-                // new, user() is None. Is that acceptable, or do you want both forms
-                // accepted for a release? In 0.32.0. (rv-pub-12)
-                let expected = utils::make_sha3_token(
-                    iter::once(&secret.to_be_bytes()[..])
-                        .chain(iter::once(ifo.name.as_bytes()))
-                        .chain(iter::once(ifo.primary_group.as_bytes()))
-                        .chain(ifo.groups.iter().map(|s| s.as_bytes())),
-                );
-                if ifo.token == expected {
+                // CR claude for eric: [bug/medium] Nothing here says when the resolver gave
+                // out these names, so a user who kept the token from before they were
+                // removed from a group can go on showing it to Publisher::user() and
+                // extended authorization until the publisher's secret changes. A path token
+                // is good for 5 minutes. Read, not tested. Fix: a time in UserInfo, signed
+                // and checked as check_token does. It changes the token again, so it is best
+                // done in the same release as UserInfo::sign. In 0.32.0. (rv-pub-22)
+                if ifo.token == ifo.sign(secret) {
                     if let Some(pb) = self.publisher.upgrade() {
                         let mut t = pb.0.lock();
                         if let Some(ci) = t.clients.get_mut(&self.client) {
@@ -867,5 +858,165 @@ pub(super) async fn start(
     drop(serv);
     if let Some(stopped) = stopped {
         let _ = stopped.send(());
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use arcstr::ArcStr;
+    use proptest::{collection::vec, prelude::*, sample::Index};
+
+    const NOW: u64 = 0x6b32_7100;
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Grant {
+        secret: u128,
+        timestamp: u64,
+        permissions: u32,
+        path: Path,
+    }
+
+    impl Grant {
+        /// What the resolver hashes, but for the secret
+        fn signed(&self) -> Vec<u8> {
+            let mut b = self.timestamp.to_be_bytes().to_vec();
+            b.extend(self.permissions.to_be_bytes());
+            b.extend(self.path.as_bytes());
+            b
+        }
+
+        fn token(&self) -> Bytes {
+            utils::make_sha3_token([&self.secret.to_be_bytes()[..], &self.signed()])
+        }
+
+        fn accepts(&self, token: Bytes) -> bool {
+            let Grant { secret, timestamp, permissions, path } = self;
+            check_token(token, NOW, *secret, *timestamp, *permissions, path).unwrap().0
+        }
+    }
+
+    prop_compose! {
+        fn grant()(
+            secret in 0u128..2,
+            timestamp in prop_oneof![NOW - 302..NOW - 298, NOW..NOW + 3, NOW + 298..NOW + 303],
+            permissions in 0u32..0x40,
+            path in "(/[ab]{1,2}){1,3}",
+        ) -> Grant {
+            Grant { secret, timestamp, permissions, path: Path::from(path) }
+        }
+    }
+
+    fn user(names: &[&str]) -> UserInfo {
+        UserInfo {
+            name: names[0].into(),
+            primary_group: names[1].into(),
+            groups: names[2..].iter().map(|n| ArcStr::from(*n)).collect(),
+            resolver: "127.0.0.1:1".parse().unwrap(),
+            token: Bytes::new(),
+        }
+    }
+
+    fn hex(token: &[u8]) -> String {
+        token.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    const SECRET: u128 = 0x000102030405060708090a0b0c0d0e0f;
+
+    /// Resolvers and publishers of different versions agree on this.
+    #[test]
+    fn the_token_for_a_path_never_changes() {
+        let grant = Grant {
+            secret: SECRET,
+            timestamp: 1766900000,
+            permissions: 0x0e,
+            path: Path::from("/app/\u{e9}/x"),
+        };
+        let known = "3a61dae6ede0b498f0621e2df764c0347fe4b2eb932885c0af70fbaccee8a295\
+         a29071b1fb39006a52f7ff86d2b405500e8d4eb93beb601d194c0dfc51a74ba1";
+        assert_eq!(hex(&grant.token()), known);
+        let Grant { secret, timestamp, permissions, path } = &grant;
+        let ok = check_token(
+            grant.token(),
+            timestamp + 300,
+            *secret,
+            *timestamp,
+            *permissions,
+            path,
+        );
+        assert!(ok.unwrap().0);
+    }
+
+    #[test]
+    fn the_token_for_a_user_is_known() {
+        let known = "78005e96c192494e6d94eb6ac1c57fae697e291710a73793b92292a4863fb93e\
+         82712a6dc742439594ce90c3444b18188843a0c26ca878cde28cac66ebb2acbc";
+        assert_eq!(hex(&user(&["eve", "users", "not-admin"]).sign(SECRET)), known);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+        #[test]
+        fn a_path_token_is_good_only_for_what_was_granted(
+            a in grant(),
+            mut b in grant(),
+            same in any::<[bool; 4]>(),
+        ) {
+            if same[0] { b.secret = a.secret }
+            if same[1] { b.timestamp = a.timestamp }
+            if same[2] { b.permissions = a.permissions }
+            if same[3] { b.path = a.path.clone() }
+            let fresh = a.timestamp.abs_diff(NOW) <= 300;
+            let subscribe = a.permissions & Permissions::SUBSCRIBE.bits() != 0;
+            prop_assert_eq!(a.accepts(a.token()), fresh && subscribe);
+            prop_assert_eq!(b.accepts(a.token()), a == b && fresh && subscribe);
+        }
+
+        #[test]
+        fn a_changed_path_token_is_refused(
+            a in grant(),
+            at in any::<Index>(),
+            bit in 0u32..8,
+            len in 8usize..64
+        ) {
+            let mut token = a.token().to_vec();
+            let at = at.index(token.len());
+            token[at] ^= 1 << bit;
+            prop_assert!(!a.accepts(token.into()));
+            prop_assert!(!a.accepts(a.token().slice(..len)));
+        }
+
+        /// However what one of them covers is cut into the fields of the other.
+        #[test]
+        fn path_and_user_tokens_do_not_stand_in_for_each_other(
+            timestamp in (0u64..0x8000_0000).prop_map(|t| t & 0x7f7f_7f7f),
+            permissions in 0u32..0x40,
+            path in "(/[ab]{1,2}){1,3}",
+            cuts in vec(any::<Index>(), 1..5),
+        ) {
+            let grant = Grant { secret: 1, timestamp, permissions, path: Path::from(path) };
+            let signed = String::from_utf8(grant.signed()).unwrap();
+            let mut at: Vec<usize> =
+                cuts.iter().map(|c| c.index(signed.len() + 1)).chain([0, signed.len()]).collect();
+            at.sort();
+            let names: Vec<&str> = at.windows(2).map(|w| &signed[w[0]..w[1]]).collect();
+            let token = user(&names).sign(1);
+            prop_assert_ne!(&token, &grant.token());
+            prop_assert!(!check_token(
+                token, timestamp, 1, timestamp, permissions, &grant.path
+            ).unwrap().0);
+        }
+
+        #[test]
+        fn a_user_token_is_good_only_for_the_same_names(
+            a in vec("[ab]{0,2}", 2..5),
+            b in vec("[ab]{0,2}", 2..5),
+        ) {
+            let sign = |names: &[String]| {
+                user(&names.iter().map(|n| n.as_str()).collect::<Vec<_>>()).sign(1)
+            };
+            prop_assert_eq!(sign(&a) == sign(&b), a == b);
+        }
     }
 }
