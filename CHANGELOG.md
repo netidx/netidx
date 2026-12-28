@@ -39,8 +39,8 @@
     because `id` translates its output. The id map command now runs with `LC_ALL=C`.
   - `$[group]` entries did not apply to a user's primary group if the id map did not list
     it with the others. They do now, and so do the ones that grant. With an id map type
-    of `DoNotMap` the primary group is the user's own name, so an entry for
-    `/team/$[group]` also applies to `/team/eric` for `eric`.
+    of `DoNotMap`, and by default on Windows, the primary group is the user's own name,
+    so an entry for `/team/$[group]` also applies to `/team/eric` for `eric`.
 
 - Fixed: what the id map says about a user could be misread. **If you use your own id
   map, check that it prints what `id` does**, since a user whose answer isn't clear is

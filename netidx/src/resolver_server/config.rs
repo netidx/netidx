@@ -446,8 +446,8 @@ pub mod file {
     pub enum IdMapType {
         /// Don't map user ids at all
         DoNotMap,
-        /// Run an external command to map ids (such as /bin/id in unix). In unix
-        /// it runs with LC_ALL=C.
+        /// Run an external command to map ids (such as /bin/id in unix). It
+        /// runs with LC_ALL=C.
         Command,
         /// Send a message to a local socket to map ids
         Socket,
