@@ -28,6 +28,8 @@
     entry sorted before it, such as one for `/app-dev` when `/app/secret` is denied, or
     one deeper than the glob goes, and always missed one for `$[user]` or `$[group]`.
     As before, a glob that covers a denied path matches nothing.
+  - `table` showed the names under a denied path as columns of the table above it. A
+    table with a row that the user may not list is now refused.
   - When several `$[group]` entries on one path applied to a user, a deny held or not
     depending on their order in memory, which changed with every start and reload.
   - A deny for `$[user]` or `$[group]` now also wins over any other entry that grants

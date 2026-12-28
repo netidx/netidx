@@ -307,21 +307,22 @@ impl Shard {
                     if let Some(r) = store.check_referral(&path) {
                         (id, FromRead::Referral(r))
                     } else {
+                        // the columns are the names under every row
+                        let rows = Scope::Finite(Path::levels(&path) + 1);
                         let allowed = pmap
-                            .map(|pmap| pmap.allowed(&*path, Permissions::LIST, &*uifo))
+                            .map(|pmap| {
+                                pmap.allowed_in_scope(
+                                    &path,
+                                    &rows,
+                                    Permissions::LIST,
+                                    &*uifo,
+                                )
+                            })
                             .unwrap_or(true);
                         if !allowed {
                             (id, FromRead::Denied)
                         } else {
                             let rows = store.list(&path);
-                            // CR claude for eric: [bug/medium] The columns are the names
-                            // under every row, so table("/app") names what is under a
-                            // denied /app/secret. Test:
-                            // a_table_does_not_name_what_is_denied. Refuse the whole table
-                            // if a row is denied, or leave that row's columns out? I would
-                            // refuse it, as a glob does: PMap::allowed_in_scope can decide
-                            // it, and the store counts columns per table, not per row.
-                            // (rv-server-34)
                             let cols = store.columns(&path);
                             (id, FromRead::Table(Table { rows, cols }))
                         }

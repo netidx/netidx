@@ -822,6 +822,8 @@ impl ResolverRead {
     /// ```
     ///
     /// is a table with two rows, a and b, and two columns 1 and 2.
+    ///
+    /// It is an error if you may not list every row.
     pub async fn table(&self, path: Path) -> Result<Table> {
         let mut to = RAWTOREADPOOL.take();
         to.push(ToRead::Table(path.clone()));

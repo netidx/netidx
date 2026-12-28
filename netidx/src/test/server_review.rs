@@ -644,15 +644,24 @@ async fn a_denied_subtree_is_not_listed_by_a_glob() -> Result<()> {
 async fn a_table_does_not_name_what_is_denied() -> Result<()> {
     time::timeout(TO, async {
         let port = free_port();
-        let perms = [("/app", "swlp"), ("/app/secret", "!sl")];
+        let perms = [
+            ("/app", "swlp"),
+            ("/app/secret", "!sl"),
+            ("/open", "swlp"),
+            ("/open/x/a", "!sl"),
+        ];
         let _server = start(tls_cluster(&[port], &perms)).await;
         let cfg = tls_client(&[port])?;
         let w = owned_writer(&cfg).await?;
-        w.publish([p("/app/x/a"), p("/app/secret/hidden")]).await?;
+        w.publish([p("/app/x/a"), p("/app/secret/hidden"), p("/open/x/a")]).await?;
         let r = ResolverRead::new(cfg, TLS);
         assert!(r.list(p("/app/secret")).await.is_err());
-        if let Ok(t) = r.table(p("/app")).await {
-            assert!(!t.cols.iter().any(|(c, _)| c == &p("hidden")), "{:?}", t.cols)
+        assert!(r.table(p("/app")).await.is_err());
+        assert_eq!(r.list(p("/app")).await?.len(), 2);
+        for (table, col) in [("/app/x", None), ("/open", Some("a"))] {
+            let t = r.table(p(table)).await?;
+            assert_eq!(t.rows.len(), 1, "{table}");
+            assert_eq!(t.cols.first().map(|(c, _)| c.as_ref()), col, "{table}");
         }
         Ok(())
     })
