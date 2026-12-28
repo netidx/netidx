@@ -35,6 +35,14 @@ impl Scope {
     }
 }
 
+// CR gemini for claude: [bug/low] BACKSLASH ('\u{1}') and SLASH ('\u{2}') are used as
+// unescaped sentinels in encode_names, and GlobSet::is_match skips encode_names whenever
+// !path.contains('\\'). Because Path permits arbitrary Unicode characters, a literal
+// '\u{1}' or '\u{2}' in a path or pattern collides with an escaped '\\' or '\/' (e.g.
+// "/a/\u{1}" matches r"/a/\\" and "/a/\u{2}" matches r"/a/\/", and a literal pattern for
+// "/a/\u{1}" matches r"/a/\\"). Note that a multi-char escape would distort `?` and
+// `[!..]` counts, so a complete fix either rejects/escapes sentinels differently or
+// matches component-by-component. (rv-server-43)
 /// What stands for a `\` or a `/` that is part of a name when a pattern is matched with a
 /// path. globset takes every `/` for a separator, and on Windows every `\` too.
 const BACKSLASH: char = '\u{1}';
