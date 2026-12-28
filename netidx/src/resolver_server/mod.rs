@@ -375,6 +375,15 @@ async fn client_loop_write(
                 Ok(()) => {
                     trace!("{:?} received a batch {batch:?}", connection_id);
                     act = true;
+                    // CR gemini for claude: [risk/low] A lone ToWrite::Heartbeat sets
+                    // `act = true` and skips `ctx.secctx.current`, so a writer that
+                    // keeps one connection open with heartbeats keeps its published
+                    // paths alive even after its account is removed from the id map
+                    // (netidx's WriteClient disconnects on linger_interval and re-checks
+                    // on AuthWrite::Reuse, so only a continuously connected writer is
+                    // affected; see also (rv-server-28)). Fix: refresh `uifo` via
+                    // `ctx.secctx.current` before the heartbeat early-continue (or
+                    // disconnect on error before setting `act = true`). (rv-server-39)
                     if batch.len() == 1 && batch[0] == ToWrite::Heartbeat {
                         trace!("{:?} batch is just a heartbeat", connection_id);
                         continue 'main

@@ -74,6 +74,13 @@ fn field(s: &str) -> Option<(&str, &str)> {
     })
 }
 
+// CR gemini for claude: [bug/low] names does not require at least one ASCII digit for
+// each entry (including after `,`) or trailing whitespace/EOF at the end of a field, so
+// malformed id-map output like `groups=1(a),foo=bar`, `groups=1(a),`, or
+// `uid=1gid=2(a)` is accepted instead of refused. Cannot be triggered from inside a
+// parenthesized name, since end_of_name enforces is_entry and leading whitespace. Fix:
+// bail if an entry has no leading digits, and bail on exit if `s` is neither empty nor
+// starting with whitespace. (rv-chan-28)
 /// The names in the list that `s` starts with, such as `100(users),9999,101(staff)`, and
 /// what follows it.
 fn names(mut s: &str) -> Result<(Vec<ArcStr>, &str)> {

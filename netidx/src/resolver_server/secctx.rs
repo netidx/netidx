@@ -224,6 +224,11 @@ impl SecCtx {
         }
     }
 
+    // CR gemini for claude: [perf/low] SecCtx::current acquires the SecCtxData RwLock
+    // read guard on every read and write batch just to clone `Arc<UserDb>`, even though
+    // `users` never changes after startup (reload_pmap swaps only `pmap`). Fix: keep
+    // `Arc<UserDb>` beside the RwLock in SecCtx, or hand it to client_loop_read and
+    // client_loop_write once at hello. (rv-server-38)
     async fn users(&self) -> Option<Arc<UserDb>> {
         match self {
             SecCtx::Anonymous => None,
