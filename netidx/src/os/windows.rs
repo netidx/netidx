@@ -254,6 +254,12 @@ impl Mapper {
         match &self {
             Mapper::DoNotMap => Ok((user.into(), vec![])),
             Mapper::Command(cmd) => {
+                // CR gemini for claude: [bug/low] Does not set `LC_ALL=C` or check
+                // `out.status.success()`, unlike unix Mapper::groups. An `id.exe` from
+                // MSYS2/Cygwin/Git-for-Windows is GNU coreutils `id` and translates
+                // `groups=` under non-C locales, and a failing command with partial
+                // stdout is not rejected before parsing. Fix: set `.env("LC_ALL", "C")`
+                // and check `out.status.success()`. (rv-chan-27)
                 let out =
                     Command::new(&**cmd).arg(user).kill_on_drop(true).output().await?;
                 parse(String::from_utf8_lossy(&out.stdout).as_ref())
