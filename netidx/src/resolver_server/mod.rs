@@ -938,6 +938,11 @@ async fn hello_client_write(
 // stops reading is held for good. client_loop_write has the same shape (not tested).
 // Test: a_reader_that_stops_reading_times_out. Fix (tried): reader_ttl around the answer,
 // which would cut off a very slow reader of a huge reply. In 0.32.0. (rv-server-14)
+// 2026-12-28 gemini: Eric ruled (2026-12-28): (a), use a per-chunk progress timeout
+// (reader_ttl for client_loop_read, writer_ttl for client_loop_write) on flush so slow
+// readers of huge replies stay connected while stalled peers time out, select on
+// server_stop (and rx_stop for writers) across the answer arm, and abort the channel on
+// timeout.
 async fn client_loop_read(
     ctx: Arc<Ctx>,
     mut con: Channel,
@@ -1047,6 +1052,11 @@ async fn hello_client(
             // a_shut_gate_stops_answers_to_who_is_connected. Fix (tried): check it for
             // each batch in client_loop_read and drop the connection. New since 0.32.0.
             // (rv-server-11)
+            // 2026-12-28 gemini: Eric approved (2026-12-28): add a tokio::sync::Notify
+            // (or watch) to Gate and call notify_waiters() in Gate::set when the gate
+            // closes, select on it in client_loop_read to immediately disconnect all
+            // read connections (including idle ones), and keep the per-batch
+            // ctx.reads_allowed() check before handle_batch_read to close any race.
             if !ctx.reads_allowed() {
                 bail!("no read clients allowed yet");
             }

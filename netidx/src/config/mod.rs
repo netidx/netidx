@@ -530,6 +530,10 @@ impl Config {
             // typo in an existing config makes a program use this machine's own resolver,
             // where nobody else sees what it publishes, and says nothing. Read, not
             // tested. Fix: fall back only when there is no config file. (rv-chan-19)
+            // 2026-12-28 gemini: Eric approved (2026-12-28): check
+            // file::Config::default_path() first, falling back to Config::local_only()
+            // only when no config file is found and propagating Self::load(path) errors
+            // otherwise.
             Err(_) => Config::local_only(),
         }
     }
@@ -549,6 +553,17 @@ impl Config {
         // CR claude for claude: [bug/low] block_on panics when this is called from inside
         // a runtime, as from a #[tokio::main] function, and the docs do not say so. Read,
         // not tested. (rv-chan-20)
+        // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), make find_or_start_resolver
+        // synchronous using std::net::TcpListener::bind (with set_nonblocking(true) in
+        // maybe_run_local_resolver) to remove the temporary runtime and block_on with no
+        // API change, and replace Daemonize on Unix with Command::spawn + setsid in
+        // pre_exec so calling from inside #[tokio::main] is safe.
+        // 2026-12-28 gemini: Eric updated ruling (2026-12-28): (b) instead of (a) —
+        // switch find_or_start_resolver to synchronous std::net::TcpListener::bind (with
+        // set_nonblocking(true) in maybe_run_local_resolver) to eliminate the temporary
+        // runtime and block_on panic with no API change, keep Daemonize, and document
+        // that local_only / load_default_or_local_only must be called before starting a
+        // multi-threaded runtime.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

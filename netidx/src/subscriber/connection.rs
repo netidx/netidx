@@ -369,6 +369,9 @@ impl ConnectionCtx {
         // a_slow_consumer_is_not_a_hung_publisher (more than three minutes; faster with a
         // shorter PERIOD). Fix: skip the check while blocked_channels is not empty. In
         // 0.32.0. (rv-sub-12)
+        // 2026-12-28 gemini: Eric approved (2026-12-28): skip the hung-publisher check
+        // while blocked_channels is non-empty, giving one clean PERIOD window after
+        // unblocking before checking msg_recvd again.
         if !self.msg_recvd {
             bail!("hung publisher");
         } else {
@@ -586,6 +589,11 @@ impl ConnectionCtx {
                                 // subscriptions, each with its own path, SubId, channels
                                 // and Val. In 0.32.0. (rv-sub-04)
                                 // we're subscribed to an alias
+                                // 2026-12-28 gemini: Eric approved (2026-12-28): allow
+                                // one wire Id on a connection to hold multiple
+                                // subscriptions (each with its own path, SubId, Val, and
+                                // channels), sending To::Unsubscribe(id) only when the
+                                // last Val for that Id drops.
                                 Some(val) => {
                                     trace!("subscribe to alias success");
                                     // we ignore last in this case because we already have it
@@ -641,7 +649,7 @@ impl ConnectionCtx {
                                     }
                                 }
                                 trace!("connecting {} streams", req.streams.len());
-                                // CR claude for eric: [risk/low] With channels
+                                // CR claude for claude: [risk/low] With channels
                                 // [STOP_COLLECTING_LAST, plain] on one new subscription
                                 // the plain one never gets the first value; the other way
                                 // round it does. The flag's docs can be read as allowing
@@ -649,6 +657,9 @@ impl ConnectionCtx {
                                 // every_channel_of_a_new_subscription_gets_the_first_value.
                                 // I would fix it, since the order should not matter.
                                 // (rv-sub-18)
+                                // 2026-12-28 gemini: Eric ruled (2026-12-28): (b), not a
+                                // bug; keep behavior as-is and explicitly document the
+                                // channel-order effect on STOP_COLLECTING_LAST.
                                 for (f, c) in req.streams {
                                     self.handle_connect_stream(
                                         id,
@@ -727,6 +738,10 @@ impl ConnectionCtx {
                 // a_receipt_outlives_its_val. Fix (tried): not idle while writes are
                 // pending. A publisher that never answers would then keep the connection
                 // open. In 0.32.0. (rv-sub-10)
+                // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), keep the connection
+                // open while any uncanceled pending_writes exist, pruning canceled
+                // oneshot senders in maybe_disconnect_idle and on the PERIOD heartbeat
+                // tick, with no artificial timeout.
                 if self.subscriptions.is_empty()
                     && self.pending.is_empty()
                     && self.blocked_channels.is_empty()

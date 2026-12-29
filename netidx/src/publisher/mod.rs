@@ -1552,6 +1552,9 @@ impl Publisher {
     // make PublisherWeak (with pub fn upgrade) and Publisher::downgrade pub (and export
     // PublisherWeak from publisher), and take PublisherInner::extended_auth in
     // Publisher::shutdown and drop it outside the lock. (rv-pub-23)
+    // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), make PublisherWeak (Debug, Clone,
+    // pub fn upgrade) and Publisher::downgrade public, and clear/drop extended_auth
+    // outside the lock in Publisher::shutdown.
     /// Set an extended authorization function for the publisher.
     ///
     /// `f` will be called on every subscription with the client, id, and

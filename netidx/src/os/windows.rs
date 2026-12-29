@@ -176,6 +176,8 @@ fn local_groups(user: &str) -> Result<Vec<ArcStr>> {
     // CR claude for claude: [bug/medium] Dropping the domain means a domain user is not
     // found, or gets the groups of a local account with the same name. Read, not tested.
     // Fix: ask with the full name. (rv-chan-23)
+    // 2026-12-28 gemini: Eric approved (2026-12-28): pass the full user name (including
+    // DOMAIN\) directly to NetUserGetLocalGroups instead of stripping the domain prefix.
     let sam = user.rsplit('\\').next().unwrap_or(user);
     let wuser = wide(sam);
     let mut buf: *mut u8 = std::ptr::null_mut();

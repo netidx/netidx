@@ -516,6 +516,9 @@ pub(crate) fn get_match<'a: 'b, 'b, U>(
     // used for *.eu.example.com. Test: the_closest_identity_is_used. Fix (tried): search
     // in reverse, and look in cached by exact key, or a cached shorter name hides the
     // longer one. In 0.32.0. (rv-chan-04)
+    // 2026-12-28 gemini: Eric approved (2026-12-28): switch get_match to longest/closest
+    // match as documented and look up cached by exact key so a shorter cached match
+    // cannot shadow a longer one.
     m.iter().find_map(|(k, v)| {
         if k == identity || identity.starts_with(k) { Some(v) } else { None }
     })
@@ -674,6 +677,9 @@ impl CachedAcceptor {
         // another name is not found, or another identity is used silently. Test:
         // the_default_identity_is_the_default. Fix: use the default identity's entry
         // directly. In 0.32.0. (rv-chan-17)
+        // 2026-12-28 gemini: Eric approved (2026-12-28): use the default identity's
+        // entry/key directly in CachedAcceptor::load(None) instead of looking up by
+        // certificate CN.
         let identity = identity.unwrap_or_else(|| &self.0.default_identity().name);
         self.0.load(identity, create_tls_acceptor)
     }

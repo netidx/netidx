@@ -256,6 +256,12 @@ pub(super) async fn run_republish(
     // member flushed() never returns. Test:
     // a_resolver_that_stops_answering_is_given_up_on. Fix (tried for republish): a
     // timeout that grows with the number of paths. In 0.32.0. (rv-client-09)
+    // 2026-12-28 gemini: Eric approved (2026-12-28): wrap the two TLS handshakes and
+    // heartbeat send in HELLO_TO (15s), and in run_republish use progress timeouts
+    // (resetting HELLO_TO per 1 MiB chunk flushed and per reply batch received,
+    // rather than one whole-republish deadline) so huge republishes making progress
+    // never time out while a quiet resolver times out in 15s (aborting the channel on
+    // timeout).
     let mut prefix_replies = RAWFROMWRITEPOOL.take();
     let mut replies = REPUBLISH_REPLIES.take();
     for msg in prefix.iter() {

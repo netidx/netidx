@@ -734,6 +734,11 @@ impl Store {
         // 2026-12-23 claude: Read, not tested: the numbers also start again when the
         // resolver restarts, so check_changed can miss a change across a restart.
         // Starting the counter from the clock would cover that.
+        // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), use a monotonic u64 counter
+        // per shard (starting at 1, never reused) and in ShardStore hash
+        // (random_server_epoch, cn_0, ..., cn_{S-1}) into a u64 instead of summing across
+        // shards, eliminating cross-shard sum collisions, overflow, and restart
+        // collisions.
         self.published_by_level
             .get(&Path::levels(path))
             .and_then(|l| l.get(path).map(|cn| *cn))

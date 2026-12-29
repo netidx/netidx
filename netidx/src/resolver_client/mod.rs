@@ -888,6 +888,12 @@ impl ResolverWrite {
                         // a_publisher_may_name_its_tls_identity. Fix: turn the name into
                         // an identity once, exactly, in one place. In 0.32.0.
                         // (rv-chan-09)
+                        // 2026-12-28 gemini: Eric approved (2026-12-28):
+                        // DesiredAuth::Tls { identity: Some(..) } takes the forward
+                        // config key as written in client.json (e.g. 'example.com'),
+                        // normalized/reversed in one lookup helper across
+                        // ResolverWrite::new, write_client/driver.rs, and
+                        // CachedAcceptor::load (exact key lookup for explicit identity).
                         bail!("specified identity is invalid")
                     }
                 }

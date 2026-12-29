@@ -336,6 +336,10 @@ async fn tls_publish_subscribe() {
     // certificates in cfg/tls expire on 2027-02-03, and every test that uses them
     // fails after that. Fix: make them when the tests run, or issue ones that last as
     // long as the CA (2045). (rv-test-01)
+    // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), generate ephemeral test certs
+    // at test time using rcgen (via workspace dev-dependency) in a shared
+    // #[cfg(test)] fixture so TLS tests never expire and work identically on Unix and
+    // Windows.
     #[cfg(unix)]
     let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver.json")
         .expect("load tls server config");

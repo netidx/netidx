@@ -193,6 +193,10 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
     // a_dropped_channel_lets_go_of_a_peer_that_stopped_reading. Fix: once the sender is
     // gone, give what is left a deadline. What a slow but live peer has not read by then
     // is lost. In 0.32.0. (rv-chan-11)
+    // 2026-12-28 gemini: Eric ruled (2026-12-28): (a1), give flush_task a 60s grace
+    // period to drain queued batches on normal WriteChannel/Channel drop, plus an
+    // immediate abort() used when dropping a peer that already timed out or errored so
+    // kicked clients release their socket and buffers immediately.
     task::spawn(async move {
         let res = loop {
             match rx.next().await {

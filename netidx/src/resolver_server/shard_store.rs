@@ -875,6 +875,10 @@ impl Store {
         // publisher from that address waits for it while holding the clinfos lock, which
         // stops every other publisher's hello. Read, not tested. Fix: a dead shard should
         // end the server, not one task. (rv-server-29)
+        // 2026-12-28 gemini: Eric approved (2026-12-28): monitor shard tasks from
+        // server_loop so if any shard dies while the server is running, server_loop logs
+        // an error and shuts down cleanly (closing clients and listener), and replace
+        // s.unwrap() in handle_clear with ?.
         .flat_map(|s| s.unwrap().into_iter().map(ToWrite::Unpublish))
         .collect::<Vec<_>>();
         published_paths.shuffle(&mut rng());

@@ -167,6 +167,9 @@ async fn poll(mut current: Config, path: Arc<FsPath>, tx: watch::Sender<Arc<Refe
                 // an_identity_added_since_startup_is_not_a_loaded_one. Fix (tried): keep
                 // the tls section we started with. The auth kinds probably have the
                 // reverse problem. New since 0.32.0. (rv-chan-18)
+                // 2026-12-28 gemini: Eric approved (2026-12-28): keep the startup
+                // baseline immutable (base, default_auth, startup auth_kind set, startup
+                // tls section) and only update the current addrs list on reload.
                 current = next;
                 let referral = Referral {
                     path: current.base.clone(),

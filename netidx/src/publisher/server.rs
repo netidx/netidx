@@ -103,6 +103,10 @@ fn subscribe(
     // allowed.is_some() and t.by_path.get(&path).copied() != allowed, send
     // From::NoSuchValue before falling through to t.default (and either check that before
     // returning Denied or narrow the doc). (rv-pub-24)
+    // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), fix Part 1 (send NoSuchValue
+    // before falling through to t.default when allowed.is_some() and by_path changed),
+    // keep returning Denied when f returns false, and narrow the doc on
+    // set_extended_authorization accordingly.
     match t.by_path.get(&path) {
         Some(id) if Some(*id) != allowed => {
             con.queue_send(&publisher::From::NoSuchValue(path))?
@@ -149,6 +153,9 @@ fn subscribe(
                     // can lose the right to write. Test:
                     // an_alias_does_not_take_away_write_permission. Fix (tried): take the
                     // union. In 0.32.0. (rv-pub-15)
+                    // 2026-12-28 gemini: Eric approved (2026-12-28): union (|=)
+                    // permissions in cl.subscribed when a client subscribes to an alias
+                    // of an already-subscribed Id.
                     cl.subscribed.insert(id, permissions);
                 }
                 let subs = BTreeSet::from_iter(
@@ -849,6 +856,11 @@ pub(super) async fn start(
                     // the_resolver_can_check_a_full_publisher. Fix (tried): apply the
                     // limit after the hello, with a cap of its own on unfinished hellos.
                     // In 0.32.0. (rv-pub-08)
+                    // 2026-12-28 gemini: Eric approved (2026-12-28): enforce max_clients
+                    // after reading Hello so Hello::ResolverAuthenticate runs without
+                    // consuming a client slot, gating concurrent unfinished hellos with
+                    // a separate semaphore capped at max_clients.clamp(64, 256) (bounded
+                    // by HELLO_TIMEOUT).
                     if pb.clients.len() < max_clients {
                         pb.clients.insert(clid, Client {
                             msg_queue: tx,
