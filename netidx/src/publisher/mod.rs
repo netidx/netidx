@@ -961,25 +961,35 @@ impl UpdateBatch {
         }
     }
 
-    /// Commit this batch, triggering all queued values to be
-    /// sent. Any subscriber that can't accept all the updates within
-    /// `timeout` will be disconnected, even if it is still reading.
-    /// What was queued for it before this commit, such as the first
-    /// values of its subscriptions, has to be sent in that time too.
-    pub async fn commit(mut self, timeout: Option<Duration>) {
+    fn commit_inner(
+        &mut self,
+        timeout: Option<Duration>,
+        mut blocked: Option<&mut LPooled<Vec<MsgQ>>>,
+    ) {
         let empty = self.updates.is_empty()
             && self.unsubscribes.as_ref().map(|v| v.len()).unwrap_or(0) == 0;
         if empty {
             return;
         }
-        let mut blocked: LPooled<Vec<MsgQ>> = LPooled::take();
-        {
-            let mut batch = BATCH.take();
-            let mut pb = self.origin.0.lock();
-            for m in self.updates.drain(..) {
-                match m {
-                    BatchMsg::Update(None, id, v) => {
-                        if let Some(pbl) = pb.by_id.get_mut(&id) {
+        let mut batch = BATCH.take();
+        let mut pb = self.origin.0.lock();
+        for m in self.updates.drain(..) {
+            match m {
+                BatchMsg::Update(None, id, v) => {
+                    if let Some(pbl) = pb.by_id.get_mut(&id) {
+                        for cl in pbl.subscribed.iter() {
+                            batch
+                                .entry(*cl)
+                                .or_insert_with(Update::new)
+                                .updates
+                                .push(publisher::From::Update(id, v.clone()));
+                        }
+                        pbl.current = v;
+                    }
+                }
+                BatchMsg::UpdateChanged(id, v) => {
+                    if let Some(pbl) = pb.by_id.get_mut(&id) {
+                        if pbl.current != v {
                             for cl in pbl.subscribed.iter() {
                                 batch
                                     .entry(*cl)
@@ -990,46 +1000,101 @@ impl UpdateBatch {
                             pbl.current = v;
                         }
                     }
-                    BatchMsg::UpdateChanged(id, v) => {
-                        if let Some(pbl) = pb.by_id.get_mut(&id) {
-                            if pbl.current != v {
-                                for cl in pbl.subscribed.iter() {
-                                    batch
-                                        .entry(*cl)
-                                        .or_insert_with(Update::new)
-                                        .updates
-                                        .push(publisher::From::Update(id, v.clone()));
-                                }
-                                pbl.current = v;
-                            }
-                        }
-                    }
-                    BatchMsg::Update(Some(cl), id, v) => batch
-                        .entry(cl)
-                        .or_insert_with(Update::new)
-                        .updates
-                        .push(publisher::From::Update(id, v)),
                 }
-            }
-            if let Some(usubs) = &mut self.unsubscribes {
-                for (cl, id) in usubs.drain(..) {
-                    batch.entry(cl).or_insert_with(Update::new).unsubscribe(id)
-                }
-            }
-            let cx = &mut Context::from_waker(noop_waker_ref());
-            let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
-            for (cl, batch) in batch.drain() {
-                if let Some(cl) = pb.clients.get_mut(&cl)
-                    && let Some(mut q) = cl.queue_update(deadline, batch)
-                    && q.poll_ready(cx).is_pending()
-                {
-                    blocked.push(q);
-                }
+                BatchMsg::Update(Some(cl), id, v) => batch
+                    .entry(cl)
+                    .or_insert_with(Update::new)
+                    .updates
+                    .push(publisher::From::Update(id, v)),
             }
         }
+        if let Some(usubs) = &mut self.unsubscribes {
+            for (cl, id) in usubs.drain(..) {
+                batch.entry(cl).or_insert_with(Update::new).unsubscribe(id)
+            }
+        }
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        for (cl, batch) in batch.drain() {
+            if let Some(cl) = pb.clients.get_mut(&cl)
+                && let Some(mut q) = cl.queue_update(deadline, batch)
+                && let Some(blocked) = blocked.as_deref_mut()
+                && q.poll_ready(cx).is_pending()
+            {
+                blocked.push(q);
+            }
+        }
+    }
+
+    /// Commit this batch, triggering all queued values to be
+    /// sent. Any subscriber that can't accept all the updates within
+    /// `timeout` will be disconnected, even if it is still reading.
+    /// What was queued for it before this commit, such as the first
+    /// values of its subscriptions, has to be sent in that time too.
+    ///
+    /// Once the batch is queued for every subscriber, the returned
+    /// future waits for any subscriber that has fallen behind to
+    /// catch up or be disconnected (pushback). If you don't want to
+    /// wait, see [`commit_without_pushback`](Self::commit_without_pushback).
+    pub async fn commit(mut self, timeout: Option<Duration>) {
+        let mut blocked: LPooled<Vec<MsgQ>> = LPooled::take();
+        self.commit_inner(timeout, Some(&mut blocked));
         for mut q in blocked.drain(..) {
             let _ = future::poll_fn(|cx| q.poll_ready(cx)).await;
         }
+    }
+
+    /// Commit this batch without waiting for slow subscribers.
+    ///
+    /// This does the same thing as [`commit`](Self::commit), except
+    /// that it returns as soon as the batch has been queued for every
+    /// subscriber. It never waits for a subscriber that has fallen
+    /// behind to catch up. It does not block, and it may be called
+    /// from outside the async runtime.
+    ///
+    /// `timeout` means the same as for `commit`: any subscriber that
+    /// can't accept all the updates in this batch (and anything queued
+    /// ahead of it) within `timeout` of the commit will be
+    /// disconnected, even if it is still reading.
+    ///
+    /// # Queues can grow without bound
+    ///
+    /// Since there is no pushback, nothing limits the number of
+    /// batches that can be queued for a subscriber that is consuming
+    /// them more slowly than you are committing them. It is your
+    /// responsibility to deal with that, either by limiting the rate
+    /// at which you commit, or by passing a `timeout` so that a
+    /// subscriber that falls too far behind is disconnected, which
+    /// frees everything queued for it. If `timeout` is `None`, the
+    /// queue of a subscriber that has stopped reading will grow for
+    /// as long as you keep committing.
+    ///
+    /// # You must yield to the runtime
+    ///
+    /// Committing only queues the batch. It is sent to each
+    /// subscriber by a task running on the async runtime. `commit`
+    /// yields to the runtime whenever a subscriber falls behind, but
+    /// this function never does. If you call it in a loop from an
+    /// async task, then that loop must regularly await something
+    /// that really does yield, for example `tokio::task::yield_now`
+    /// or a sleep.
+    ///
+    /// This matters most on a single threaded runtime, where the
+    /// tasks that send to subscribers can't run at all until your
+    /// task yields. A loop that commits without yielding sends
+    /// nothing, and every batch it commits stays in memory. Since the
+    /// timeout is measured from the time of the commit, the batches
+    /// also keep getting older while they wait. When the loop finally
+    /// does yield, every subscriber with a queued batch older than
+    /// its `timeout` is disconnected, even though none of them were
+    /// slow.
+    ///
+    /// On a multi threaded runtime the sending tasks can run on
+    /// other worker threads, so this is much less likely. It can
+    /// still happen if every worker thread is busy with tasks that
+    /// don't yield.
+    pub fn commit_without_pushback(mut self, timeout: Option<Duration>) {
+        self.commit_inner(timeout, None);
     }
 }
 
