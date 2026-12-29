@@ -367,7 +367,6 @@ impl WriteChannel {
     /// Immediately cancel the background flush task and drop all queued
     /// outgoing batches, releasing the socket and buffers without waiting for
     /// the normal drop drain grace period.
-    #[allow(dead_code)]
     pub(crate) fn abort(&mut self) {
         self.clear();
         self.to_flush.close_channel();
@@ -474,7 +473,6 @@ impl WriteChannel {
     /// queued chunk is accepted by `flush_task` or `flush_task` makes socket
     /// write progress. Aborts the channel and returns an error if `timeout`
     /// elapses with no progress.
-    #[allow(dead_code)]
     pub(crate) async fn flush_progress_timeout(
         &mut self,
         timeout: Duration,
@@ -711,7 +709,6 @@ impl ReadChannel {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn abort(&mut self) {
         self.buf = PBuf::empty();
         if let Some(stop) = self.stop.take() {
@@ -832,7 +829,6 @@ impl Channel {
         self.write.send_one(msg).await
     }
 
-    #[allow(dead_code)]
     pub(crate) fn bytes_queued(&self) -> usize {
         self.write.bytes_queued()
     }
@@ -841,20 +837,15 @@ impl Channel {
         self.write.bytes_written()
     }
 
+    #[cfg(test)]
     pub(crate) async fn flush(&mut self) -> Result<(), Error> {
         Ok(self.write.flush().await?)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn try_flush(&mut self) -> Result<bool> {
-        self.write.try_flush()
     }
 
     pub(crate) async fn flush_timeout(&mut self, timeout: Duration) -> Result<(), Error> {
         self.write.flush_timeout(timeout).await
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn flush_progress_timeout(
         &mut self,
         timeout: Duration,
@@ -866,7 +857,6 @@ impl Channel {
         res
     }
 
-    #[allow(dead_code)]
     pub(crate) fn abort(&mut self) {
         self.write.abort();
         self.read.abort();
