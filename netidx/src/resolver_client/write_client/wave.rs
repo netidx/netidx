@@ -951,6 +951,7 @@ impl Core {
                 Some(member_addr),
                 allow_hop,
                 extra_unpubs,
+                out,
             );
             if stranded {
                 warn!(
@@ -1138,6 +1139,7 @@ impl Core {
         publish_hops: &mut LPooled<Vec<(Target, WaveItem)>>,
         dirty_paths: &mut LPooled<Vec<Path>>,
         extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
+        out: &mut Vec<Output>,
     ) {
         let Some(key) = &item.key else { return };
         let is_cur = self.desired_seq(key) == Some(item.seq);
@@ -1150,9 +1152,10 @@ impl Core {
         let cur_gid = self.desired[key].group;
         let cur_target = self.groups[&cur_gid].target.clone();
         let walk = self.walk_for_key(now, &key.path, Some(&cur_target));
-        if let TargetDecision::Move(new_target) =
-            self.desired_target_for_key(now, key, Some(&cur_target), &walk)
-        {
+        let decision = self.desired_target_for_key(now, key, Some(&cur_target), &walk);
+        let mut skipped = walk.skipped_unconfirmed;
+        self.open_unconfirmed_members(now, &mut skipped, out);
+        if let TargetDecision::Move(new_target) = decision {
             let cur_members = self.target_members(&cur_target);
             let new_members = self.target_members(&new_target);
             let mut added_other: LPooled<Vec<SocketAddr>> = LPooled::take();
@@ -1417,6 +1420,7 @@ impl Core {
                                     &mut publish_hops,
                                     &mut dirty_paths,
                                     &mut extra_unpubs,
+                                    out,
                                 );
                             } else if PubKey::is_publish(&item.msg)
                                 && let Some(key) = &item.key
@@ -1632,6 +1636,7 @@ impl Core {
         let mut dirty: LPooled<Vec<Path>> = LPooled::take();
         let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
         let mut ensure_retry: LPooled<Vec<SocketAddr>> = LPooled::take();
+        let mut ensure_open: LPooled<Vec<SocketAddr>> = LPooled::take();
 
         for (idx, msg) in batch.iter().enumerate() {
             self.next_seq += 1;
@@ -1664,7 +1669,12 @@ impl Core {
                         self.finish_slot(now, ReqSlot::Send(req_id, idx), r, out);
                         continue;
                     }
-                    let target = self.route_publish_target(now, &key, &mut ensure_retry);
+                    let target = self.route_publish_target(
+                        now,
+                        &key,
+                        &mut ensure_retry,
+                        &mut ensure_open,
+                    );
                     self.next_hop_gen += 1;
                     let hop_gen = self.next_hop_gen;
                     if target == Target::Stranded {
@@ -1904,5 +1914,6 @@ impl Core {
         } else {
             self.launch_waves_by_target(now, by_target, 0, &[], out);
         }
+        self.open_unconfirmed_members(now, &mut ensure_open, out);
     }
 }

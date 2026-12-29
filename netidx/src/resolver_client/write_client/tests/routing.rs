@@ -567,6 +567,7 @@ fn plain_published_reply_from_reachable_default_member_readds_keeper() {
         &mut next_hops,
         &mut dirty,
         &mut unpubs,
+        &mut out,
     );
     assert!(unpubs.is_empty());
     assert_eq!(
@@ -781,6 +782,7 @@ fn stale_hop_publish_acceptance_unpublishes_untracked_member() {
         &mut next_hops,
         &mut dirty,
         &mut unpubs,
+        &mut out,
     );
     assert_eq!(
         unpubs.as_slice(),
@@ -831,6 +833,7 @@ fn plain_published_reply_drops_dead_unreferred_child_on_replace() {
         &mut next_hops,
         &mut dirty,
         &mut unpubs,
+        &mut out,
     );
     assert_eq!(
         core.groups[&core.desired[&key].group].target,
@@ -1858,7 +1861,9 @@ fn route_publish_target_clears_referrals_on_cycle() {
 
     assert!(core.walk_path(now, &key.path).cycle);
     let mut ensure_retry: LPooled<Vec<SocketAddr>> = LPooled::take();
-    let target = core.route_publish_target(now, &key, &mut ensure_retry);
+    let mut ensure_open: LPooled<Vec<SocketAddr>> = LPooled::take();
+    let target =
+        core.route_publish_target(now, &key, &mut ensure_retry, &mut ensure_open);
     assert_eq!(target, Target::Default);
     assert!(core.members[&r0].referred.is_empty());
     assert!(core.members[&c0].referred.is_empty());

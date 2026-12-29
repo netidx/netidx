@@ -52,25 +52,22 @@ fn walk_from_keeps_child_behind_failed_member_and_excludes_it_from_failed_keeper
     assert!(walk.cut_off_failed.contains(&m0));
     assert!(walk.behind_cut_off.contains(&c0));
     assert!(
+        !walk.up_keepers.contains(&m1),
+        "unconfirmed sibling m1 must not become a keeper while failed m0 holds a referral"
+    );
+    assert!(
         !walk.failed_keepers.contains(&m0),
         "cut_off_failed member must not also be added to failed_keepers"
     );
 
     let cur = Target::Cluster(MemberSet::from_slice(&[c0]));
-    match core.desired_target_for_key(now, &key, Some(&cur), &walk) {
-        TargetDecision::Move(Target::Cluster(set)) => {
-            assert!(set.contains(&c0), "c0 behind cut-off m0 must be kept");
-            assert!(!set.contains(&m0), "cut-off referrer m0 must not become a keeper");
-        }
-        other => panic!(
-            "expected Cluster containing c0 without m0, got {:?}",
-            match other {
-                TargetDecision::Keep => "Keep",
-                TargetDecision::Stranded => "Stranded",
-                TargetDecision::Move(_) => "Move",
-            }
+    assert!(
+        matches!(
+            core.desired_target_for_key(now, &key, Some(&cur), &walk),
+            TargetDecision::Keep
         ),
-    }
+        "c0 behind cut-off m0 must be kept without adding m0 or unconfirmed m1"
+    );
     // Case 2: m1 is confirmed up (unavailable = None) with no referral -> any_confirmed_up
     // is true, so m0 is a failed_keeper instead of cut_off_failed.
     core.members.get_mut(&m1).unwrap().unavailable = None;
@@ -1079,6 +1076,7 @@ fn absorb_cut_off_acceptor_checks_group_contains_not_member_holds_key() {
             &mut publish_hops,
             &mut dirty,
             &mut extra_unpubs,
+            &mut out,
         );
         assert!(
             !core.migrating.contains_key(&key),
@@ -1611,8 +1609,15 @@ fn apply_walk_for_key_move_releases_migrating_when_target_all_refused_or_failed(
     // apply_walk_for_key shrinks [c0, c1, c2] -> [c0] (added is empty); move_desired_to_group
     // puts c2 in migrating. Since c0 refused key, Move must release c2 immediately.
     let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
-    let (hop, stranded) =
-        core.apply_walk_for_key(now, &key, 1, Some(c1), true, &mut extra_unpubs);
+    let (hop, stranded) = core.apply_walk_for_key(
+        now,
+        &key,
+        1,
+        Some(c1),
+        true,
+        &mut extra_unpubs,
+        &mut out,
+    );
     assert!(hop.is_none());
     assert!(!stranded);
     assert!(
@@ -1670,4 +1675,244 @@ fn reconcile_key_list_move_releases_migrating_when_target_all_refused_or_failed(
         "reconcile_key_list Move branch must release migrating when new target is all refused/failed"
     );
     assert!(!core.members[&c1].holding.contains_key(&key));
+}
+
+#[test]
+fn walk_from_does_not_add_unconfirmed_sibling_when_connected_sibling_refers() {
+    let (d0, d1, root) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let default_ref = Arc::new(Referral::from(raw_referral("/a", &[d0, d1])));
+    let mut core = Core::new(default_ref, RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/d/v"), kind: PubKind::Val };
+    let cur = Target::Cluster(MemberSet::from_slice(&[root]));
+
+    for m in [d0, d1, root] {
+        core.ensure_member(now, m, false, &mut out);
+    }
+    {
+        let c = core.members.get_mut(&d0).unwrap();
+        c.unavailable = None;
+        c.mount = Some(Path::from("/a"));
+        c.referred.insert(
+            Path::from("/"),
+            MemberSet::from_slice(&[root]),
+            Some(now + Duration::from_secs(10)),
+        );
+    }
+    core.members.get_mut(&root).unwrap().unavailable =
+        Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+    assert!(matches!(core.members[&d1].unavailable, Some(Unavailable::Pending)));
+
+    // Confirmed-up d0 refers "/" -> [root] while d1 is Pending and root is Failed.
+    let walk_up = core.walk_for_key(now, &key.path, Some(&cur));
+    assert!(!walk_up.up_keepers.contains(&d1));
+    assert!(matches!(
+        core.desired_target_for_key(now, &key, Some(&cur), &walk_up),
+        TargetDecision::Keep
+    ));
+
+    // Reconnecting d0 with live referral "/" -> [root] while d1 is Pending.
+    core.members.get_mut(&d0).unwrap().reconnecting = true;
+    let walk_reconn = core.walk_for_key(now, &key.path, Some(&cur));
+    assert!(!walk_reconn.up_keepers.contains(&d1));
+    assert!(matches!(
+        core.desired_target_for_key(now, &key, Some(&cur), &walk_reconn),
+        TargetDecision::Keep
+    ));
+
+    // Reconnecting d0 after its referral TTL expires while d1 is Pending.
+    let later = now + Duration::from_secs(20);
+    let walk_reconn_exp = core.walk_path(later, &key.path);
+    assert!(walk_reconn_exp.default_cut_off);
+    assert!(!walk_reconn_exp.up_keepers.contains(&d1));
+    assert!(matches!(
+        core.desired_target_for_key(later, &key, Some(&cur), &walk_reconn_exp),
+        TargetDecision::Keep
+    ));
+}
+
+#[test]
+fn walk_from_repurposed_child_member_and_cycle_fallback_still_try_unconfirmed_peer() {
+    let (r0, d0, d1, c0) = (addr(1), addr(2), addr(3), addr(4));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let path = Path::from("/d/1");
+
+    // r0 refers /d -> [d0, d1]; d1 was repurposed to /a (refers "/" -> [c0]) while d0
+    // is unseen. Because [d0, d1] was reached via child referral /d, d1's parent referral
+    // "/" must not suppress d0 whether d1 is confirmed up or failed.
+    for m in [r0, d1, c0] {
+        core.ensure_member(now, m, false, &mut out);
+        core.members.get_mut(&m).unwrap().unavailable = None;
+    }
+    core.members.get_mut(&r0).unwrap().referred.insert(
+        Path::from("/d"),
+        MemberSet::from_slice(&[d0, d1]),
+        Some(now + Duration::from_secs(60)),
+    );
+    {
+        let con = core.members.get_mut(&d1).unwrap();
+        con.mount = Some(Path::from("/a"));
+        con.referred.insert(
+            Path::from("/"),
+            MemberSet::from_slice(&[c0]),
+            Some(now + Duration::from_secs(60)),
+        );
+    }
+    let walk_up = core.walk_path(now, &path);
+    assert!(walk_up.up_keepers.contains(&d0));
+
+    core.members.get_mut(&d1).unwrap().unavailable =
+        Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+    let walk_failed = core.walk_path(now, &path);
+    assert!(!walk_failed.cut_off);
+    assert!(walk_failed.up_keepers.contains(&d0));
+
+    // Downward sibling referral forming a cycle (r0 -> [d0, d1], d1 -> [c0] for /d/1,
+    // c0 -> [r0] for "/") falls back to skipped unconfirmed d0 instead of stranding.
+    {
+        let con = core.members.get_mut(&d1).unwrap();
+        con.unavailable = None;
+        con.mount = Some(Path::from("/d"));
+        con.referred.clear();
+        con.referred.insert(
+            Path::from("/d/1"),
+            MemberSet::from_slice(&[c0]),
+            Some(now + Duration::from_secs(60)),
+        );
+    }
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.mount = Some(Path::from("/other"));
+        con.referred.insert(
+            Path::from("/"),
+            MemberSet::from_slice(&[r0]),
+            Some(now + Duration::from_secs(60)),
+        );
+    }
+    let walk_cycle = core.walk_path(now, &path);
+    assert!(!walk_cycle.cycle);
+    assert_eq!(&*walk_cycle.up_keepers, &[d0]);
+}
+
+#[test]
+fn walk_callers_open_skipped_unconfirmed_siblings_without_merging_group() {
+    let (r0, m0, m1, c0) = (addr(1), addr(2), addr(3), addr(4));
+    let now = Instant::now();
+    let key = PubKey { path: Path::from("/a/b/1"), kind: PubKind::Val };
+    let msg = ToWrite::Publish(key.path.clone());
+
+    let setup = || {
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        for m in [r0, m0, c0] {
+            core.ensure_member(now, m, false, &mut out);
+            core.members.get_mut(&m).unwrap().unavailable = None;
+        }
+        core.members.get_mut(&r0).unwrap().referred.insert(
+            Path::from("/a"),
+            MemberSet::from_slice(&[m0, m1]),
+            Some(now + Duration::from_secs(60)),
+        );
+        core.members.get_mut(&m0).unwrap().mount = Some(Path::from("/a"));
+        core.members.get_mut(&m0).unwrap().referred.insert(
+            Path::from("/a/b"),
+            MemberSet::from_slice(&[c0]),
+            Some(now + Duration::from_secs(60)),
+        );
+        out.clear();
+        (core, out)
+    };
+
+    // 1. reconcile_key_list opens unseen m1 while keeping /a/b/1 on Cluster([c0]).
+    {
+        let (mut core, mut out) = setup();
+        let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+        core.desired.insert(key.clone(), DesiredMeta { group: cg, hop_gen: 0 });
+        core.groups.get_mut(&cg).unwrap().insert_published(key.clone(), (1, msg.clone()));
+        let mut keys: LPooled<Vec<(GroupId, PubKey, u64, ToWrite)>> = LPooled::take();
+        keys.push((cg, key.clone(), 1, msg.clone()));
+        core.reconcile_key_list(now, keys, &mut out);
+        assert_eq!(core.desired[&key].group, cg);
+        assert!(
+            out.iter().any(|o| matches!(o, Output::Open { addr, .. } if *addr == m1))
+        );
+    }
+
+    // 2. apply_walk_for_key opens unseen m1 without including m1 in the hop target.
+    {
+        let (mut core, mut out) = setup();
+        let dg = core.default_group;
+        core.desired.insert(key.clone(), DesiredMeta { group: dg, hop_gen: 0 });
+        core.groups.get_mut(&dg).unwrap().insert_published(key.clone(), (1, msg.clone()));
+        let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+        let (hop, stranded) = core.apply_walk_for_key(
+            now,
+            &key,
+            1,
+            Some(r0),
+            true,
+            &mut extra_unpubs,
+            &mut out,
+        );
+        assert!(!stranded);
+        assert_eq!(hop, Some(Target::Cluster(MemberSet::from_slice(&[c0]))));
+        assert!(
+            out.iter().any(|o| matches!(o, Output::Open { addr, .. } if *addr == m1))
+        );
+    }
+
+    // 3. handle_published_reply opens unseen m1 while moving /a/b/1 to Cluster([c0]).
+    {
+        let (mut core, mut out) = setup();
+        let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+        core.desired.insert(key.clone(), DesiredMeta { group: cg, hop_gen: 0 });
+        core.groups.get_mut(&cg).unwrap().insert_published(key.clone(), (1, msg.clone()));
+        let item = WaveItem {
+            req: None,
+            seq: 1,
+            msg: msg.clone(),
+            key: Some(key.clone()),
+            hop_gen: 0,
+            settled_for_caller: true,
+        };
+        let mut hops: LPooled<Vec<(Target, WaveItem)>> = LPooled::take();
+        let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+        let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+        core.handle_published_reply(
+            now,
+            c0,
+            &Target::Cluster(MemberSet::from_slice(&[c0])),
+            &item,
+            &mut hops,
+            &mut dirty,
+            &mut unpubs,
+            &mut out,
+        );
+        assert_eq!(core.desired[&key].group, cg);
+        assert!(
+            out.iter().any(|o| matches!(o, Output::Open { addr, .. } if *addr == m1))
+        );
+    }
+
+    // 4. route_publish_target records unseen m1 in ensure_open while keeping Cluster([c0]).
+    {
+        let (mut core, mut out) = setup();
+        let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+        core.desired.insert(key.clone(), DesiredMeta { group: cg, hop_gen: 0 });
+        core.groups.get_mut(&cg).unwrap().insert_published(key.clone(), (1, msg.clone()));
+        let mut ensure_retry: LPooled<Vec<SocketAddr>> = LPooled::take();
+        let mut ensure_open: LPooled<Vec<SocketAddr>> = LPooled::take();
+        let target =
+            core.route_publish_target(now, &key, &mut ensure_retry, &mut ensure_open);
+        assert_eq!(target, Target::Cluster(MemberSet::from_slice(&[c0])));
+        assert_eq!(&*ensure_open, &[m1]);
+        core.open_unconfirmed_members(now, &mut ensure_open, &mut out);
+        assert!(
+            out.iter().any(|o| matches!(o, Output::Open { addr, .. } if *addr == m1))
+        );
+    }
 }

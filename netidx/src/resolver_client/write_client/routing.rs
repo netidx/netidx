@@ -11,6 +11,9 @@ pub(super) struct PathWalk {
     pub(super) behind_cut_off: LPooled<Vec<SocketAddr>>,
     /// Every server reached in any cluster during the walk.
     pub(super) reached: LPooled<Vec<SocketAddr>>,
+    /// Unconfirmed (`None` or `Pending`) members omitted from `up_keepers` because a
+    /// sibling in their cluster holds a referral for `path`.
+    pub(super) skipped_unconfirmed: LPooled<Vec<SocketAddr>>,
     /// True if `default_set` itself has every member `Failed`.
     pub(super) default_cut_off: bool,
     /// True if any cluster encountered in the walk had every member `Failed`.
@@ -406,7 +409,13 @@ impl Core {
         if walk.default_cut_off
             && let Some(Target::Cluster(cur_set)) = cur_target
         {
-            return self.walk_from(now, cur_set.clone(), path);
+            let mut res = self.walk_from(now, cur_set.clone(), path);
+            for &m in walk.skipped_unconfirmed.iter() {
+                if !res.skipped_unconfirmed.contains(&m) {
+                    res.skipped_unconfirmed.push(m);
+                }
+            }
+            return res;
         }
         walk
     }
@@ -418,14 +427,16 @@ impl Core {
         let mut behind_cut_off: LPooled<Vec<SocketAddr>> = LPooled::take();
         let mut reached: LPooled<Vec<SocketAddr>> = LPooled::take();
         let mut visited: LPooled<Vec<SocketAddr>> = LPooled::take();
-        let mut queue: LPooled<VecDeque<(MemberSet, bool)>> = LPooled::take();
+        let mut skipped_unconfirmed: LPooled<Vec<SocketAddr>> = LPooled::take();
+        let mut queue: LPooled<VecDeque<(MemberSet, bool, bool)>> = LPooled::take();
         let mut default_cut_off = false;
         let mut cut_off = false;
         let mut saw_referral = false;
 
-        queue.push_back((start, true));
-        while let Some((cluster, is_default)) = queue.pop_front() {
-            let mut cluster_members: SmallVec<[(SocketAddr, Option<&MemberCon>); 4]> =
+        queue.push_back((start, true, false));
+        while let Some((cluster, is_default, is_child_ref)) = queue.pop_front() {
+            let mut connected: SmallVec<[(SocketAddr, &MemberCon); 4]> = SmallVec::new();
+            let mut unconfirmed: SmallVec<[(SocketAddr, Option<&MemberCon>); 4]> =
                 SmallVec::new();
             let mut cluster_failed: SmallVec<[(SocketAddr, &MemberCon); 4]> =
                 SmallVec::new();
@@ -439,22 +450,37 @@ impl Core {
                     Some(c) if matches!(c.unavailable, Some(Unavailable::Failed(_))) => {
                         cluster_failed.push((addr, c));
                     }
-                    Some(c) => {
-                        cluster_members.push((addr, Some(c)));
+                    Some(c) if c.unavailable.is_none() => {
+                        connected.push((addr, c));
                         if !c.reconnecting {
                             any_not_down = true;
-                            if c.unavailable.is_none() {
-                                any_confirmed_up = true;
-                            }
+                            any_confirmed_up = true;
                         }
                     }
-                    None => {
-                        cluster_members.push((addr, None));
+                    other => {
+                        unconfirmed.push((addr, other));
                         any_not_down = true;
                     }
                 }
             }
-            if !any_not_down {
+            let has_down_ref = |c: &MemberCon| {
+                let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
+                c.referred
+                    .lookup_any(mount, path)
+                    .is_some_and(|(rp, _)| !(is_child_ref && rp == "/"))
+            };
+            let down_has_ref = !any_confirmed_up
+                && (cluster_failed.iter().any(|&(_, c)| has_down_ref(c))
+                    || connected.iter().any(|&(_, c)| {
+                        let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
+                        c.referred.lookup(now, mount, path).is_none() && has_down_ref(c)
+                    }));
+            if !any_not_down || down_has_ref {
+                for (addr, _) in unconfirmed {
+                    if !skipped_unconfirmed.contains(&addr) {
+                        skipped_unconfirmed.push(addr);
+                    }
+                }
                 cut_off = true;
                 if is_default {
                     default_cut_off = true;
@@ -468,7 +494,8 @@ impl Core {
                 continue;
             }
             let mut cluster_has_keeper = false;
-            for (addr, con) in cluster_members {
+            let mut cluster_referred = false;
+            for (addr, c) in connected {
                 if visited.contains(&addr) {
                     if up_keepers.contains(&addr) {
                         cluster_has_keeper = true;
@@ -476,33 +503,60 @@ impl Core {
                     continue;
                 }
                 visited.push(addr);
-                let referral = con.and_then(|c| {
-                    let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
-                    c.referred.lookup(now, mount, path)
-                });
-                match referral {
+                let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
+                match c.referred.lookup(now, mount, path) {
                     None => {
                         if !up_keepers.contains(&addr) {
                             up_keepers.push(addr);
                         }
                         cluster_has_keeper = true;
                     }
-                    Some((_, next_set)) => {
+                    Some((ref_path, next_set)) => {
                         saw_referral = true;
+                        if !(is_child_ref && ref_path == "/") {
+                            cluster_referred = true;
+                        }
                         if !next_set.is_empty() {
-                            queue.push_back((next_set.clone(), false));
+                            queue.push_back((next_set.clone(), false, ref_path != "/"));
                         }
                     }
                 }
             }
-            if !any_confirmed_up {
-                for &(addr, c) in cluster_failed.iter() {
+            let mut unconfirmed_no_ref: SmallVec<[SocketAddr; 4]> = SmallVec::new();
+            for (addr, con) in unconfirmed {
+                if visited.contains(&addr) {
+                    if up_keepers.contains(&addr) {
+                        cluster_has_keeper = true;
+                    }
+                    continue;
+                }
+                let referral = con.and_then(|c| {
                     let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
-                    if c.referred.lookup_any(mount, path).is_some() {
-                        cut_off = true;
-                        if !cut_off_failed.contains(&addr) {
-                            cut_off_failed.push(addr);
+                    c.referred.lookup(now, mount, path)
+                });
+                match referral {
+                    Some((ref_path, next_set)) => {
+                        visited.push(addr);
+                        saw_referral = true;
+                        if !next_set.is_empty() {
+                            queue.push_back((next_set.clone(), false, ref_path != "/"));
                         }
+                    }
+                    None => unconfirmed_no_ref.push(addr),
+                }
+            }
+            if cluster_has_keeper || !cluster_referred {
+                for addr in unconfirmed_no_ref {
+                    visited.push(addr);
+                    if !up_keepers.contains(&addr) {
+                        up_keepers.push(addr);
+                    }
+                    cluster_has_keeper = true;
+                }
+            } else {
+                for addr in unconfirmed_no_ref {
+                    if !skipped_unconfirmed.contains(&addr) {
+                        skipped_unconfirmed.push(addr);
                     }
                 }
             }
@@ -512,6 +566,14 @@ impl Core {
                     {
                         failed_keepers.push(addr);
                     }
+                }
+            }
+        }
+
+        if up_keepers.is_empty() && !cut_off && !skipped_unconfirmed.is_empty() {
+            for addr in skipped_unconfirmed.drain(..) {
+                if !up_keepers.contains(&addr) {
+                    up_keepers.push(addr);
                 }
             }
         }
@@ -547,6 +609,7 @@ impl Core {
             cut_off_failed,
             behind_cut_off,
             reached,
+            skipped_unconfirmed,
             default_cut_off,
             cut_off,
             cycle,
@@ -637,11 +700,34 @@ impl Core {
         }
     }
 
+    pub(super) fn open_unconfirmed_members(
+        &mut self,
+        now: Instant,
+        addrs: &mut LPooled<Vec<SocketAddr>>,
+        out: &mut Vec<Output>,
+    ) {
+        for m in addrs.drain(..) {
+            let needs_open = match self.members.get(&m) {
+                None => true,
+                Some(c) => {
+                    matches!(c.unavailable, Some(Unavailable::Pending))
+                        && matches!(c.state, ConnState::Idle)
+                        && c.retry_at.is_none()
+                }
+            };
+            if needs_open {
+                self.ensure_member(now, m, false, out);
+                self.open_member(m, out);
+            }
+        }
+    }
+
     pub(super) fn route_publish_target(
         &mut self,
         now: Instant,
         key: &PubKey,
         ensure_retry: &mut LPooled<Vec<SocketAddr>>,
+        ensure_open: &mut LPooled<Vec<SocketAddr>>,
     ) -> Target {
         let cur_target =
             self.desired.get(&key).map(|m| self.groups[&m.group].target.clone());
@@ -649,6 +735,11 @@ impl Core {
         for &m in walk.reached.iter() {
             if self.is_member_failed(m) && !ensure_retry.contains(&m) {
                 ensure_retry.push(m);
+            }
+        }
+        for &m in walk.skipped_unconfirmed.iter() {
+            if !ensure_open.contains(&m) {
+                ensure_open.push(m);
             }
         }
         if walk.cycle {
@@ -684,12 +775,15 @@ impl Core {
         referrer: Option<SocketAddr>,
         allow_hop: bool,
         extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
+        out: &mut Vec<Output>,
     ) -> (Option<Target>, bool) {
         let cur_gid = self.desired[key].group;
         let cur_target = self.groups[&cur_gid].target.clone();
         let cur_members = self.target_members(&cur_target);
         let walk = self.walk_for_key(now, &key.path, Some(&cur_target));
         let decision = self.desired_target_for_key(now, key, Some(&cur_target), &walk);
+        let mut skipped = walk.skipped_unconfirmed;
+        self.open_unconfirmed_members(now, &mut skipped, out);
 
         self.next_hop_gen += 1;
         let hop_gen = self.next_hop_gen;
@@ -804,6 +898,7 @@ impl Core {
         let mut dirty: LPooled<Vec<Path>> = LPooled::take();
         let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
         let mut ensure_retry: LPooled<Vec<SocketAddr>> = LPooled::take();
+        let mut ensure_open: LPooled<Vec<SocketAddr>> = LPooled::take();
 
         for (cur_gid, key, seq, msg) in keys.drain(..) {
             let Some(meta) = self.desired.get(&key) else { continue };
@@ -821,6 +916,11 @@ impl Core {
             for &m in walk.reached.iter() {
                 if self.is_member_failed(m) && !ensure_retry.contains(&m) {
                     ensure_retry.push(m);
+                }
+            }
+            for &m in walk.skipped_unconfirmed.iter() {
+                if !ensure_open.contains(&m) {
+                    ensure_open.push(m);
                 }
             }
             match self.desired_target_for_key(now, &key, Some(&cur_target), &walk) {
@@ -932,6 +1032,7 @@ impl Core {
             self.sync_paths_errors(dirty.drain(..), out);
         }
         self.launch_waves_by_target(now, by_target, 0, &[], out);
+        self.open_unconfirmed_members(now, &mut ensure_open, out);
     }
 
     pub(super) fn reconcile_group(
@@ -2145,6 +2246,7 @@ impl Core {
                 Some(addr),
                 allow_hop,
                 &mut extra_unpubs,
+                out,
             );
             if let Some(target) = hop_target {
                 let hop_gen = self.desired[&key].hop_gen;

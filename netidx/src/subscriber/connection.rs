@@ -372,7 +372,6 @@ pub(super) struct ConnectionCtx {
     from_sub: BatchReceiver<ToCon>,
     pending: AHashMap<Path, SubscribeValRequest>,
     subscriptions: IntMap<Id, SmallVec<[Sub; 1]>>,
-    deferred_unsubscribes: IntSet<Id>,
     pending_unsubscribes: IntMap<Id, usize>,
     msg_recvd: bool,
     pending_flushes: Vec<oneshot::Sender<()>>,
@@ -407,7 +406,6 @@ impl ConnectionCtx {
             from_sub,
             pending: AHashMap::default(),
             subscriptions: IntMap::default(),
-            deferred_unsubscribes: IntSet::default(),
             pending_unsubscribes: IntMap::default(),
             msg_recvd: false,
             pending_flushes: Vec::new(),
@@ -441,7 +439,7 @@ impl ConnectionCtx {
         }
     }
 
-    // CR claude for gemini: [bug/medium] Holds an Unsubscribe back while any subscribe is
+    // XCR claude for gemini: [bug/medium] Holds an Unsubscribe back while any subscribe is
     // waiting, so with steady subscribes it is never sent. 8 tasks that each subscribe to
     // one value at a time and drop it, 20 ms from the publisher, held 869 values after 6 s,
     // and 8 on 01d03adf. This was my suggestion in (rv-sub-23). Test:
@@ -452,38 +450,21 @@ impl ConnectionCtx {
     // dropping_a_val_leaves_a_subscribe_to_its_alias then has to answer the second
     // Subscribe, and deferred_unsubscribe_flushes_when_pending_subscribe_ends checks for the
     // holding back itself, so it can go. (rv-sub-26)
+    // 2026-12-29 gemini: Removed deferred_unsubscribes in
+    // netidx/src/subscriber/connection.rs so queue_unsubscribe sends To::Unsubscribe
+    // immediately, and when From::Subscribed arrives for an id in pending_unsubscribes,
+    // process_batch re-sends To::Subscribe and keeps the request pending until the
+    // unsubscribe completes. Regression tests:
+    // dropped_values_are_unsubscribed_while_others_are_subscribed,
+    // dropping_a_val_leaves_a_subscribe_to_its_alias.
     fn queue_unsubscribe(&mut self, write_con: &mut WriteChannel, id: Id) -> Result<()> {
-        if self.pending.is_empty() {
-            info!("unsubscribe {:?}", id);
-            write_con.queue_send(&To::Unsubscribe(id))?;
-            *self.pending_unsubscribes.entry(id).or_insert(0) += 1;
-        } else {
-            self.deferred_unsubscribes.insert(id);
-        }
+        info!("unsubscribe {:?}", id);
+        write_con.queue_send(&To::Unsubscribe(id))?;
+        *self.pending_unsubscribes.entry(id).or_insert(0) += 1;
         Ok(())
     }
 
-    fn flush_deferred_unsubscribes(
-        &mut self,
-        write_con: &mut WriteChannel,
-    ) -> Result<()> {
-        if self.pending.is_empty() && !self.deferred_unsubscribes.is_empty() {
-            for id in self.deferred_unsubscribes.drain() {
-                if !self.subscriptions.contains_key(&id) {
-                    info!("unsubscribe {:?}", id);
-                    write_con.queue_send(&To::Unsubscribe(id))?;
-                    *self.pending_unsubscribes.entry(id).or_insert(0) += 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_heartbeat(
-        &mut self,
-        write_con: &mut WriteChannel,
-        now: Instant,
-    ) -> Result<()> {
+    fn handle_heartbeat(&mut self, now: Instant) -> Result<()> {
         if !self.blocked_channels.is_empty() {
             self.msg_recvd = true;
         } else if !self.msg_recvd {
@@ -505,7 +486,6 @@ impl ConnectionCtx {
                 let _ = req.finished.send(Err(SubscribeError::SubscribeTimeout.err()));
             }
         }
-        self.flush_deferred_unsubscribes(write_con)?;
         Ok(())
     }
 
@@ -749,60 +729,84 @@ impl ConnectionCtx {
                         }
                     }
                 }
-                From::Subscribed(p, id, m) => match self.pending.remove(&p) {
-                    None => {
-                        trace!("subscribed for id with no subscription");
-                        if !self.subscriptions.contains_key(&id) {
-                            self.queue_unsubscribe(con, id)?;
-                        }
-                    }
-                    Some(req) => {
-                        trace!("subscribe success");
-                        let val_id = ValId::new();
-                        let last = TArc::new(Mutex::new(Event::Update(m)));
-                        let s = Val(Arc::new(ValInner {
-                            val_id,
-                            sub_id: req.sub_id,
-                            id,
-                            dead: AtomicU64::new(0),
-                            connection: req.con,
-                            last: last.clone(),
-                        }));
-                        match req.finished.send(Ok(s.clone())) {
-                            Err(e) => {
-                                trace!("could not deliver finished subscription {:?}", e);
-                                s.mark_dead(SubscribeError::Dropped);
-                                if !self.subscriptions.contains_key(&id) {
-                                    self.queue_unsubscribe(con, id)?;
-                                }
+                From::Subscribed(p, id, m) => {
+                    if self.pending_unsubscribes.contains_key(&id) {
+                        if let Some(req) = self.pending.get(&p) {
+                            if req.finished.is_canceled() {
+                                self.pending.remove(&p);
+                            } else {
+                                info!(
+                                    "re-subscribing {p} after in-flight unsubscribe of {id:?}"
+                                );
+                                let m = To::Subscribe {
+                                    path: req.path.clone(),
+                                    resolver: req.resolver,
+                                    timestamp: req.timestamp,
+                                    permissions: req.permissions,
+                                    token: req.token.clone(),
+                                };
+                                con.queue_send(&m)?;
                             }
-                            Ok(()) => {
-                                trace!("storing finished subscription");
-                                self.subscriptions.entry(id).or_default().push(Sub {
-                                    val_id,
-                                    pending_id: req.pending_id,
-                                    path: req.path,
-                                    sub_id: req.sub_id,
-                                    last: Some(last),
-                                    streams: SmallVec::new(),
-                                    val: s.downgrade(),
-                                });
-                                trace!("connecting {} streams", req.streams.len());
-                                for (f, c) in req.streams {
-                                    self.handle_connect_stream(
-                                        id,
+                        }
+                        continue;
+                    }
+                    match self.pending.remove(&p) {
+                        None => {
+                            trace!("subscribed for id with no subscription");
+                            if !self.subscriptions.contains_key(&id) {
+                                self.queue_unsubscribe(con, id)?;
+                            }
+                        }
+                        Some(req) => {
+                            trace!("subscribe success");
+                            let val_id = ValId::new();
+                            let last = TArc::new(Mutex::new(Event::Update(m)));
+                            let s = Val(Arc::new(ValInner {
+                                val_id,
+                                sub_id: req.sub_id,
+                                id,
+                                dead: AtomicU64::new(0),
+                                connection: req.con,
+                                last: last.clone(),
+                            }));
+                            match req.finished.send(Ok(s.clone())) {
+                                Err(e) => {
+                                    trace!(
+                                        "could not deliver finished subscription {:?}",
+                                        e
+                                    );
+                                    s.mark_dead(SubscribeError::Dropped);
+                                    if !self.subscriptions.contains_key(&id) {
+                                        self.queue_unsubscribe(con, id)?;
+                                    }
+                                }
+                                Ok(()) => {
+                                    trace!("storing finished subscription");
+                                    self.subscriptions.entry(id).or_default().push(Sub {
                                         val_id,
-                                        c,
-                                        f | UpdatesFlags::BEGIN_WITH_LAST,
-                                    )?;
+                                        pending_id: req.pending_id,
+                                        path: req.path,
+                                        sub_id: req.sub_id,
+                                        last: Some(last),
+                                        streams: SmallVec::new(),
+                                        val: s.downgrade(),
+                                    });
+                                    trace!("connecting {} streams", req.streams.len());
+                                    for (f, c) in req.streams {
+                                        self.handle_connect_stream(
+                                            id,
+                                            val_id,
+                                            c,
+                                            f | UpdatesFlags::BEGIN_WITH_LAST,
+                                        )?;
+                                    }
                                 }
                             }
                         }
                     }
-                },
+                }
             }
         }
-        self.flush_deferred_unsubscribes(con)?;
         self.send_updates();
         if !unsub_subs.is_empty() {
             let mut t = subscriber.0.lock();
@@ -890,13 +894,11 @@ impl ConnectionCtx {
             Some(subscriber) => {
                 self.prune_pending_writes();
                 self.pending.retain(|_, req| !req.finished.is_canceled());
-                self.flush_deferred_unsubscribes(write_con)?;
                 if self.subscriptions.is_empty()
                     && self.pending.is_empty()
                     && self.blocked_channels.is_empty()
                     && self.pending_writes.is_empty()
                     && self.pending_flushes.is_empty()
-                    && self.deferred_unsubscribes.is_empty()
                     && self.pending_unsubscribes.is_empty()
                     && write_con.bytes_queued() == 0
                 {
@@ -1001,7 +1003,7 @@ impl ConnectionCtx {
                 },
                 r = flush(write_con, &mut self.pending_flushes).fuse() => r?,
                 now = periodic.tick().fuse() => {
-                    self.handle_heartbeat(write_con, now)?;
+                    self.handle_heartbeat(now)?;
                     if !self.maybe_disconnect_idle(write_con)? {
                         break Ok(())
                     }
@@ -1240,7 +1242,7 @@ mod review {
         let first = c.subscribe("/slow", Duration::from_millis(1));
         time::sleep(Duration::from_millis(10)).await;
         c.ctx.msg_recvd = true;
-        c.ctx.handle_heartbeat(&mut c.write, Instant::now())?;
+        c.ctx.handle_heartbeat(Instant::now())?;
         println!("the first ends with {:?}", first.await?.map(|v| v.last()));
         let second = c.subscribe("/slow", Duration::from_secs(100));
         c.sent().await;
@@ -1413,7 +1415,7 @@ mod review {
         // Canceling the receipt lets heartbeat + maybe_disconnect_idle prune it and go idle.
         drop(receipt);
         c.ctx.msg_recvd = true;
-        c.ctx.handle_heartbeat(&mut c.write, Instant::now())?;
+        c.ctx.handle_heartbeat(Instant::now())?;
         assert!(c.ctx.pending_writes.is_empty());
         assert!(!c.ctx.maybe_disconnect_idle(&mut c.write)?);
         Ok(())
@@ -1451,30 +1453,6 @@ mod review {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn deferred_unsubscribe_flushes_when_pending_subscribe_ends() -> Result<()> {
-        let env = crate::InternalOnly::new().await?;
-        let mut c = Ctx::new(env.subscriber());
-        let first = c.subscribe("/a", Duration::from_secs(100));
-        let id_a = Id::new();
-        c.from_publisher([From::Subscribed(Path::from("/a"), id_a, Value::I64(1))]);
-        let a = first.await??;
-        let _ = c.sent().await;
-
-        let second = c.subscribe("/b", Duration::from_secs(100));
-        drop(a);
-        c.from_sub();
-        let sent = c.sent().await;
-        assert!(!sent.contains(&To::Unsubscribe(id_a)));
-
-        let id_b = Id::new();
-        c.from_publisher([From::Subscribed(Path::from("/b"), id_b, Value::I64(2))]);
-        let _b = second.await??;
-        let sent = c.sent().await;
-        assert!(sent.contains(&To::Unsubscribe(id_a)));
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn dropping_a_val_leaves_a_subscribe_to_its_alias() -> Result<()> {
         let env = crate::InternalOnly::new().await?;
         let mut c = Ctx::new(env.subscriber());
@@ -1482,16 +1460,26 @@ mod review {
         let id = Id::new();
         c.from_publisher([From::Subscribed(Path::from("/a"), id, Value::I64(1))]);
         let a = first.await??;
+        let _ = c.sent().await;
         let second = c.subscribe("/b", Duration::from_secs(100));
         drop(a);
         c.from_sub();
         let sent = c.sent().await;
-        // what the publisher answers, in order
-        let mut answers = vec![From::Subscribed(Path::from("/b"), id, Value::I64(1))];
-        if sent.contains(&To::Unsubscribe(id)) {
-            answers.push(From::Unsubscribed(id))
-        }
-        c.from_publisher(answers);
+        assert!(sent.contains(&To::Unsubscribe(id)));
+        // what the publisher answers, in order: Subscribe(/b) then Unsubscribe(id)
+        c.from_publisher([
+            From::Subscribed(Path::from("/b"), id, Value::I64(1)),
+            From::Unsubscribed(id),
+        ]);
+        // Subscriber must re-send Subscribe(/b) after seeing Subscribed while Unsubscribe
+        // was in flight, and answering that second Subscribe completes /b cleanly.
+        let retry = c.sent().await;
+        assert!(
+            retry.iter().any(
+                |m| matches!(m, To::Subscribe { path, .. } if path.as_ref() == "/b")
+            )
+        );
+        c.from_publisher([From::Subscribed(Path::from("/b"), id, Value::I64(1))]);
         let b = second.await??;
         assert_eq!(b.last(), Event::Update(Value::I64(1)));
         Ok(())
