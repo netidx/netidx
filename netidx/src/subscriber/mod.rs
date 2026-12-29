@@ -290,6 +290,7 @@ atomic_id!(SubId);
 atomic_id!(SubscriberId);
 atomic_id!(ConId);
 atomic_id!(ValId);
+atomic_id!(PendingId);
 
 bitflags! {
     /// Flags controlling update delivery behavior.
@@ -337,6 +338,7 @@ type Streams = SmallVec<[(UpdatesFlags, WUpdateChan); 1]>;
 struct SubscribeValRequest {
     path: Path,
     sub_id: SubId,
+    pending_id: PendingId,
     timestamp: u64,
     permissions: u32,
     token: Bytes,
@@ -804,6 +806,7 @@ impl Dval {
 /// for it.
 #[derive(Debug)]
 struct PendingSub {
+    id: PendingId,
     sub_id: SubId,
     waiters: SmallVec<[oneshot::Sender<Result<Val>>; 1]>,
 }
@@ -815,8 +818,8 @@ enum SubStatus {
 }
 
 impl SubStatus {
-    fn pending(sub_id: SubId) -> Self {
-        Self::Pending(Box::new(PendingSub { sub_id, waiters: SmallVec::new() }))
+    fn pending(id: PendingId, sub_id: SubId) -> Self {
+        Self::Pending(Box::new(PendingSub { id, sub_id, waiters: SmallVec::new() }))
     }
 
     /// The id the path's events carry, while a `Val` for it lives or is
@@ -1872,17 +1875,32 @@ impl Subscriber {
         struct PendingGuard {
             sub: Subscriber,
             path: Path,
+            pending_id: PendingId,
             active: bool,
         }
 
         impl PendingGuard {
-            fn new(sub: Subscriber, path: Path) -> Self {
-                Self { sub, path, active: true }
+            fn new(sub: Subscriber, path: Path, pending_id: PendingId) -> Self {
+                Self { sub, path, pending_id, active: true }
+            }
+
+            fn take_matching(&self, t: &mut SubscriberInner) -> Option<SubStatus> {
+                match t.subscribed.entry(self.path.clone()) {
+                    Entry::Occupied(e)
+                        if matches!(
+                            e.get(),
+                            SubStatus::Pending(p) if p.id == self.pending_id
+                        ) =>
+                    {
+                        Some(e.remove())
+                    }
+                    _ => None,
+                }
             }
 
             fn finish(mut self, t: &mut SubscriberInner) -> Option<SubStatus> {
                 self.active = false;
-                t.subscribed.remove(&self.path)
+                self.take_matching(t)
             }
 
             fn resolve_live(
@@ -1891,9 +1909,17 @@ impl Subscriber {
                 val: &Val,
             ) -> Option<SubStatus> {
                 self.active = false;
-                t.subscribed
-                    .get_mut(&self.path)
-                    .map(|e| mem::replace(e, SubStatus::Subscribed(val.downgrade())))
+                match t.subscribed.get_mut(&self.path) {
+                    Some(e)
+                        if matches!(
+                            &*e,
+                            SubStatus::Pending(p) if p.id == self.pending_id
+                        ) =>
+                    {
+                        Some(mem::replace(e, SubStatus::Subscribed(val.downgrade())))
+                    }
+                    _ => None,
+                }
             }
         }
 
@@ -1901,14 +1927,9 @@ impl Subscriber {
             fn drop(&mut self) {
                 if self.active {
                     let mut t = self.sub.0.lock();
-                    if let Some(st) = t.subscribed.remove(&self.path) {
-                        match st {
-                            SubStatus::Subscribed(_) => unreachable!(),
-                            SubStatus::Pending(p) => {
-                                let e = SubscribeError::Dropped.err();
-                                fanout(&e, &self.path, p.waiters);
-                            }
-                        }
+                    if let Some(SubStatus::Pending(p)) = self.take_matching(&mut t) {
+                        let e = SubscribeError::Dropped.err();
+                        fanout(&e, &self.path, p.waiters);
                     }
                 }
             }
@@ -1989,8 +2010,10 @@ impl Subscriber {
                         // waiters. Tests:
                         // test::subscriber_review::a_cancelled_subscribe_leaves_the_path_usable,
                         // subscriber::review::cancelled_subscribe_fails_waiter_and_frees_path.
-                        e.insert(SubStatus::pending(sub_id));
-                        let guard = PendingGuard::new(self.clone(), p.clone());
+                        let pending_id = PendingId::new();
+                        e.insert(SubStatus::pending(pending_id, sub_id));
+                        let guard =
+                            PendingGuard::new(self.clone(), p.clone(), pending_id);
                         pending.insert(p, St::Resolve(sub_id, streams, guard));
                     }
                     Entry::Occupied(mut e) => match e.get_mut() {
@@ -2005,8 +2028,13 @@ impl Subscriber {
                                 pending.insert(p, St::Subscribed(r, streams));
                             }
                             _ => {
-                                e.insert(SubStatus::pending(sub_id));
-                                let guard = PendingGuard::new(self.clone(), p.clone());
+                                let pending_id = PendingId::new();
+                                e.insert(SubStatus::pending(pending_id, sub_id));
+                                let guard = PendingGuard::new(
+                                    self.clone(),
+                                    p.clone(),
+                                    pending_id,
+                                );
                                 pending.insert(p, St::Resolve(sub_id, streams, guard));
                             }
                         },
@@ -2109,9 +2137,11 @@ impl Subscriber {
                                     }
                                     _ => unreachable!(),
                                 };
+                                let pending_id = guard.pending_id;
                                 let r = con.send(ToCon::Subscribe(SubscribeValRequest {
                                     path: p.clone(),
                                     sub_id,
+                                    pending_id,
                                     timestamp: resolved.timestamp,
                                     permissions: resolved.permissions as u32,
                                     token: ch.token,

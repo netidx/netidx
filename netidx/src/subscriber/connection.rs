@@ -1,7 +1,8 @@
 use super::{
-    BATCHES, ConId, DECODE_BATCHES, DvDead, DvState, DvalWeak, Event, SubId, SubStatus,
-    SubscribeError, SubscribeErrors, SubscribeValRequest, Subscriber, SubscriberInner,
-    SubscriberWeak, ToCon, UpdatesFlags, Val, ValId, ValInner, ValWeak, WUpdateChan,
+    BATCHES, ConId, DECODE_BATCHES, DvDead, DvState, DvalWeak, Event, PendingId, SubId,
+    SubStatus, SubscribeError, SubscribeErrors, SubscribeValRequest, Subscriber,
+    SubscriberInner, SubscriberWeak, ToCon, UpdatesFlags, Val, ValId, ValInner, ValWeak,
+    WUpdateChan,
 };
 pub use crate::protocol::value::{FromValue, Value};
 pub use crate::resolver_client::DesiredAuth;
@@ -56,6 +57,7 @@ use triomphe::Arc as TArc;
 #[derive(Debug)]
 struct Sub {
     val_id: ValId,
+    pending_id: PendingId,
     path: Path,
     sub_id: SubId,
     streams: SmallVec<[(ChanId, WUpdateChan); 1]>,
@@ -200,9 +202,15 @@ fn unsubscribe(
             let _ = subscriber.trigger_resub.unbounded_send(());
         }
     }
-    match subscriber.subscribed.entry(sub.path) {
+    match subscriber.subscribed.entry(sub.path.clone()) {
         Entry::Vacant(_) => (),
         Entry::Occupied(e) => match e.get() {
+            SubStatus::Pending(p) if p.id == sub.pending_id => {
+                if let SubStatus::Pending(p) = e.remove() {
+                    let err = reason.err();
+                    super::fanout(&err, &sub.path, p.waiters);
+                }
+            }
             SubStatus::Pending(_) => (),
             SubStatus::Subscribed(s) => match s.upgrade() {
                 None => {
@@ -597,6 +605,14 @@ impl ConnectionCtx {
                                 match t.subscribed.entry(sub.path) {
                                     Entry::Vacant(_) => (),
                                     Entry::Occupied(se) => match se.get() {
+                                        SubStatus::Pending(p)
+                                            if p.id == sub.pending_id =>
+                                        {
+                                            if let SubStatus::Pending(p) = se.remove() {
+                                                let err = SubscribeError::Dropped.err();
+                                                super::fanout(&err, &path, p.waiters);
+                                            }
+                                        }
                                         SubStatus::Pending(_) => (),
                                         SubStatus::Subscribed(s) => match s.upgrade() {
                                             None => {
@@ -810,6 +826,7 @@ impl ConnectionCtx {
                                     trace!("storing finished subscription");
                                     self.subscriptions.entry(id).or_default().push(Sub {
                                         val_id,
+                                        pending_id: req.pending_id,
                                         path: req.path,
                                         sub_id: req.sub_id,
                                         last: Some(last),
@@ -1221,6 +1238,7 @@ mod review {
             self.to_con.send(ToCon::Subscribe(SubscribeValRequest {
                 path: Path::from(String::from(path)),
                 sub_id: SubId::new(),
+                pending_id: PendingId::new(),
                 timestamp: 0,
                 permissions: 0,
                 token: Bytes::new(),
@@ -1584,6 +1602,94 @@ mod review {
         assert_eq!(b3[0].1, Event::Unsubscribed);
         drain.await?;
         drop(val);
+        Ok(())
+    }
+
+    /// rv-sub-05: when an uncollected Val dies while its PendingSub entry is
+    /// still in SubscriberInner::subscribed, unsubscribe clears that matching
+    /// PendingId entry immediately (and fans out to its waiters) without
+    /// touching a newer PendingId entry for the same path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unsubscribe_clears_matching_pending_id_and_leaves_newer_pending()
+    -> Result<()> {
+        let env = crate::InternalOnly::new().await?;
+        let sub = env.subscriber();
+        let mut c = Ctx::new(sub);
+        let path = Path::from("/rv05/pending");
+        let sub_id = SubId::new();
+        let pid1 = PendingId::new();
+
+        let (wtx, wrx) = oneshot::channel();
+        {
+            let mut t = sub.0.lock();
+            let mut st = SubStatus::pending(pid1, sub_id);
+            if let SubStatus::Pending(ref mut p) = st {
+                p.waiters.push(wtx);
+            }
+            t.subscribed.insert(path.clone(), st);
+        }
+
+        let (ftx, frx) = oneshot::channel();
+        c.to_con.send(ToCon::Subscribe(SubscribeValRequest {
+            path: path.clone(),
+            sub_id,
+            pending_id: pid1,
+            timestamp: 0,
+            permissions: 0,
+            token: Bytes::new(),
+            resolver: "127.0.0.1:2".parse().unwrap(),
+            finished: ftx,
+            con: c.to_con.clone(),
+            deadline: None,
+            streams: SmallVec::new(),
+        }));
+        c.from_sub();
+        let id = Id::new();
+        c.from_publisher([From::Subscribed(path.clone(), id, Value::I64(1))]);
+        // Unpublish BEFORE collecting frx (simulating uncollected Val death).
+        c.from_publisher([From::Unsubscribed(id)]);
+
+        assert!(!sub.0.lock().subscribed.contains_key(&path));
+        let wres = wrx.await?;
+        assert!(wres.is_err());
+        assert!(
+            SubscribeErrors::classify(&wres.unwrap_err(), &path)
+                .contains(SubscribeError::Unpublished)
+        );
+        let dead_val = frx.await??;
+        assert!(dead_val.is_dead());
+
+        // Now verify an older Sub's unsubscribe does not clear a newer PendingId.
+        let pid2 = PendingId::new();
+        let pid_newer = PendingId::new();
+        let (ftx2, frx2) = oneshot::channel();
+        c.to_con.send(ToCon::Subscribe(SubscribeValRequest {
+            path: path.clone(),
+            sub_id: SubId::new(),
+            pending_id: pid2,
+            timestamp: 0,
+            permissions: 0,
+            token: Bytes::new(),
+            resolver: "127.0.0.1:2".parse().unwrap(),
+            finished: ftx2,
+            con: c.to_con.clone(),
+            deadline: None,
+            streams: SmallVec::new(),
+        }));
+        c.from_sub();
+        let id2 = Id::new();
+        c.from_publisher([From::Subscribed(path.clone(), id2, Value::I64(2))]);
+        sub.0
+            .lock()
+            .subscribed
+            .insert(path.clone(), SubStatus::pending(pid_newer, SubId::new()));
+        c.from_publisher([From::Unsubscribed(id2)]);
+
+        assert!(matches!(
+            sub.0.lock().subscribed.get(&path),
+            Some(SubStatus::Pending(p)) if p.id == pid_newer
+        ));
+        let _ = frx2.await;
         Ok(())
     }
 }
