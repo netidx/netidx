@@ -91,6 +91,18 @@ fn subscribe(
         return Ok(());
     }
     let t = &mut **pb;
+    // CR gemini for claude: [bug/medium] When allowed was Some(id) and the value is
+    // dropped while extended_auth_allows runs unlocked: (1) if f returns true and a
+    // default publisher covers path, t.by_path.get(&path) hits None and dispatches to
+    // t.default instead of sending From::NoSuchValue as
+    // Publisher::set_extended_authorization documents; when called from
+    // ClientCtx::handle_deferred_sub, this re-invokes the default publisher a second time
+    // for the same subscription (and loops if f drops the value). (2) If f returns false
+    // while the value is dropped, subscribe sends From::Denied instead of
+    // From::NoSuchValue, contradicting the doc's "whatever f returns". Fix: if
+    // allowed.is_some() and t.by_path.get(&path).copied() != allowed, send
+    // From::NoSuchValue before falling through to t.default (and either check that before
+    // returning Denied or narrow the doc). (rv-pub-24)
     match t.by_path.get(&path) {
         Some(id) if Some(*id) != allowed => {
             con.queue_send(&publisher::From::NoSuchValue(path))?

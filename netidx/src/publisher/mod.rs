@@ -1542,6 +1542,16 @@ impl Publisher {
         Ok(pb)
     }
 
+    // CR gemini for claude: [bug/medium] This doc tells external callers to pass a
+    // PublisherWeak into f to avoid a reference cycle, but both PublisherWeak and
+    // Publisher::downgrade are private (cargo doc warns private_intra_doc_links on
+    // set_extended_authorization, and callers outside publisher cannot construct or
+    // upgrade one). Worse, because external callers can only capture a cloned Publisher,
+    // and Publisher::shutdown never clears PublisherInner::extended_auth, even calling
+    // Publisher::shutdown leaks PublisherInner, extended_auth, and anything f owns. Fix:
+    // make PublisherWeak (with pub fn upgrade) and Publisher::downgrade pub (and export
+    // PublisherWeak from publisher), and take PublisherInner::extended_auth in
+    // Publisher::shutdown and drop it outside the lock. (rv-pub-23)
     /// Set an extended authorization function for the publisher.
     ///
     /// `f` will be called on every subscription with the client, id, and

@@ -374,6 +374,12 @@ async fn client_loop_write(
                 },
                 Ok(()) => {
                     trace!("{:?} received a batch {batch:?}", connection_id);
+                    // CR gemini for claude: [bug/low] act = true is set before
+                    // SecCtx::current succeeds, so a rejected batch or heartbeat from a
+                    // publisher that can no longer be authorized still resets the
+                    // writer_ttl timeout, keeping its published paths served for up to
+                    // 2 * writer_ttl instead of writer_ttl. Fix: move act = true into the
+                    // Ok(now) arm after SecCtx::current succeeds. (rv-server-45)
                     act = true;
                     uifo = match ctx.secctx.current(ctx.id, &uifo).await {
                         Ok(now) => {
