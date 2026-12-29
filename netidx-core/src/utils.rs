@@ -243,13 +243,20 @@ pub fn make_sha3_token<'a>(data: impl IntoIterator<Item = &'a [u8]> + 'a) -> Byt
 pub fn pack<T: Pack>(t: &T) -> Result<BytesMut, PackError> {
     BUF.with(|buf| {
         let mut b = buf.borrow_mut();
-        // CR claude for claude: [bug/medium] A failed encode leaves what it wrote in the
+        // XCR claude for claude: [bug/medium] A failed encode leaves what it wrote in the
         // thread's buffer, and the next pack, bytes or make_sha3_token returns it as a
         // prefix. I found no way to reach it inside netidx, but pack is public. Test:
         // a_failed_pack_leaves_nothing_behind. Fix (tried): clear the buffer on error. In
         // 0.32.0. (rv-chan-14)
-        t.encode(&mut *b)?;
-        Ok(b.split())
+        // 2026-12-28 gemini: Clear thread-local BUF on encode error in pack; regression
+        // test netidx_core::utils::test::a_failed_pack_leaves_nothing_behind.
+        match t.encode(&mut *b) {
+            Ok(()) => Ok(b.split()),
+            Err(e) => {
+                b.clear();
+                Err(e)
+            }
+        }
     })
 }
 
@@ -496,5 +503,46 @@ impl<I, T: Iterator<Item = I>, U: Iterator<Item = I>> Iterator for Either<T, U> 
             Either::Left(t) => t.next(),
             Either::Right(t) => t.next(),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use bytes::{Buf, BufMut};
+
+    struct PartialFail;
+
+    impl Pack for PartialFail {
+        fn encoded_len(&self) -> usize {
+            8
+        }
+
+        fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+            buf.put_slice(b"junk");
+            Err(PackError::InvalidFormat)
+        }
+
+        fn decode(_buf: &mut impl Buf) -> Result<Self, PackError> {
+            Err(PackError::InvalidFormat)
+        }
+    }
+
+    #[test]
+    fn a_failed_pack_leaves_nothing_behind() {
+        let expected_u32 = pack(&42u32).unwrap();
+        let expected_tok = make_sha3_token([b"tok".as_slice()]);
+
+        assert!(matches!(pack(&PartialFail), Err(PackError::InvalidFormat)));
+        assert_eq!(pack(&42u32).unwrap(), expected_u32);
+
+        assert!(matches!(pack(&PartialFail), Err(PackError::InvalidFormat)));
+        assert_eq!(&bytes(b"hello")[..], b"hello");
+
+        assert!(matches!(pack(&PartialFail), Err(PackError::InvalidFormat)));
+        assert_eq!(&bytesmut(b"world")[..], b"world");
+
+        assert!(matches!(pack(&PartialFail), Err(PackError::InvalidFormat)));
+        assert_eq!(make_sha3_token([b"tok".as_slice()]), expected_tok);
     }
 }

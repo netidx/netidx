@@ -912,6 +912,51 @@ fn unicode_escapes() {
     }
 }
 
+/// Bidi controls, zero-width characters, and line/paragraph separators
+/// print escaped as `\u{hex}` and round-trip through the parser, while
+/// their immediate neighbors stay raw.
+#[test]
+fn escapes_bidi_zero_width_and_line_separators() {
+    let escaped_ranges = [
+        '\u{200B}'..='\u{200F}',
+        '\u{2028}'..='\u{2029}',
+        '\u{202A}'..='\u{202E}',
+        '\u{2066}'..='\u{2069}',
+        '\u{FEFF}'..='\u{FEFF}',
+    ];
+    for range in escaped_ranges {
+        for c in range {
+            let s: ArcStr = format_compact!("a{c}b").as_str().into();
+            let v = Value::String(s.clone());
+            let want = format_compact!(r#""a\u{{{:x}}}b""#, c as u32);
+            let printed = format_compact!("{v}");
+            assert_eq!(printed, want, "U+{:04X}", c as u32);
+            assert_eq!(parse_value(&printed).unwrap(), v, "U+{:04X}", c as u32);
+            assert_eq!(format_compact!("{}", NoTypes(&v)), want, "U+{:04X}", c as u32);
+            assert_eq!(v.to_string_naked(), want.as_str(), "U+{:04X}", c as u32);
+
+            let err = Value::error(s);
+            let err_printed = format_compact!("{err}");
+            assert_eq!(
+                err_printed,
+                format_compact!("error:{want}"),
+                "U+{:04X}",
+                c as u32
+            );
+            assert_eq!(parse_value(&err_printed).unwrap(), err, "U+{:04X}", c as u32);
+        }
+    }
+    for c in [
+        '\u{200A}', '\u{2010}', '\u{2027}', '\u{202F}', '\u{2065}', '\u{206A}',
+        '\u{FEFE}', '\u{FF00}',
+    ] {
+        let v = Value::String(format_compact!("a{c}b").as_str().into());
+        let printed = format_compact!("{v}");
+        assert_eq!(printed, format_compact!("\"a{c}b\""), "U+{:04X}", c as u32);
+        assert_eq!(parse_value(&printed).unwrap(), v, "U+{:04X}", c as u32);
+    }
+}
+
 /// Every character, alone and beside the characters an escape is made
 /// of, prints in a value string that reads back as itself.
 #[test]

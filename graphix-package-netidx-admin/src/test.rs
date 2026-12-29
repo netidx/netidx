@@ -292,7 +292,7 @@ async fn milestone_timing() -> anyhow::Result<()> {
 /// fusion (the check plus elaboration), the full build with fusion.
 /// `cargo test --profile quick -p graphix-package-netidx-admin check_vs_build_timing -- --ignored --nocapture`
 #[tokio::test]
-// CR claude for claude: [test-gap/low] This test fails before it times anything. Its
+// XCR claude for claude: [test-gap/low] This test fails before it times anything. Its
 // first loop checks the package's own source from its files through
 // `check_with_resolvers`, with flags of its own, so the check has neither
 // `CFlag::BindBuiltins` nor an editor session and refuses the first builtin binding:
@@ -303,6 +303,9 @@ async fn milestone_timing() -> anyhow::Result<()> {
 // failed. The test is ignored by default, so no gate sees it; the package's other 47
 // tests pass. Fix: add `CFlag::BindBuiltins` to the flags of the loop that checks the
 // package's source, as `testing::Mode::flags` does for `run!`. (paper-15)
+// 2026-12-28 gemini: Add CFlag::BindBuiltins to the package-source loop in
+// check_vs_build_timing; verified check_vs_build_timing passes with --ignored
+// --nocapture.
 #[ignore = "check vs build timing, run by hand"]
 async fn check_vs_build_timing() -> anyhow::Result<()> {
     use enumflags2::BitFlags;
@@ -331,7 +334,7 @@ async fn check_vs_build_timing() -> anyhow::Result<()> {
                     vec![],
                     |_| {},
                 )?
-                .flags(flags),
+                .flags(flags | CFlag::BindBuiltins),
             )
             .await?;
             let resolvers = vec![FilesResolver::new(dir.clone(), None)];
@@ -348,11 +351,7 @@ async fn check_vs_build_timing() -> anyhow::Result<()> {
         times.sort();
         eprintln!("timing: package {label:<17} median {:?} (runs {times:?})", times[2]);
     }
-    for (label, flags) in [
-        ("check", CFlag::FusionDisabled | CFlag::CheckOnly),
-        ("build, no fusion", BitFlags::from(CFlag::FusionDisabled)),
-        ("build, fusion", BitFlags::empty()),
-    ] {
+    for (label, flags) in modes {
         let mut times = Vec::new();
         for _ in 0..5 {
             let (tx, _rx) = tokio::sync::mpsc::channel(10);

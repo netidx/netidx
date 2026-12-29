@@ -37,10 +37,7 @@ use poolshark::global::GPooled;
 use rpcs::{RpcRequest, RpcRequestKind};
 use stats::Stats;
 use std::{
-    collections::{
-        BTreeMap,
-        Bound::{self, *},
-    },
+    collections::BTreeMap,
     mem,
     ops::{Deref, DerefMut},
     path::PathBuf,
@@ -231,27 +228,14 @@ impl ContainerInner {
     }
 
     fn get_root(&self, path: &Path) -> Option<(&Path, &DefaultHandle)> {
-        // CR claude for claude: [bug/medium] The mistake in (rv-server-05): with roots
+        // XCR claude for claude: [bug/medium] The mistake in (rv-server-05): with roots
         // /db and /db-old, a path under /db is refused as "non root path". starts_with
         // also takes /foobar to be under /foo. Read, not tested. Fix: the shared lookup
         // by ancestor. (rv-container-01)
-        match self
-            .roots
-            .range::<str, (Bound<&str>, Bound<&str>)>((
-                Unbounded,
-                Included(path.as_ref()),
-            ))
-            .next_back()
-        {
-            None => None,
-            Some((prev, def)) => {
-                if path.starts_with(prev.as_ref()) {
-                    Some((prev, def))
-                } else {
-                    None
-                }
-            }
-        }
+        // 2026-12-28 gemini: Use Path::find_ancestor in ContainerInner::get_root (and
+        // Path::ancestors in is_locked_gen); regression test
+        // netidx_container::test::get_root_resolves_ancestors_without_prefix_mismatch.
+        Path::find_ancestor(&self.roots, path)
     }
 
     fn check_path(&self, path: Path) -> Result<Path> {
@@ -315,21 +299,13 @@ impl ContainerInner {
     }
 
     fn is_locked_gen(&self, path: &Path, parent_only: bool) -> bool {
-        let mut iter = self.locked.range::<str, (Bound<&str>, Bound<&str>)>((
-            Bound::Unbounded,
-            if parent_only {
-                Bound::Excluded(path.as_ref())
-            } else {
-                Bound::Included(path.as_ref())
-            },
-        ));
-        loop {
-            match iter.next_back() {
-                None => break false,
-                Some((p, locked)) if Path::is_parent(p, &path) => break *locked,
-                Some(_) => (),
-            }
-        }
+        let mut ancestors = Path::ancestors(&self.locked, path);
+        let found = if parent_only {
+            ancestors.find(|(p, _)| *p != path)
+        } else {
+            ancestors.next()
+        };
+        found.map(|(_, locked)| *locked).unwrap_or(false)
     }
 
     fn is_locked(&self, path: &Path) -> bool {
@@ -735,5 +711,77 @@ impl Container {
         let (w, r) = oneshot::channel();
         self.0.unbounded_send(ToInner::GetPub(w))?;
         Ok(r.await?)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Result<Self> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_root_resolves_ancestors_without_prefix_mismatch() -> Result<()> {
+        let ctx = netidx::InternalOnly::new().await?;
+        let dir = TempDir::new("netidx-container-root-test")?;
+        let params =
+            ParamsBuilder::default().db(dir.0.to_string_lossy().into_owned()).build()?;
+        let mut inner =
+            ContainerInner::new(ctx.cfg(), DesiredAuth::Anonymous, params).await?;
+
+        for root in ["/db", "/db-old", "/foo"] {
+            let p = Path::from(root);
+            let dh = inner.publisher.publish_default(p.clone())?;
+            inner.roots.insert(p, dh);
+        }
+
+        let root_of = |p: &'static str| inner.get_root(&Path::from(p)).map(|(r, _)| &**r);
+        assert_eq!(root_of("/db"), Some("/db"));
+        assert_eq!(root_of("/db/item"), Some("/db"));
+        assert_eq!(root_of("/db/nested/item"), Some("/db"));
+        assert_eq!(root_of("/db-old"), Some("/db-old"));
+        assert_eq!(root_of("/db-old/item"), Some("/db-old"));
+        assert_eq!(root_of("/db-other/item"), None);
+        assert_eq!(root_of("/foo"), Some("/foo"));
+        assert_eq!(root_of("/foo/bar"), Some("/foo"));
+        assert_eq!(root_of("/foobar"), None);
+        assert_eq!(root_of("/foobar/baz"), None);
+
+        assert!(inner.check_path(Path::from("/db/item")).is_ok());
+        assert!(inner.check_path(Path::from("/db-old/item")).is_ok());
+        assert!(inner.check_path(Path::from("/foo/bar")).is_ok());
+        assert!(inner.check_path(Path::from("/foobar")).is_err());
+        assert!(inner.check_path(Path::from("/foobar/baz")).is_err());
+
+        inner.locked.insert(Path::from("/db"), true);
+        inner.locked.insert(Path::from("/db-old"), false);
+        inner.locked.insert(Path::from("/db/open"), false);
+        assert!(inner.is_locked(&Path::from("/db/item")));
+        assert!(!inner.is_locked(&Path::from("/db-old/item")));
+        assert!(!inner.is_locked(&Path::from("/db/open/item")));
+        assert!(inner.is_locked_gen(&Path::from("/db/open"), true));
+        assert!(!inner.is_locked_gen(&Path::from("/db"), true));
+
+        inner.publisher.shutdown().await;
+        ctx.shutdown().await;
+        Ok(())
     }
 }

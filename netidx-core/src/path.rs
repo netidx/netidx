@@ -7,10 +7,11 @@ use std::{
     borrow::{Borrow, Cow},
     cell::RefCell,
     cmp::{Eq, Ord, PartialEq, PartialOrd},
+    collections::BTreeMap,
     convert::{AsRef, From},
     fmt,
     iter::{DoubleEndedIterator, Iterator},
-    ops::Deref,
+    ops::{Bound, Deref},
     result::Result,
     str::{self, FromStr},
     sync::LazyLock,
@@ -225,14 +226,13 @@ impl<'a> DoubleEndedIterator for DirNames<'a> {
                     Some(res)
                 }
                 None => {
-                    if all == &ROOT {
+                    let res = *all;
+                    if all == &ROOT || !Path::is_absolute(all) {
                         *self = DirNames::Root(false);
-                        Some("/")
                     } else {
-                        let res = *all;
-                        *all = &ROOT;
-                        Some(res)
+                        *all = ROOT;
                     }
+                    Some(res)
                 }
             },
             DirNames::Root(true) => {
@@ -466,11 +466,89 @@ impl Path {
     /// ```
     pub fn dirnames<'a, T: AsRef<str> + ?Sized>(s: &'a T) -> DirNames<'a> {
         let s = s.as_ref();
-        if s == "/" {
+        if s.is_empty() {
+            DirNames::Root(false)
+        } else if s == "/" {
             DirNames::Root(true)
         } else {
             DirNames::Path { cur: s, all: s, base: 0 }
         }
+    }
+
+    /// Iterate all entries in `map` whose key is `path` or an ancestor of `path`,
+    /// ordered from the deepest (longest) ancestor up to `"/"`.
+    ///
+    /// # Examples
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use netidx_core::path::Path;
+    /// let mut m = BTreeMap::new();
+    /// m.insert(Path::from("/"), 0);
+    /// m.insert(Path::from("/db"), 1);
+    /// m.insert(Path::from("/db-old"), 2);
+    /// let found: Vec<_> = Path::ancestors(&m, "/db/item")
+    ///     .map(|(k, v)| (&**k, *v))
+    ///     .collect();
+    /// assert_eq!(found, vec![("/db", 1), ("/", 0)]);
+    /// ```
+    pub fn ancestors<'a, 'b, V, T: AsRef<str> + ?Sized>(
+        map: &'a BTreeMap<Path, V>,
+        path: &'b T,
+    ) -> impl Iterator<Item = (&'a Path, &'a V)> {
+        let dirs =
+            if map.is_empty() { DirNames::Root(false) } else { Path::dirnames(path) };
+        dirs.rev().filter_map(|p| map.get_key_value(p))
+    }
+
+    /// Find the deepest (longest) entry in `map` whose key is `path` or an
+    /// ancestor of `path`.
+    ///
+    /// # Examples
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use netidx_core::path::Path;
+    /// let mut m = BTreeMap::new();
+    /// m.insert(Path::from("/db"), 1);
+    /// m.insert(Path::from("/db-old"), 2);
+    /// m.insert(Path::from("/foo"), 3);
+    /// assert_eq!(
+    ///     Path::find_ancestor(&m, "/db/item").map(|(k, v)| (&**k, *v)),
+    ///     Some(("/db", 1)),
+    /// );
+    /// assert_eq!(Path::find_ancestor(&m, "/foobar"), None);
+    /// ```
+    pub fn find_ancestor<'a, V, T: AsRef<str> + ?Sized>(
+        map: &'a BTreeMap<Path, V>,
+        path: &T,
+    ) -> Option<(&'a Path, &'a V)> {
+        Path::ancestors(map, path).next()
+    }
+
+    /// Find the deepest (longest) entry in `map` whose key is `path` or an
+    /// ancestor of `path`, returning a mutable reference to its value.
+    ///
+    /// # Examples
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use netidx_core::path::Path;
+    /// let mut m = BTreeMap::new();
+    /// m.insert(Path::from("/db"), 1);
+    /// m.insert(Path::from("/db-old"), 2);
+    /// if let Some((_, v)) = Path::find_ancestor_mut(&mut m, "/db/item") {
+    ///     *v = 10;
+    /// }
+    /// assert_eq!(m.get("/db"), Some(&10));
+    /// assert_eq!(m.get("/db-old"), Some(&2));
+    /// ```
+    pub fn find_ancestor_mut<'a, V, T: AsRef<str> + ?Sized>(
+        map: &'a mut BTreeMap<Path, V>,
+        path: &T,
+    ) -> Option<(&'a Path, &'a mut V)> {
+        if map.is_empty() {
+            return None;
+        }
+        let key = Path::dirnames(path).rev().find(|&p| map.contains_key(p))?;
+        map.range_mut::<str, _>((Bound::Included(key), Bound::Included(key))).next()
     }
 
     /// Return the number of levels in the path.
@@ -630,5 +708,121 @@ mod test {
                 assert!(Path::dirnames(path).rev().eq(dirs.iter().rev()), "{path}");
             }
         }
+    }
+
+    #[test]
+    fn dirnames_edge_cases() {
+        assert_eq!(Path::dirnames("").collect::<Vec<_>>(), Vec::<&str>::new());
+        assert_eq!(Path::dirnames("").rev().collect::<Vec<_>>(), Vec::<&str>::new());
+        assert_eq!(Path::dirnames("/").collect::<Vec<_>>(), vec!["/"]);
+        assert_eq!(Path::dirnames("/").rev().collect::<Vec<_>>(), vec!["/"]);
+        assert_eq!(Path::dirnames("a/b").collect::<Vec<_>>(), vec!["a", "a/b"]);
+        assert_eq!(Path::dirnames("a/b").rev().collect::<Vec<_>>(), vec!["a/b", "a"]);
+    }
+
+    #[test]
+    fn find_ancestor_handles_siblings_prefixes_nesting_and_escapes() {
+        let empty: BTreeMap<Path, i32> = BTreeMap::new();
+        assert_eq!(Path::find_ancestor(&empty, "/db/x"), None);
+        assert_eq!(Path::ancestors(&empty, "/db/x").count(), 0);
+
+        let mut map = BTreeMap::new();
+        for (p, v) in [
+            ("/db", 1),
+            ("/db-old", 2),
+            ("/db.bak", 3),
+            ("/db space", 4),
+            ("/db/sub", 5),
+            ("/foo", 6),
+            (r"/esc\/child", 7),
+            ("/esc", 8),
+        ] {
+            map.insert(Path::from(p), v);
+        }
+
+        fn got<'a>(map: &'a BTreeMap<Path, i32>, p: &str) -> Option<(&'a str, i32)> {
+            Path::find_ancestor(map, p).map(|(k, v)| (&**k, *v))
+        }
+
+        // Siblings sorting between `/db` and `/db/...` (` `, `-`, `.` < `/`)
+        assert_eq!(got(&map, "/db"), Some(("/db", 1)));
+        assert_eq!(got(&map, "/db/x"), Some(("/db", 1)));
+        assert_eq!(got(&map, "/db/a/b"), Some(("/db", 1)));
+        assert_eq!(got(&map, "/db-old"), Some(("/db-old", 2)));
+        assert_eq!(got(&map, "/db-old/x"), Some(("/db-old", 2)));
+        assert_eq!(got(&map, "/db.bak/x"), Some(("/db.bak", 3)));
+        assert_eq!(got(&map, "/db space/x"), Some(("/db space", 4)));
+        assert_eq!(got(&map, "/db-other/x"), None);
+
+        // Nested entry sorting before a sibling under `/db`
+        assert_eq!(got(&map, "/db/sub"), Some(("/db/sub", 5)));
+        assert_eq!(got(&map, "/db/sub/x"), Some(("/db/sub", 5)));
+        assert_eq!(got(&map, "/db/t"), Some(("/db", 1)));
+
+        // Byte-prefix non-ancestor (`/foo` vs `/foobar`)
+        assert_eq!(got(&map, "/foo"), Some(("/foo", 6)));
+        assert_eq!(got(&map, "/foo/bar"), Some(("/foo", 6)));
+        assert_eq!(got(&map, "/foobar"), None);
+        assert_eq!(got(&map, "/foobar/baz"), None);
+
+        // Escaped separator inside a path component
+        assert_eq!(got(&map, r"/esc\/child/leaf"), Some((r"/esc\/child", 7)));
+        assert_eq!(got(&map, "/esc/child/leaf"), Some(("/esc", 8)));
+        assert_eq!(got(&map, r"/esc\/other/leaf"), None);
+
+        // Empty and relative paths do not match root
+        map.insert(Path::root(), 0);
+        assert_eq!(got(&map, ""), None);
+        assert_eq!(got(&map, "relative/path"), None);
+        assert_eq!(got(&map, "/"), Some(("/", 0)));
+        assert_eq!(got(&map, "/unmatched/x"), Some(("/", 0)));
+        assert_eq!(got(&map, "/foobar"), Some(("/", 0)));
+
+        // Full ancestor chain from deepest to shallowest
+        let chain: Vec<_> =
+            Path::ancestors(&map, "/db/sub/leaf").map(|(k, v)| (&**k, *v)).collect();
+        assert_eq!(chain, vec![("/db/sub", 5), ("/db", 1), ("/", 0)]);
+
+        // Strict ancestor lookup excludes the path itself (including root fallback)
+        let strict = |p: &str| {
+            Path::ancestors(&map, p)
+                .find(|(k, _)| k.as_ref() != p)
+                .map(|(k, v)| (&**k, *v))
+        };
+        assert_eq!(strict("/db/sub"), Some(("/db", 1)));
+        assert_eq!(strict("/db/t"), Some(("/db", 1)));
+        assert_eq!(strict("/db"), Some(("/", 0)));
+        assert_eq!(strict("/"), None);
+
+        // Returned reference is not tied to the lifetime of the lookup path
+        let found = {
+            let tmp = Path::from(String::from("/db/x"));
+            Path::find_ancestor(&map, &tmp)
+        };
+        assert_eq!(found.map(|(k, v)| (&**k, *v)), Some(("/db", 1)));
+    }
+
+    #[test]
+    fn find_ancestor_mut_updates_deepest_matching_entry() {
+        let mut empty: BTreeMap<Path, i32> = BTreeMap::new();
+        assert_eq!(Path::find_ancestor_mut(&mut empty, "/db/x"), None);
+
+        let mut map = BTreeMap::new();
+        map.insert(Path::from("/db"), 1);
+        map.insert(Path::from("/db-old"), 2);
+        map.insert(Path::from("/foo"), 3);
+
+        let entry = {
+            let tmp = Path::from(String::from("/db/item"));
+            Path::find_ancestor_mut(&mut map, &tmp)
+        };
+        let (k, v) = entry.unwrap();
+        assert_eq!(&**k, "/db");
+        *v = 10;
+
+        assert_eq!(map.get("/db"), Some(&10));
+        assert_eq!(map.get("/db-old"), Some(&2));
+        assert_eq!(Path::find_ancestor_mut(&mut map, "/foobar"), None);
+        assert_eq!(map.get("/foo"), Some(&3));
     }
 }
