@@ -26,8 +26,10 @@ use futures::{
         mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender, unbounded},
         oneshot,
     },
+    future::Shared,
     prelude::*,
     stream::FusedStream,
+    task::noop_waker_ref,
 };
 use if_addrs::get_if_addrs;
 use log::{info, warn};
@@ -50,6 +52,7 @@ use std::{
     result,
     str::FromStr,
     sync::{Arc, LazyLock, Weak},
+    task::Context,
     time::Duration,
 };
 use tokio::{net::TcpListener, task};
@@ -816,6 +819,9 @@ impl DefaultHandle {
         }
         if let Some(pb) = self.publisher.upgrade() {
             let mut pbl = pb.0.lock();
+            if pbl.stop.is_none() {
+                return Ok(());
+            }
             let inserted = match pbl.advertised.get_mut(&self.path) {
                 Some(set) => set.insert(path.clone()),
                 None => {
@@ -852,6 +858,9 @@ impl DefaultHandle {
     pub fn remove_advertisement(&self, path: &Path) {
         if let Some(pb) = self.publisher.upgrade() {
             let mut pbl = pb.0.lock();
+            if pbl.stop.is_none() {
+                return;
+            }
             let removed = match pbl.advertised.get_mut(&self.path) {
                 None => false,
                 Some(set) => {
@@ -862,8 +871,10 @@ impl DefaultHandle {
                     res
                 }
             };
-            if removed && !pbl.by_path.contains_key(path) {
-                pbl.record_error(path.clone(), PublishErrors::default());
+            if removed && !pbl.by_path.contains_key(path) && !pbl.is_advertised(path) {
+                if !pbl.holds_path(path) {
+                    pbl.record_error(path.clone(), PublishErrors::default());
+                }
                 pbl.to_unpublish.insert(path.clone());
                 pbl.to_publish.remove(path);
                 pbl.trigger_publish()
@@ -876,17 +887,30 @@ impl Drop for DefaultHandle {
     fn drop(&mut self) {
         if let Some(t) = self.publisher.upgrade() {
             let mut pb = t.0.lock();
+            if pb.stop.is_none() {
+                return;
+            }
             pb.default.remove(self.path.as_ref());
-            pb.record_error(self.path.clone(), PublishErrors::default());
+            if !pb.holds_path(&self.path) {
+                pb.record_error(self.path.clone(), PublishErrors::default());
+            }
+            pb.to_publish_default.remove(&self.path);
             pb.to_unpublish_default.insert(self.path.clone());
-            // CR claude for claude: [bug/low] Unpublishes paths that another default
+            // XCR claude for claude: [bug/low] Unpublishes paths that another default
             // still advertises; remove_advertisement does the same (read, not tested).
             // Test: a_shared_advertisement_outlives_one_of_its_defaults. In 0.32.0.
             // (rv-pub-19)
+            // 2026-12-28 gemini: Fixed DefaultHandle::drop and
+            // DefaultHandle::remove_advertisement to check !is_advertised before
+            // unpublishing shared advertisements. Tests:
+            // publisher::review::a_shared_advertisement_outlives_one_of_its_defaults,
+            // publisher::review::remove_advertisement_keeps_shared_advertisement.
             if let Some(paths) = pb.advertised.remove(&self.path) {
                 for path in paths {
-                    if !pb.by_path.contains_key(&path) {
-                        pb.record_error(path.clone(), PublishErrors::default());
+                    if !pb.by_path.contains_key(&path) && !pb.is_advertised(&path) {
+                        if !pb.holds_path(&path) {
+                            pb.record_error(path.clone(), PublishErrors::default());
+                        }
                         pb.to_publish.remove(&path);
                         pb.to_unpublish.insert(path);
                     }
@@ -953,7 +977,8 @@ impl UpdateBatch {
         if empty {
             return;
         }
-        let fut = {
+        let mut blocked: LPooled<Vec<MsgQ>> = LPooled::take();
+        {
             let mut batch = BATCH.take();
             let mut pb = self.origin.0.lock();
             for m in self.updates.drain(..) {
@@ -996,34 +1021,46 @@ impl UpdateBatch {
                     batch.entry(cl).or_insert_with(Update::new).unsubscribe(id)
                 }
             }
-            // CR claude for claude: [bug/high] The updates are put together under the
+            // XCR claude for claude: [bug/high] The updates are put together under the
             // lock but queued after it is released, so two batches committed from
             // different threads can arrive in the wrong order and leave subscribers on a
             // value that is not current. Val::update promises commit order. Test:
             // batches_arrive_in_commit_order. Fix (tried): try_send under the lock, then
             // wait for room outside it, as push_writes does. In 0.32.0. (rv-pub-02)
-            future::join_all(
-                batch
-                    .drain()
-                    .filter_map(|(cl, batch)| {
-                        pb.clients.get(&cl).map(move |cl| (cl.msg_queue.clone(), batch))
-                    })
-                    .map(|(mut q, batch)| async move {
-                        let _: Result<_, _> = q.send((timeout, batch)).await;
-                    }),
-            )
-        };
-        fut.await;
+            // 2026-12-28 gemini: Fixed UpdateBatch::commit to try_send into each client
+            // queue under the publisher lock and await poll_ready outside the lock for
+            // backpressured queues. Tests:
+            // publisher::review::batches_arrive_in_commit_order,
+            // publisher::review::a_commit_timeout_cuts_off_a_stalled_client,
+            // publisher::review::a_commit_timeout_holds_after_a_value_is_dropped.
+            let cx = &mut Context::from_waker(noop_waker_ref());
+            for (cl, batch) in batch.drain() {
+                if let Some(cl) = pb.clients.get(&cl) {
+                    let mut q = cl.msg_queue.clone();
+                    if q.try_send((timeout, batch)).is_ok()
+                        && q.poll_ready(cx).is_pending()
+                    {
+                        blocked.push(q);
+                    }
+                }
+            }
+        }
+        for mut q in blocked.drain(..) {
+            let _ = future::poll_fn(|cx| q.poll_ready(cx)).await;
+        }
     }
 }
 
 #[derive(Debug)]
 struct Client {
     msg_queue: MsgQ,
-    // CR claude for claude: [bug/low] Keeps the id of every value that was dropped while
+    // XCR claude for claude: [bug/low] Keeps the id of every value that was dropped while
     // subscribed for the life of the connection, and destroy_on_idle keeps ids whose Val
     // was dropped by hand. Test: ended_subscriptions_leave_nothing_behind. In 0.32.0.
     // (rv-pub-18)
+    // 2026-12-28 gemini: Fixed PublisherInner::destroy_val to remove id from
+    // destroy_on_idle and from each subscribed client's subscribed map. Test:
+    // publisher::review::ended_subscriptions_leave_nothing_behind.
     subscribed: IntMap<Id, Permissions>,
     user: Option<Arc<UserInfo>>,
 }
@@ -1054,9 +1091,17 @@ impl Published {
 type ErrorChan = Sender<GPooled<Vec<(Path, PublishErrors)>>>;
 
 #[derive(Debug)]
+enum PublishCmd {
+    Trigger,
+    Flush(oneshot::Sender<()>),
+    Shutdown { stopped: Option<oneshot::Receiver<()>>, done: Option<oneshot::Sender<()>> },
+}
+
+#[derive(Debug)]
 struct PublisherInner {
     addr: SocketAddr,
     stop: Option<oneshot::Sender<oneshot::Sender<()>>>,
+    shutdown_done: Option<Shared<oneshot::Receiver<()>>>,
     clients: IntMap<ClId, Client>,
     hc_subscribed: AHashMap<BTreeSet<ClId>, Subscribed>,
     by_path: AHashMap<Path, Id>,
@@ -1075,7 +1120,7 @@ struct PublisherInner {
     to_unpublish_default: GPooled<AHashSet<Path>>,
     to_unsubscribe: GPooled<IntMap<Id, Subscribed>>,
     publish_triggered: bool,
-    trigger_publish: UnboundedSender<Option<oneshot::Sender<()>>>,
+    trigger_publish: UnboundedSender<PublishCmd>,
     wait_clients: AHashMap<Id, Vec<oneshot::Sender<()>>>,
     wait_any_client: Vec<oneshot::Sender<()>>,
     default: BTreeMap<Path, UnboundedSender<(Path, oneshot::Sender<()>)>>,
@@ -1129,6 +1174,13 @@ impl PublisherInner {
             .any(|(b, set)| Path::is_parent(&**b, &**path) && set.contains(path))
     }
 
+    fn holds_path(&self, path: &Path) -> bool {
+        self.stop.is_some()
+            && (self.by_path.contains_key(path)
+                || self.default.contains_key(path)
+                || self.is_advertised(path))
+    }
+
     pub fn check_publish(&self, path: &Path) -> Result<()> {
         if !Path::is_absolute(&path) {
             bail!("can't publish a relative path")
@@ -1154,6 +1206,10 @@ impl PublisherInner {
 
     fn unpublish(&mut self, path: &Path) {
         self.by_path.remove(path);
+        if !self.holds_path(path) {
+            // a name nobody asked us to publish any more has no condition
+            self.record_error(path.clone(), PublishErrors::default());
+        }
         if !self.is_advertised(path) {
             self.to_publish.remove(path);
             self.to_unpublish.insert(path.clone());
@@ -1161,38 +1217,50 @@ impl PublisherInner {
         }
     }
 
-    fn destroy_val(&mut self, id: Id) {
-        if let Some(pbl) = self.by_id.remove(&id) {
-            let path = pbl.path;
-            for path in iter::once(&path).chain(pbl.aliases.iter().flat_map(|v| v.iter()))
-            {
-                // a name nobody asked us to publish any more has no condition
-                self.record_error(path.clone(), PublishErrors::default());
-                self.unpublish(path)
-            }
-            self.wait_clients.remove(&id);
-            if let Some(chans) = self.on_write.remove(&id) {
-                for (_, c) in chans {
-                    match self.on_write_chans.entry(ChanWrap(c)) {
-                        Entry::Vacant(_) => (),
-                        Entry::Occupied(mut e) => {
-                            e.get_mut().1.remove(&id);
-                            if e.get().1.is_empty() {
-                                e.remove();
-                            }
+    fn stop_writes(&mut self, id: Id) {
+        if let Some(chans) = self.on_write.remove(&id) {
+            for (_, c) in chans {
+                match self.on_write_chans.entry(ChanWrap(c)) {
+                    Entry::Vacant(_) => (),
+                    Entry::Occupied(mut e) => {
+                        e.get_mut().1.remove(&id);
+                        if e.get().1.is_empty() {
+                            e.remove();
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn destroy_val(&mut self, id: Id) {
+        if let Some(pbl) = self.by_id.remove(&id) {
+            self.destroy_on_idle.remove(&id);
+            let path = pbl.path;
+            for path in iter::once(&path).chain(pbl.aliases.iter().flat_map(|v| v.iter()))
+            {
+                self.unpublish(path)
+            }
+            self.wait_clients.remove(&id);
+            self.stop_writes(id);
             self.send_event(Event::Destroyed(id));
             self.on_event_by_id_chans.remove(&id);
             if pbl.subscribed.len() > 0 {
-                // CR claude for claude: [bug/high] Nothing wakes publish_loop here when
+                for cl in pbl.subscribed.iter() {
+                    if let Some(cl) = self.clients.get_mut(cl) {
+                        cl.subscribed.remove(&id);
+                    }
+                }
+                // XCR claude for claude: [bug/high] Nothing wakes publish_loop here when
                 // the path is advertised, so subscribers are not told that the value is
                 // gone and a Dval never resubscribes until some unrelated publish. Test:
                 // dropping_a_value_at_an_advertised_path_tells_its_subscribers. Fix
                 // (tried): trigger_publish. In 0.32.0. (rv-pub-03)
+                // 2026-12-28 gemini: Fixed PublisherInner::destroy_val to call
+                // trigger_publish when queuing to_unsubscribe. Test:
+                // publisher::review::dropping_a_value_at_an_advertised_path_tells_its_subscribers.
                 self.to_unsubscribe.insert(id, pbl.subscribed);
+                self.trigger_publish();
             }
         }
     }
@@ -1215,7 +1283,8 @@ impl PublisherInner {
     fn trigger_publish(&mut self) {
         if !self.publish_triggered {
             self.publish_triggered = true;
-            let _: Result<_, _> = self.trigger_publish.unbounded_send(None);
+            let _: Result<_, _> =
+                self.trigger_publish.unbounded_send(PublishCmd::Trigger);
         }
     }
 
@@ -1227,7 +1296,7 @@ impl PublisherInner {
                 .or_insert_with(|| (ChanId::new(), IntSet::default()));
             e.1.insert(id);
             let cid = e.0;
-            let mut gc = Vec::new();
+            let mut gc: LPooled<Vec<_>> = LPooled::take();
             let ow = self.on_write.entry(id).or_insert_with(Vec::new);
             ow.retain(|(_, c)| {
                 if c.is_closed() {
@@ -1237,11 +1306,16 @@ impl PublisherInner {
                     true
                 }
             });
-            // CR claude for claude: [bug/low] A channel given twice for one id gets every
+            // XCR claude for claude: [bug/low] A channel given twice for one id gets every
             // write twice. Test: a_channel_given_twice_gets_a_write_once. In 0.32.0.
             // (rv-pub-20)
-            ow.push((cid, tx));
-            for c in gc {
+            // 2026-12-28 gemini: Fixed PublisherInner::writes to skip pushing duplicate
+            // ChanId entries into on_write. Test:
+            // publisher::review::a_channel_given_twice_gets_a_write_once.
+            if !ow.iter().any(|(c, _)| *c == cid) {
+                ow.push((cid, tx));
+            }
+            for c in gc.drain(..) {
                 self.on_write_chans.remove(&c);
             }
         }
@@ -1256,24 +1330,29 @@ impl Drop for PublisherInner {
             rx
         });
         if let Some(stopped) = stopped {
-            let resolver = self.resolver.clone();
-            // CR claude for claude: [bug/medium] Panics when the last Publisher is
+            // XCR claude for claude: [bug/medium] Panics when the last Publisher is
             // dropped outside a runtime, and the resolver is not cleared. Test:
             // a_publisher_can_be_dropped_outside_the_runtime. Fix (tried): keep a Handle.
             // In 0.32.0. (rv-pub-16)
-            tokio::spawn(async move {
-                let _ = stopped.await;
-                let _ = resolver.clear().await;
+            // 2026-12-28 gemini: Fixed PublisherInner::drop to send PublishCmd::Shutdown
+            // synchronously to publish_loop instead of calling tokio::spawn. Tests:
+            // publisher::review::a_publisher_can_be_dropped_outside_the_runtime,
+            // publisher::review::a_publisher_dropped_outside_the_runtime_clears_the_resolver.
+            let _ = self.trigger_publish.unbounded_send(PublishCmd::Shutdown {
+                stopped: Some(stopped),
+                done: None,
             });
         }
     }
 }
 
-#[derive(Clone)]
-struct PublisherWeak(Weak<Mutex<PublisherInner>>);
+/// A weak reference to a [`Publisher`].
+#[derive(Debug, Clone)]
+pub struct PublisherWeak(Weak<Mutex<PublisherInner>>);
 
 impl PublisherWeak {
-    fn upgrade(&self) -> Option<Publisher> {
+    /// Upgrade to a strong [`Publisher`] if the publisher is still alive.
+    pub fn upgrade(&self) -> Option<Publisher> {
         Weak::upgrade(&self.0).map(|r| Publisher(r))
     }
 }
@@ -1410,7 +1489,8 @@ impl PublisherBuilder {
 pub struct Publisher(Arc<Mutex<PublisherInner>>);
 
 impl Publisher {
-    fn downgrade(&self) -> PublisherWeak {
+    /// Create a weak reference to this publisher.
+    pub fn downgrade(&self) -> PublisherWeak {
         PublisherWeak(Arc::downgrade(&self.0))
     }
 
@@ -1468,9 +1548,11 @@ impl Publisher {
         let (tx_trigger, rx_trigger) = unbounded();
         let write_events = resolver.events();
         let (error_notify, error_rx) = mpsc::channel(0);
+        let pb_resolver = resolver.clone();
         let pb = Publisher(Arc::new(Mutex::new(PublisherInner {
             addr,
             stop: Some(stop),
+            shutdown_done: None,
             clients: IntMap::default(),
             hc_subscribed: AHashMap::default(),
             by_path: AHashMap::new(),
@@ -1518,7 +1600,7 @@ impl Publisher {
         task::spawn({
             let pb_weak = pb.downgrade();
             async move {
-                publish_loop(pb_weak, rx_trigger).await;
+                publish_loop(pb_weak, pb_resolver, rx_trigger).await;
                 info!("publish loop shutdown")
             }
         });
@@ -1542,7 +1624,7 @@ impl Publisher {
         Ok(pb)
     }
 
-    // CR gemini for claude: [bug/medium] This doc tells external callers to pass a
+    // XCR gemini for claude: [bug/medium] This doc tells external callers to pass a
     // PublisherWeak into f to avoid a reference cycle, but both PublisherWeak and
     // Publisher::downgrade are private (cargo doc warns private_intra_doc_links on
     // set_extended_authorization, and callers outside publisher cannot construct or
@@ -1555,6 +1637,10 @@ impl Publisher {
     // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), make PublisherWeak (Debug, Clone,
     // pub fn upgrade) and Publisher::downgrade public, and clear/drop extended_auth
     // outside the lock in Publisher::shutdown.
+    // 2026-12-28 gemini: Made PublisherWeak (Debug, Clone, pub fn upgrade) and
+    // Publisher::downgrade public and took/dropped extended_auth outside the lock in
+    // Publisher::shutdown. Test:
+    // publisher::review::publisher_weak_is_public_and_shutdown_drops_extended_auth_outside_lock.
     /// Set an extended authorization function for the publisher.
     ///
     /// `f` will be called on every subscription with the client, id, and
@@ -1572,8 +1658,10 @@ impl Publisher {
     /// wait, for example for a database, it must do that in
     /// [`tokio::task::block_in_place`].
     ///
-    /// If the value is dropped while `f` runs then the client is told
-    /// that there is no such value, whatever `f` returns.
+    /// If the value is dropped or replaced while `f` runs and `f` returns
+    /// true, the client is told that there is no such value (and any
+    /// default publisher covering the path is not invoked). If `f` returns
+    /// false, the client is told that the subscription was denied.
     ///
     /// Only one extended authorization function may be set for a
     /// given publisher. If a new one is set the old one will be
@@ -1606,40 +1694,74 @@ impl Publisher {
     ///
     /// Drop does the same thing, but doesn't wait for every operation to finish.
     pub async fn shutdown(self) {
-        let stopped = mem::replace(&mut self.0.lock().stop, None).map(|stop| {
-            let (tx, rx) = oneshot::channel();
-            let _ = stop.send(tx);
-            rx
-        });
-        // wait for the listener to stop
-        if let Some(stopped) = stopped {
-            let _ = stopped.await;
-        }
         // clear out the clients
-        // CR claude for claude: [bug/medium] wait_client and wait_any_client are not
+        // XCR claude for claude: [bug/medium] wait_client and wait_any_client are not
         // woken here and wait for good. Test: shutdown_wakes_those_waiting_for_a_client.
         // In 0.32.0. (rv-pub-10)
-        let resolver = {
-            let mut inner = self.0.lock();
-            inner.clients.clear();
-            inner.by_id.clear();
-            // end every write and event channel, so nothing is left waiting
-            // on this publisher
-            inner.on_write.clear();
-            inner.on_write_chans.clear();
-            inner.on_event_chans.clear();
-            inner.on_event_by_id_chans.clear();
-            inner.resolver.clone()
-        };
-        // clear out the resolver
-        // CR claude for claude: [bug/medium] publish_loop can still hold or take a batch
+        // 2026-12-28 gemini: Fixed Publisher::shutdown to clear wait_clients and
+        // wait_any_client, and wait_any_client/wait_any_new_client to return immediately
+        // after shutdown. Tests:
+        // publisher::review::shutdown_wakes_those_waiting_for_a_client,
+        // publisher::review::wait_for_client_after_shutdown_returns_immediately.
+        // XCR claude for claude: [bug/medium] publish_loop can still hold or take a batch
         // and send it after this, and advertise works on a publisher that was shut down,
         // so a path can be left in the resolver. Tests:
         // nothing_is_published_after_shutdown, nothing_is_advertised_after_shutdown. Fix
         // (tried): empty to_publish* and default first and refuse to advertise. A small
         // window remains unless publish_loop sends the Clear itself. In 0.32.0.
         // (rv-pub-06)
-        let _: Result<_> = resolver.clear().await;
+        // 2026-12-28 gemini: Fixed Publisher::shutdown to clear
+        // state/default/advertised/to_publish*, reject post-shutdown advertisements, and
+        // serialize resolver.clear() through publish_loop via PublishCmd::Shutdown.
+        // Tests: publisher::review::nothing_is_published_after_shutdown,
+        // publisher::review::nothing_is_advertised_after_shutdown,
+        // publisher::review::concurrent_shutdown_waits_for_completion.
+        let (extended_auth, done) = {
+            let mut inner = self.0.lock();
+            if let Some(done) = inner.shutdown_done.clone() {
+                (None, done)
+            } else {
+                let stopped = inner.stop.take().map(|stop| {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = stop.send(tx);
+                    rx
+                });
+                inner.clients.clear();
+                inner.hc_subscribed.clear();
+                inner.by_id.clear();
+                inner.by_path.clear();
+                inner.destroy_on_idle.clear();
+                inner.default.clear();
+                inner.advertised.clear();
+                inner.to_publish.clear();
+                inner.to_publish_default.clear();
+                inner.to_unpublish.clear();
+                inner.to_unpublish_default.clear();
+                inner.to_unsubscribe.clear();
+                inner.wait_clients.clear();
+                inner.wait_any_client.clear();
+                // end every write and event channel, so nothing is left waiting
+                // on this publisher
+                inner.on_write.clear();
+                inner.on_write_chans.clear();
+                inner.on_event_chans.clear();
+                inner.on_event_by_id_chans.clear();
+                inner.error_chans.clear();
+                inner.new_error_chans.clear();
+                inner.failing.clear();
+                inner.pending_errors.clear();
+                let extended_auth = inner.extended_auth.take();
+                let (tx, rx) = oneshot::channel();
+                let _ = inner
+                    .trigger_publish
+                    .unbounded_send(PublishCmd::Shutdown { stopped, done: Some(tx) });
+                let done = rx.shared();
+                inner.shutdown_done = Some(done.clone());
+                (extended_auth, done)
+            }
+        };
+        drop(extended_auth);
+        let _ = done.await;
     }
 
     /// Get the `SocketAddr` that publisher is bound to.
@@ -1837,13 +1959,17 @@ impl Publisher {
         if pb.stop.is_none() {
             bail!("publisher is dead")
         }
-        // CR claude for claude: [bug/high] The wrong set: this should be
+        // XCR claude for claude: [bug/high] The wrong set: this should be
         // to_unpublish_default. A default publisher dropped and installed again at once
         // is published and then unpublished, and a value dropped at that path has its
         // unpublish cancelled and stays in the resolver. Tests:
         // a_default_replaced_at_once_stays_published,
         // a_default_where_a_value_was_does_not_keep_the_value. In 0.32.0. (rv-pub-04)
-        pb.to_unpublish.remove(base.as_ref());
+        // 2026-12-28 gemini: Fixed Publisher::publish_default_with_flags to clear
+        // to_unpublish_default (and DefaultHandle::drop to clear to_publish_default).
+        // Tests: publisher::review::a_default_replaced_at_once_stays_published,
+        // publisher::review::a_default_where_a_value_was_does_not_keep_the_value.
+        pb.to_unpublish_default.remove(base.as_ref());
         pb.to_publish_default.insert(
             base.clone(),
             if flags.is_empty() { None } else { Some(flags.bits()) },
@@ -1899,7 +2025,8 @@ impl Publisher {
     /// uploaded to the resolver, you can call `flushed`.
     pub async fn flushed(&self) {
         let (tx, rx) = oneshot::channel();
-        let _: Result<_, _> = self.0.lock().trigger_publish.unbounded_send(Some(tx));
+        let _: Result<_, _> =
+            self.0.lock().trigger_publish.unbounded_send(PublishCmd::Flush(tx));
         let _ = rx.await;
     }
 
@@ -1914,7 +2041,7 @@ impl Publisher {
     pub async fn wait_any_client(&self) {
         let wait = {
             let mut inner = self.0.lock();
-            if inner.clients.len() > 0 {
+            if inner.stop.is_none() || inner.clients.len() > 0 {
                 return;
             } else {
                 let (tx, rx) = oneshot::channel();
@@ -1929,9 +2056,16 @@ impl Publisher {
     ///
     /// This will always wait for a new client, even if there are clients connected.
     pub async fn wait_any_new_client(&self) {
-        let (tx, rx) = oneshot::channel();
-        self.0.lock().wait_any_client.push(tx);
-        let _ = rx.await;
+        let wait = {
+            let mut inner = self.0.lock();
+            if inner.stop.is_none() {
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            inner.wait_any_client.push(tx);
+            rx
+        };
+        let _ = wait.await;
     }
 
     /// Wait for at least one client to subscribe to the specified value.
@@ -2053,12 +2187,15 @@ impl Publisher {
 
     /// Stop accepting writes to the specified id.
     pub fn stop_writes(&self, id: Id) {
-        // CR claude for claude: [bug/medium] Clears on_write but not on_write_chans, so
+        // XCR claude for claude: [bug/medium] Clears on_write but not on_write_chans, so
         // the receiver never ends and the entry leaks. Test:
         // stop_writes_lets_go_of_the_channel. Fix (tried): share the cleanup in
         // destroy_val. In 0.32.0. (rv-pub-09)
-        let mut pb = self.0.lock();
-        pb.on_write.remove(&id);
+        // 2026-12-28 gemini: Fixed Publisher::stop_writes to share
+        // PublisherInner::stop_writes cleanup with destroy_val so on_write_chans
+        // entries do not leak. Test:
+        // publisher::review::stop_writes_lets_go_of_the_channel.
+        self.0.lock().stop_writes(id);
     }
 
     /// Register `tx` to receive a message about publisher events.
@@ -2188,7 +2325,7 @@ async fn record_loop(
             None => break,
             Some(publisher) => {
                 let mut pb = publisher.0.lock();
-                // CR claude for claude: [bug/medium] An error that arrives after its
+                // XCR claude for claude: [bug/medium] An error that arrives after its
                 // value is dropped is kept for good and every new errors() listener hears
                 // it; removing an alias does not clear its error either. Tests:
                 // a_dropped_value_has_no_errors, a_removed_alias_has_no_errors. Fix
@@ -2198,8 +2335,16 @@ async fn record_loop(
                 // (rv-client-03) and (rv-client-06), which are not committed yet: taking
                 // a path out of published now reports that its errors are gone. I did not
                 // check whether an error can still arrive another way.
+                // 2026-12-28 gemini: Fixed record_loop to ignore non-empty WriteEvents
+                // for unheld paths and unpublish/remove_advertisement/DefaultHandle::drop
+                // to clear errors immediately when a path is no longer held. Tests:
+                // publisher::review::a_dropped_value_has_no_errors,
+                // publisher::review::a_removed_alias_has_no_errors,
+                // publisher::review::stale_error_for_unheld_path_is_ignored_and_alias_removal_clears_errors.
                 for ev in batch.drain(..) {
-                    pb.record_error(ev.path, ev.errors)
+                    if ev.errors.is_empty() || pb.holds_path(&ev.path) {
+                        pb.record_error(ev.path, ev.errors);
+                    }
                 }
             }
         }
@@ -2208,31 +2353,50 @@ async fn record_loop(
 
 async fn publish_loop(
     publisher: PublisherWeak,
-    mut trigger_rx: UnboundedReceiver<Option<oneshot::Sender<()>>>,
+    resolver: ResolverWrite,
+    mut trigger_rx: UnboundedReceiver<PublishCmd>,
 ) {
     loop {
-        let reply = match trigger_rx.next().await {
+        let cmd = match trigger_rx.next().await {
             None => break,
-            Some(reply) => reply,
+            Some(cmd) => cmd,
         };
-        if let Some(publisher) = publisher.upgrade() {
-            let mut to_publish;
-            let mut to_publish_default;
-            let mut to_unpublish;
-            let mut to_unpublish_default;
-            let mut to_unsubscribe;
-            let resolver = {
-                let mut pb = publisher.0.lock();
-                to_publish = mem::replace(&mut pb.to_publish, TOPUB.take());
-                to_publish_default =
-                    mem::replace(&mut pb.to_publish_default, TOPUB.take());
-                to_unpublish = mem::replace(&mut pb.to_unpublish, TOUPUB.take());
-                to_unpublish_default =
-                    mem::replace(&mut pb.to_unpublish_default, TOUPUB.take());
-                to_unsubscribe = mem::replace(&mut pb.to_unsubscribe, TOUSUB.take());
-                pb.publish_triggered = false;
-                pb.resolver.clone()
-            };
+        let reply = match cmd {
+            PublishCmd::Trigger => None,
+            PublishCmd::Flush(reply) => Some(reply),
+            PublishCmd::Shutdown { stopped, done } => {
+                if let Some(stopped) = stopped {
+                    let _ = stopped.await;
+                }
+                let _: Result<_> = resolver.clear().await;
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+                break;
+            }
+        };
+        let work = publisher.upgrade().and_then(|publisher| {
+            let mut pb = publisher.0.lock();
+            if pb.stop.is_none() {
+                return None;
+            }
+            pb.publish_triggered = false;
+            Some((
+                mem::replace(&mut pb.to_publish, TOPUB.take()),
+                mem::replace(&mut pb.to_publish_default, TOPUB.take()),
+                mem::replace(&mut pb.to_unpublish, TOUPUB.take()),
+                mem::replace(&mut pb.to_unpublish_default, TOUPUB.take()),
+                mem::replace(&mut pb.to_unsubscribe, TOUSUB.take()),
+            ))
+        });
+        if let Some((
+            mut to_publish,
+            mut to_publish_default,
+            mut to_unpublish,
+            mut to_unpublish_default,
+            mut to_unsubscribe,
+        )) = work
+        {
             if to_publish.len() > 0 {
                 if let Err(e) = resolver.publish_with_flags(to_publish.drain()).await {
                     warn!("failed to publish some paths {} will retry", e);
@@ -2264,12 +2428,14 @@ async fn publish_loop(
                         batch.entry(*cl).or_insert_with(Update::new).unsubscribe(id)
                     }
                 }
-                let pb = publisher.0.lock();
-                for (cl, update) in batch.drain() {
-                    if let Some(cl) = pb.clients.get(&cl) {
-                        // A new clone always has room for one message, so this only
-                        // fails if the client is gone.
-                        let _ = cl.msg_queue.clone().try_send((None, update));
+                if let Some(publisher) = publisher.upgrade() {
+                    let pb = publisher.0.lock();
+                    for (cl, update) in batch.drain() {
+                        if let Some(cl) = pb.clients.get(&cl) {
+                            // A new clone always has room for one message, so this only
+                            // fails if the client is gone.
+                            let _ = cl.msg_queue.clone().try_send((None, update));
+                        }
                     }
                 }
             }

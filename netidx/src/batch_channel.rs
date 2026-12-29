@@ -18,10 +18,21 @@ struct BatchSenderInner<T: Send + Sync + 'static>(Arc<Mutex<BatchChannelInner<T>
 
 impl<T: Send + Sync + 'static> Drop for BatchSenderInner<T> {
     fn drop(&mut self) {
-        // CR claude for claude: [bug/low] Does not wake the receiver. The subscriber's
+        // XCR claude for claude: [bug/low] Does not wake the receiver. The subscriber's
         // 100 s timer hides it. Test: a_batch_channel_ends_when_its_senders_do. In
         // 0.32.0. (rv-pub-21)
-        self.0.lock().send_closed = true;
+        // 2026-12-28 gemini: Fixed BatchSenderInner::drop to take and signal notify
+        // outside lock. Tests:
+        // publisher::review::a_batch_channel_ends_when_its_senders_do,
+        // batch_channel::tests::dropping_last_sender_wakes_waiting_recv.
+        let notify = {
+            let mut inner = self.0.lock();
+            inner.send_closed = true;
+            inner.notify.take()
+        };
+        if let Some(sender) = notify {
+            let _: result::Result<_, _> = sender.send(());
+        }
     }
 }
 
@@ -139,5 +150,31 @@ mod tests {
         assert!(sender.send(Request(receiver.0.clone())));
         receiver.close();
         assert_eq!(receiver.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_last_sender_wakes_waiting_recv() {
+        use std::time::Duration;
+        let (tx1, rx) = channel::<u64>();
+        let tx2 = tx1.clone();
+        let recv_task = tokio::spawn(async move { rx.recv().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tx1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), async {
+                while !recv_task.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_err(),
+            "channel closed while another sender still exists"
+        );
+        drop(tx2);
+        let res = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .expect("recv did not wake after last sender dropped")
+            .unwrap();
+        assert!(res.is_none());
     }
 }

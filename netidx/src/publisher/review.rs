@@ -1130,3 +1130,359 @@ async fn a_full_publisher_survives_a_resolver_restart() -> Result<()> {
     assert!(full);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_shutdown_waits_for_completion() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = PublisherBuilder::new(env.cfg()).build().await?;
+    let r = env.subscriber().resolver();
+    let mut vals = vec![];
+    for i in 0..10_000 {
+        vals.push(pb.publish(p(&format!("/cshut/{i}")), 0)?);
+    }
+    while pb.0.lock().to_publish.len() > 0 {
+        task::yield_now().await
+    }
+    let _late = pb.publish(p("/cshut/late"), 0)?;
+    let pb2 = pb.clone();
+    tokio::join!(pb.shutdown(), pb2.shutdown());
+    let (first, late) =
+        (publishers(&r, "/cshut/0").await, publishers(&r, "/cshut/late").await);
+    assert_eq!((first, late), (0, 0));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_for_client_after_shutdown_returns_immediately() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = PublisherBuilder::new(env.cfg()).build().await?;
+    let v = pb.publish(p("/v"), 0)?;
+    pb.clone().shutdown().await;
+    time::timeout(SHORT, pb.wait_any_client()).await?;
+    time::timeout(SHORT, pb.wait_any_new_client()).await?;
+    time::timeout(SHORT, pb.wait_client(v.id())).await?;
+    Ok(())
+}
+
+#[test]
+fn a_publisher_dropped_outside_the_runtime_clears_the_resolver() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (env, pb, _v) = rt.block_on(async {
+        let env = InternalOnly::new().await.unwrap();
+        let pb = PublisherBuilder::new(env.cfg()).build().await.unwrap();
+        let v = pb.publish(p("/outside_clear"), 1).unwrap();
+        pb.flushed().await;
+        assert_eq!(publishers(&env.subscriber().resolver(), "/outside_clear").await, 1);
+        (env, pb, v)
+    });
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pb)));
+    assert!(r.is_ok(), "dropping publisher outside runtime panicked");
+    rt.block_on(async {
+        let resolver = env.subscriber().resolver();
+        let deadline = time::Instant::now() + TO;
+        loop {
+            if publishers(&resolver, "/outside_clear").await == 0 {
+                break;
+            }
+            assert!(
+                time::Instant::now() < deadline,
+                "resolver still had /outside_clear after drop outside runtime"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(env);
+    });
+    drop(rt);
+
+    let rt2 = tokio::runtime::Runtime::new().unwrap();
+    let (_env2, pb2) = rt2.block_on(async {
+        let env = InternalOnly::new().await.unwrap();
+        let pb = PublisherBuilder::new(env.cfg()).build().await.unwrap();
+        (env, pb)
+    });
+    drop(rt2);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pb2)));
+    assert!(r.is_ok(), "dropping publisher after runtime shutdown panicked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_error_for_unheld_path_is_ignored_and_alias_removal_clears_errors()
+-> Result<()> {
+    let mut cfg = InternalOnly::new().await?.cfg();
+    cfg.addrs[0].0.set_port(crate::testing::free_port());
+    cfg.detach();
+    let pb = PublisherBuilder::new(cfg).build().await?;
+    let v = pb.publish(p("/v"), 0)?;
+    pb.alias(v.id(), p("/a1"))?;
+    pb.alias(v.id(), p("/a2"))?;
+    pb.alias(v.id(), p("/a3"))?;
+    pb.flushed().await;
+    time::sleep(Duration::from_millis(200)).await;
+    assert!(!pb.publish_errors_for_path("/a1").is_empty());
+    assert!(!pb.publish_errors_for_path("/a2").is_empty());
+    assert!(!pb.publish_errors_for_path("/a3").is_empty());
+
+    pb.remove_alias(v.id(), &p("/a1"));
+    assert!(pb.publish_errors_for_path("/a1").is_empty());
+    pb.remove_all_aliases(v.id());
+    assert!(pb.publish_errors_for_path("/a2").is_empty());
+    assert!(pb.publish_errors_for_path("/a3").is_empty());
+    drop(v);
+    pb.shutdown().await;
+
+    let env = InternalOnly::new().await?;
+    let pb = PublisherBuilder::new(env.cfg()).build().await?;
+    let held = pb.publish(p("/held"), 0)?;
+    pb.alias(held.id(), p("/gone_alias"))?;
+    let gone = pb.publish(p("/gone"), 0)?;
+    let gone_def = pb.publish_default(p("/gone_def"))?;
+    let both_def = pb.publish_default(p("/both"))?;
+    let both_val = pb.publish(p("/both"), 0)?;
+    pb.flushed().await;
+
+    pb.remove_alias(held.id(), &p("/gone_alias"));
+    drop(gone);
+    drop(gone_def);
+    pb.flushed().await;
+
+    let (ev_tx, ev_rx) = unbounded();
+    let rec = task::spawn(record_loop(pb.downgrade(), ev_rx));
+    let send_ev = |path: &str, err: PublishError| {
+        let mut b = poolshark::global::GPooled::orphan(Vec::new());
+        b.push(crate::resolver_client::WriteEvent { path: p(path), errors: err.into() });
+        ev_tx.unbounded_send(b).unwrap();
+    };
+    send_ev("/gone", PublishError::Denied);
+    send_ev("/gone_alias", PublishError::Denied);
+    send_ev("/gone_def", PublishError::Denied);
+    send_ev("/held", PublishError::Denied);
+    send_ev("/both", PublishError::Denied);
+    let deadline = time::Instant::now() + TO;
+    while !pb.publish_errors_for_path("/both").contains(PublishError::Denied) {
+        assert!(time::Instant::now() < deadline);
+        time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pb.publish_errors_for_path("/gone").is_empty());
+    assert!(pb.publish_errors_for_path("/gone_alias").is_empty());
+    assert!(pb.publish_errors_for_path("/gone_def").is_empty());
+    assert!(pb.publish_errors_for_path("/held").contains(PublishError::Denied));
+
+    let (err_tx, mut err_rx) = mpsc::channel(10);
+    pb.errors(err_tx);
+    let initial = time::timeout(TO, err_rx.next()).await?.unwrap();
+    assert!(initial.iter().all(|(path, _)| path.as_ref() != "/gone"
+        && path.as_ref() != "/gone_alias"
+        && path.as_ref() != "/gone_def"));
+
+    drop(both_val);
+    assert!(
+        pb.publish_errors_for_path("/both").contains(PublishError::Denied),
+        "dropping val at default base cleared default's error"
+    );
+    drop(both_def);
+    assert!(pb.publish_errors_for_path("/both").is_empty());
+
+    let pb_copy = pb.clone();
+    pb.shutdown().await;
+    send_ev("/held", PublishError::Denied);
+    drop(ev_tx);
+    rec.await?;
+    assert!(pb_copy.publish_errors_for_path("/held").is_empty());
+    drop(held);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_advertisement_keeps_shared_advertisement() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let (pb, r) = (env.publisher(), env.subscriber().resolver());
+    let outer = pb.publish_default(p("/a"))?;
+    let inner = pb.publish_default(p("/a/b"))?;
+    outer.advertise(p("/a/b/x"))?;
+    inner.advertise(p("/a/b/x"))?;
+    pb.flushed().await;
+    inner.remove_advertisement(&p("/a/b/x"));
+    pb.flushed().await;
+    assert!(pb.0.lock().is_advertised(&p("/a/b/x")));
+    let l = r.list(p("/a/b")).await?;
+    assert!(l.contains(&p("/a/b/x")), "/a still advertises it, /a/b lists {l:?}");
+    outer.remove_advertisement(&p("/a/b/x"));
+    pb.flushed().await;
+    assert!(!pb.0.lock().is_advertised(&p("/a/b/x")));
+    let l = r.list(p("/a/b")).await?;
+    assert!(!l.contains(&p("/a/b/x")), "advertisement still listed: {l:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publisher_weak_is_public_and_shutdown_drops_extended_auth_outside_lock()
+-> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = PublisherBuilder::new(env.cfg()).build().await?;
+    let weak: PublisherWeak = pb.downgrade();
+    let weak2 = weak.clone();
+    assert!(!format!("{weak:?}").is_empty());
+    assert!(weak2.upgrade().is_some());
+    let owned_val = pb.publish(p("/owned"), 0)?;
+    let cycle_pb = pb.clone();
+    pb.set_extended_authorization(Box::new(move |_, id, _| {
+        let _ = (&cycle_pb, &owned_val);
+        id != owned_val.id()
+    }));
+    time::timeout(SHORT, pb.shutdown()).await?;
+    assert!(
+        weak.upgrade().is_none(),
+        "PublisherInner leaked after shutdown with cyclic extended_auth"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_absolute_path_does_not_hit_root_default() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher();
+    let mut root = pb.publish_default(p("/"))?;
+    pb.flushed().await;
+    let mut con = raw(pb, Hello::Anonymous).await?;
+    for bad in ["", "foo", "foo/bar"] {
+        con.send_one(&sub(bad)).await?;
+        let reply = next(&mut con).await?;
+        assert!(matches!(reply, F::NoSuchValue(_)), "for {bad:?} got {reply:?}");
+    }
+    assert!(
+        time::timeout(Duration::from_millis(100), root.next()).await.is_err(),
+        "root default was invoked for a non-absolute path"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn max_clients_enforced_after_hello_and_frees_slot_on_disconnect() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = PublisherBuilder::new(env.cfg()).max_clients(1).build().await?;
+    let c1 = raw(&pb, Hello::Anonymous).await?;
+    assert_eq!(pb.clients(), 1);
+    let c2 = raw(&pb, Hello::Anonymous).await;
+    assert!(c2.is_err(), "second client exceeded max_clients=1");
+    assert_eq!(pb.clients(), 1);
+    drop(c1);
+    let deadline = time::Instant::now() + TO;
+    while pb.clients() > 0 {
+        assert!(time::Instant::now() < deadline);
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    let _c3 = raw(&pb, Hello::Anonymous).await?;
+    assert_eq!(pb.clients(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnecting_sole_subscriber_destroys_on_idle() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher();
+    let _v = pb.publish_with_flags(PublishFlags::DESTROY_ON_IDLE, p("/idle"), 0)?;
+    pb.flushed().await;
+    let mut con = raw(pb, Hello::Anonymous).await?;
+    subscribe_raw(&mut con, "/idle").await?;
+    assert!(pb.id("/idle").is_some());
+    drop(con);
+    let deadline = time::Instant::now() + TO;
+    while pb.id("/idle").is_some() {
+        assert!(
+            time::Instant::now() < deadline,
+            "DESTROY_ON_IDLE value survived disconnect"
+        );
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_unions_write_permission_in_either_order() -> Result<()> {
+    let (_env, pb, resolver, secret) = secured().await?;
+    let v = pb.publish(p("/rw"), 0)?;
+    pb.alias(v.id(), p("/ro"))?;
+    let (tx, mut rx) = mpsc::channel(10);
+    pb.writes(v.id(), tx);
+    let mut con = raw(&pb, Hello::Local(None)).await?;
+    let rw = Permissions::SUBSCRIBE | Permissions::WRITE;
+    con.send_one(&signed("/ro", resolver, secret, Permissions::SUBSCRIBE)).await?;
+    assert!(matches!(next(&mut con).await?, F::Subscribed(_, _, _)));
+    con.send_one(&signed("/rw", resolver, secret, rw)).await?;
+    assert!(matches!(next(&mut con).await?, F::Subscribed(_, _, _)));
+    con.send_one(&To::Write(v.id(), false, Value::from(7), Default::default())).await?;
+    let batch = time::timeout(TO, rx.next()).await?.unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].value, Value::from(7));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_value_during_extended_auth_does_not_invoke_default_and_denied_still_denies()
+-> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher().clone();
+    let mut def = pb.publish_default(p("/d"))?;
+    let direct_val = pb.publish(p("/d/direct"), 1)?;
+    let denied_val = pb.publish(p("/d/denied"), 1)?;
+    let direct_id = direct_val.id();
+    let denied_id = denied_val.id();
+    let held: Arc<Mutex<(Option<Val>, Option<Val>, Option<Val>)>> =
+        Arc::new(Mutex::new((Some(direct_val), None, Some(denied_val))));
+    let deferred_id: Arc<Mutex<Option<Id>>> = Arc::new(Mutex::new(None));
+    {
+        let held = held.clone();
+        let deferred_id = deferred_id.clone();
+        pb.set_extended_authorization(Box::new(move |_, id, _| {
+            let mut h = held.lock();
+            if id == direct_id {
+                h.0 = None;
+                return true;
+            }
+            if Some(id) == *deferred_id.lock() {
+                h.1 = None;
+                return true;
+            }
+            if id == denied_id {
+                h.2 = None;
+                return false;
+            }
+            true
+        }));
+    }
+    let mut con = raw(&pb, Hello::Anonymous).await?;
+
+    // Part 1a: direct subscribe under default, dropped while f returns true -> NoSuchValue, no default call
+    con.send_one(&sub("/d/direct")).await?;
+    let r = next(&mut con).await?;
+    assert!(matches!(r, F::NoSuchValue(_)), "direct got {r:?}");
+    assert!(
+        time::timeout(Duration::from_millis(100), def.next()).await.is_err(),
+        "default publisher was invoked after direct value dropped in extended_auth"
+    );
+
+    // Part 1b: deferred subscribe publishes value, then extended_auth drops it and returns true -> NoSuchValue, no re-invocation
+    con.send_one(&sub("/d/deferred")).await?;
+    let (req_path, reply) = time::timeout(TO, def.next()).await?.unwrap();
+    assert_eq!(req_path, p("/d/deferred"));
+    let v = pb.publish(p("/d/deferred"), 2)?;
+    *deferred_id.lock() = Some(v.id());
+    held.lock().1 = Some(v);
+    let _ = reply.send(());
+    let r = next(&mut con).await?;
+    assert!(matches!(r, F::NoSuchValue(_)), "deferred got {r:?}");
+    assert!(
+        time::timeout(Duration::from_millis(100), def.next()).await.is_err(),
+        "default publisher was re-invoked after deferred value dropped in extended_auth"
+    );
+
+    // Part 2: dropped while f returns false -> Denied, no default call
+    con.send_one(&sub("/d/denied")).await?;
+    let r = next(&mut con).await?;
+    assert!(matches!(r, F::Denied(_)), "denied got {r:?}");
+    assert!(
+        time::timeout(Duration::from_millis(100), def.next()).await.is_err(),
+        "default publisher was invoked after value dropped while extended_auth denied"
+    );
+    Ok(())
+}

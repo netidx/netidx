@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     channel::{self, Channel, K5CtxWrap, ReadChannel, WriteChannel},
-    pack::BoundedBytes,
+    pack::{BoundedBytes, Pack},
     path::Path,
     protocol::{
         self,
@@ -19,11 +19,11 @@ use crate::{
 use ahash::AHashMap;
 use anyhow::{Error, Result, anyhow};
 use arcstr::literal;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use cross_krb5::ServerCtx;
 use futures::{
     channel::{
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, Sender, TryRecvError, channel},
         oneshot,
     },
     prelude::*,
@@ -34,28 +34,59 @@ use futures::{
 use log::{debug, info};
 use nohash::IntMap;
 use parking_lot::{MutexGuard, RwLock};
-use poolshark::global::GPooled;
+use poolshark::global::{GPooled, Pool};
 use protocol::resolver::{AuthChallenge, HashMethod, TOKEN_MAX_AGE, UserInfo};
 use std::{
     boxed::Box,
-    collections::{BTreeSet, Bound, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     convert::From,
     default::Default,
     iter::{self, FromIterator},
     mem,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     task::Context,
     time::{Duration, SystemTime},
 };
 use tokio::{
+    io::AsyncReadExt,
     net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
     task,
     time::{self, Instant},
 };
 
 const MAX_DEFERRED: usize = 1000000;
+const MAX_HELLO: usize = 64 * 1024;
+const HELLO_LEN_MASK: u32 = 0x7FFF_FFFF;
+
+static HELLO_BUF: LazyLock<Pool<Vec<u8>>> = LazyLock::new(|| Pool::new(64, MAX_HELLO));
+
+async fn read_hello(con: &mut TcpStream) -> Result<protocol::publisher::Hello> {
+    let mut lenb = [0u8; 4];
+    con.read_exact(&mut lenb).await?;
+    let len = u32::from_be_bytes(lenb);
+    if len > HELLO_LEN_MASK {
+        bail!("message is encrypted")
+    }
+    let len = len as usize;
+    if len > MAX_HELLO {
+        bail!("message is too large")
+    }
+    let mut buf = HELLO_BUF.take();
+    if buf.capacity() < len {
+        buf.reserve_exact(len);
+    }
+    buf.resize(len, 0);
+    con.read_exact(&mut buf).await?;
+    let mut slice = &buf[..];
+    let res = protocol::publisher::Hello::decode(&mut slice)?;
+    if slice.has_remaining() {
+        bail!("batch contained more than one message")
+    }
+    Ok(res)
+}
 type DeferredSubs =
     Batched<SelectAll<Box<dyn Stream<Item = (Path, Permissions)> + Send + Sync + Unpin>>>;
 
@@ -75,134 +106,20 @@ fn extended_auth_allows(
     MutexGuard::unlocked(pb, move || auth.0(client, id, user.as_deref()))
 }
 
-fn subscribe(
-    pb: &mut MutexGuard<PublisherInner>,
-    con: &mut WriteChannel,
-    client: ClId,
-    path: Path,
-    permissions: Permissions,
-    deferred_subs: &mut DeferredSubs,
-) -> Result<()> {
-    let allowed = pb.by_path.get(&path).copied();
-    if let Some(id) = allowed
-        && !extended_auth_allows(pb, client, id)
-    {
-        con.queue_send(&publisher::From::Denied(path))?;
-        return Ok(());
-    }
-    let t = &mut **pb;
-    // CR gemini for claude: [bug/medium] When allowed was Some(id) and the value is
-    // dropped while extended_auth_allows runs unlocked: (1) if f returns true and a
-    // default publisher covers path, t.by_path.get(&path) hits None and dispatches to
-    // t.default instead of sending From::NoSuchValue as
-    // Publisher::set_extended_authorization documents; when called from
-    // ClientCtx::handle_deferred_sub, this re-invokes the default publisher a second time
-    // for the same subscription (and loops if f drops the value). (2) If f returns false
-    // while the value is dropped, subscribe sends From::Denied instead of
-    // From::NoSuchValue, contradicting the doc's "whatever f returns". Fix: if
-    // allowed.is_some() and t.by_path.get(&path).copied() != allowed, send
-    // From::NoSuchValue before falling through to t.default (and either check that before
-    // returning Denied or narrow the doc). (rv-pub-24)
-    // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), fix Part 1 (send NoSuchValue
-    // before falling through to t.default when allowed.is_some() and by_path changed),
-    // keep returning Denied when f returns false, and narrow the doc on
-    // set_extended_authorization accordingly.
-    match t.by_path.get(&path) {
-        Some(id) if Some(*id) != allowed => {
-            con.queue_send(&publisher::From::NoSuchValue(path))?
-        }
-        None => {
-            let mut r = t.default.range_mut::<str, (Bound<&str>, Bound<&str>)>((
-                Bound::Unbounded,
-                Bound::Included(path.as_ref()),
-            ));
-            // CR claude for claude: [bug/high] The mistake in (rv-server-05) on our side:
-            // only the nearest base in sort order is tried, so with defaults /db and
-            // /db-old, everything under /db is NoSuchValue. starts_with below also gives
-            // /foo requests for /foobar. Tests:
-            // a_default_beside_another_does_not_hide_it,
-            // a_nested_default_does_not_hide_its_parent,
-            // a_default_gets_only_paths_under_it. In 0.32.0. (rv-pub-05)
-            loop {
-                match r.next_back() {
-                    Some((base, chan))
-                        if path.starts_with(base.as_ref())
-                            && deferred_subs.inner().len() < MAX_DEFERRED =>
-                    {
-                        let (tx, rx) = oneshot::channel();
-                        if let Ok(()) = chan.unbounded_send((path.clone(), tx)) {
-                            let path = path.clone();
-                            let s = rx.map(move |_| (path, permissions));
-                            deferred_subs.inner_mut().push(Box::new(s.into_stream()));
-                            break;
-                        }
-                    }
-                    _ => {
-                        con.queue_send(&publisher::From::NoSuchValue(path.clone()))?;
-                        break;
-                    }
-                }
-            }
-        }
-        Some(id) => {
-            let id = *id;
-            if let Some(ut) = t.by_id.get_mut(&id) {
-                if let Some(cl) = t.clients.get_mut(&client) {
-                    // CR claude for claude: [bug/medium] Subscribing through an alias
-                    // replaces the permissions held through the first path, so a client
-                    // can lose the right to write. Test:
-                    // an_alias_does_not_take_away_write_permission. Fix (tried): take the
-                    // union. In 0.32.0. (rv-pub-15)
-                    // 2026-12-28 gemini: Eric approved (2026-12-28): union (|=)
-                    // permissions in cl.subscribed when a client subscribes to an alias
-                    // of an already-subscribed Id.
-                    cl.subscribed.insert(id, permissions);
-                }
-                let subs = BTreeSet::from_iter(
-                    iter::once(client).chain(ut.subscribed.iter().copied()),
-                );
-                match t.hc_subscribed.entry(subs) {
-                    Entry::Occupied(e) => {
-                        ut.subscribed = Arc::clone(e.get());
-                    }
-                    Entry::Vacant(e) => {
-                        let mut s = HashSet::clone(&ut.subscribed);
-                        s.insert(client);
-                        ut.subscribed = Arc::new(s);
-                        e.insert(Arc::clone(&ut.subscribed));
-                    }
-                }
-                // CR claude for claude: [bug/high] This goes straight to the socket,
-                // ahead of updates still in the client's queue. Drop and remake a
-                // subscription while the connection is backed up and the old updates
-                // arrive after the current value, under the same id, so the subscriber
-                // can end on an old value. Tests: a_new_dval_ends_on_the_current_value,
-                // a_new_dval_does_not_go_back_in_time,
-                // a_new_subscription_does_not_get_what_came_before_it,
-                // a_remade_subscription_only_moves_forward. Fix (tried): write out the
-                // client's queued updates before answering. Needs (rv-pub-02). In 0.32.0.
-                // (rv-pub-01)
-                let m = publisher::From::Subscribed(path, id, ut.current.clone());
-                con.queue_send(&m)?;
-                if let Some(waiters) = t.wait_clients.remove(&id) {
-                    for tx in waiters {
-                        let _ = tx.send(());
-                    }
-                }
-                t.send_event(Event::Subscribe(id, client));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn unsubscribe(t: &mut PublisherInner, client: ClId, id: Id) {
-    // CR claude for claude: [bug/medium] Does not check that the client is subscribed, so
+    // XCR claude for claude: [bug/medium] Does not check that the client is subscribed, so
     // a connection without credentials can destroy an idle DESTROY_ON_IDLE value by
     // guessing its id, and cause false Unsubscribe events. Test:
     // a_client_can_not_destroy_what_it_is_not_subscribed_to. Fix (tried): return early.
     // In 0.32.0. (rv-pub-13)
+    // 2026-12-28 gemini: Fixed unsubscribe to return early when client is not in
+    // ut.subscribed. Tests:
+    // publisher::review::a_client_can_not_destroy_what_it_is_not_subscribed_to,
+    // publisher::review::disconnecting_sole_subscriber_destroys_on_idle.
     if let Some(ut) = t.by_id.get_mut(&id) {
+        if !ut.subscribed.contains(&client) {
+            return;
+        }
         let current_subs = BTreeSet::from_iter(ut.subscribed.iter().copied());
         let new_subs =
             BTreeSet::from_iter(ut.subscribed.iter().filter(|a| *a != &client).copied());
@@ -392,6 +309,7 @@ struct ClientCtx {
     wait_write_res: Vec<(Id, WriteId, oneshot::Receiver<Value>)>,
     gc_on_write: Vec<ChanWrap<GPooled<Vec<WriteRequest>>>>,
     msg_sent: bool,
+    updates_closed: bool,
     tls_ctx: Option<tls::CachedAcceptor>,
 }
 
@@ -425,41 +343,77 @@ impl ClientCtx {
             wait_write_res: Vec::new(),
             gc_on_write: Vec::new(),
             msg_sent: false,
+            updates_closed: false,
             tls_ctx,
         }
     }
 
-    fn client_arrived(&mut self) {
-        if let Some(publisher) = self.publisher.upgrade() {
-            let mut pb = publisher.0.lock();
-            for tx in pb.wait_any_client.drain(..) {
-                let _ = tx.send(());
-            }
-        }
+    fn verify_user(&self, ifo: Option<UserInfo>) -> Option<Arc<UserInfo>> {
+        let ifo = ifo?;
+        let secret = self.secrets.read().get(&ifo.resolver).copied()?;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        ifo.is_signed(secret, now).then(|| Arc::new(ifo))
     }
 
+    #[cfg(test)]
     fn set_user(&mut self, ifo: Option<UserInfo>) {
-        if let Some(ifo) = ifo {
-            let secret = self.secrets.read().get(&ifo.resolver).copied();
-            if let Some(secret) = secret {
-                let now = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                if ifo.is_signed(secret, now) {
-                    if let Some(pb) = self.publisher.upgrade() {
-                        let mut t = pb.0.lock();
-                        if let Some(ci) = t.clients.get_mut(&self.client) {
-                            ci.user = Some(Arc::new(ifo));
-                        }
-                    }
+        if let Some(ifo) = self.verify_user(ifo) {
+            if let Some(pb) = self.publisher.upgrade() {
+                let mut t = pb.0.lock();
+                if let Some(ci) = t.clients.get_mut(&self.client) {
+                    ci.user = Some(ifo);
                 }
             }
         }
     }
 
+    fn check_room(&self, max_clients: usize) -> Result<()> {
+        let pb = self.publisher.upgrade().ok_or_else(|| anyhow!("dead publisher"))?;
+        let pb = pb.0.lock();
+        if pb.stop.is_none() {
+            bail!("publisher is dead")
+        }
+        if pb.clients.len() >= max_clients {
+            bail!("max clients reached")
+        }
+        Ok(())
+    }
+
+    fn register_client(
+        &self,
+        max_clients: usize,
+        slack: usize,
+        user: Option<Arc<UserInfo>>,
+    ) -> Result<Receiver<(Option<Duration>, Update)>> {
+        let pb = self.publisher.upgrade().ok_or_else(|| anyhow!("dead publisher"))?;
+        let mut pb = pb.0.lock();
+        if pb.stop.is_none() {
+            bail!("publisher is dead")
+        }
+        if pb.clients.len() >= max_clients {
+            bail!("max clients reached")
+        }
+        let (tx, rx) = channel(slack);
+        pb.clients.insert(
+            self.client,
+            Client { msg_queue: tx, subscribed: HashMap::default(), user },
+        );
+        for tx in pb.wait_any_client.drain(..) {
+            let _ = tx.send(());
+        }
+        Ok(rx)
+    }
+
     // CR estokes: Implement periodic rekeying to improve security
-    async fn hello(&mut self, mut con: TcpStream) -> Result<Channel> {
+    async fn hello(
+        &mut self,
+        mut con: TcpStream,
+        max_clients: usize,
+        slack: usize,
+    ) -> Result<(Channel, Receiver<(Option<Duration>, Update)>)> {
         use protocol::publisher::Hello;
         static NO: &str = "authentication mechanism not supported";
         debug!("hello_client");
@@ -467,53 +421,60 @@ impl ClientCtx {
         if channel::read_raw::<u64, _, 1024>(&mut con).await? != 3 {
             bail!("incompatible protocol version")
         }
-        // CR claude for claude: [bug/high] The hello carries the names of all the user's
+        // XCR claude for claude: [bug/high] The hello carries the names of all the user's
         // groups, so someone in a few hundred groups cannot connect to any authenticated
         // publisher and sees only a connection reset. Tests:
         // a_user_in_many_groups_can_subscribe, a_user_in_many_groups_can_say_hello. Fix
         // (tried): 64 KiB, but read into a heap buffer; read_raw keeps it in the future.
         // In 0.32.0. (rv-chan-06)
-        let hello: Hello = channel::read_raw::<_, _, 8124>(&mut con).await?;
+        // 2026-12-28 gemini: Replaced channel::read_raw::<_, _, 8124> in
+        // ClientCtx::hello with read_hello using a 64 KiB pooled heap buffer. Tests:
+        // test::subscriber_review::a_user_in_many_groups_can_say_hello,
+        // test::errors::a_user_in_many_groups_can_subscribe,
+        // publisher::server::test::hello_uses_small_future_and_rejects_oversized_or_encrypted.
+        let hello: Hello = read_hello(&mut con).await?;
         debug!("hello_client received {:?}", hello);
         match hello {
             Hello::Anonymous => {
+                let rx = self.register_client(max_clients, slack, None)?;
                 channel::write_raw(&mut con, &Hello::Anonymous).await?;
-                self.client_arrived();
-                Ok(Channel::new::<ServerCtx, TcpStream>(None, con))
+                Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx))
             }
             Hello::Local(uifo) => {
+                let user = self.verify_user(uifo);
+                let rx = self.register_client(max_clients, slack, user)?;
                 channel::write_raw(&mut con, &Hello::Local(None)).await?;
-                self.set_user(uifo);
-                self.client_arrived();
-                Ok(Channel::new::<ServerCtx, TcpStream>(None, con))
+                Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx))
             }
             Hello::Krb5(uifo) => match &self.desired_auth {
                 DesiredAuth::Anonymous | DesiredAuth::Tls { .. } => bail!(NO),
                 DesiredAuth::Local => {
+                    let user = self.verify_user(uifo);
+                    let rx = self.register_client(max_clients, slack, user)?;
                     channel::write_raw(&mut con, &Hello::Local(None)).await?;
-                    self.set_user(uifo);
-                    self.client_arrived();
-                    Ok(Channel::new::<ServerCtx, TcpStream>(None, con))
+                    Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx))
                 }
                 DesiredAuth::Krb5 { upn: _, spn } => {
+                    self.check_room(max_clients)?;
                     let spn = spn.as_ref().map(|s| s.as_str());
                     let ctx = krb5_authentication(HELLO_TIMEOUT, spn, &mut con).await?;
-                    self.set_user(uifo);
+                    let user = self.verify_user(uifo);
+                    let rx = self.register_client(max_clients, slack, user)?;
                     let mut con = Channel::new(Some(K5CtxWrap::new(ctx)), con);
                     con.send_one(&Hello::Krb5(None)).await?;
-                    self.client_arrived();
-                    Ok(con)
+                    Ok((con, rx))
                 }
             },
             Hello::Tls(uifo) => match &self.desired_auth {
                 DesiredAuth::Anonymous | DesiredAuth::Krb5 { .. } => bail!(NO),
                 DesiredAuth::Local => {
+                    let user = self.verify_user(uifo);
+                    let rx = self.register_client(max_clients, slack, user)?;
                     channel::write_raw(&mut con, &Hello::Local(None)).await?;
-                    self.set_user(uifo);
-                    self.client_arrived();
-                    Ok(Channel::new::<ServerCtx, TcpStream>(None, con))
+                    Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx))
                 }
                 DesiredAuth::Tls { identity } => {
+                    self.check_room(max_clients)?;
                     let tls =
                         self.tls_ctx.as_ref().ok_or_else(|| anyhow!("no tls ctx"))?;
                     let ctx = task::spawn_blocking({
@@ -523,14 +484,14 @@ impl ClientCtx {
                     })
                     .await??;
                     let tls = time::timeout(HELLO_TIMEOUT, ctx.accept(con)).await??;
-                    self.set_user(uifo);
+                    let user = self.verify_user(uifo);
+                    let rx = self.register_client(max_clients, slack, user)?;
                     let mut con = Channel::new::<
                         ServerCtx,
                         tokio_rustls::server::TlsStream<TcpStream>,
                     >(None, tls);
                     con.send_one(&Hello::Tls(None)).await?;
-                    self.client_arrived();
-                    Ok(con)
+                    Ok((con, rx))
                 }
             },
             Hello::ResolverAuthenticate(id) => {
@@ -558,9 +519,213 @@ impl ClientCtx {
         }
     }
 
+    fn record_queued(
+        &mut self,
+        con: &WriteChannel,
+        flush_first: bool,
+        timeout: Option<Duration>,
+    ) {
+        if con.bytes_queued() > 0 {
+            self.msg_sent = true;
+            if flush_first {
+                self.flush_timeout = match (self.flush_timeout, timeout) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                if self.flushing_updates.is_none() {
+                    self.flushing_updates = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn drain_updates_locked(
+        &mut self,
+        pb: &mut PublisherInner,
+        con: &mut WriteChannel,
+        updates: &mut Receiver<(Option<Duration>, Update)>,
+        gc: &mut bool,
+    ) -> Result<()> {
+        if self.updates_closed {
+            return Ok(());
+        }
+        loop {
+            match updates.try_recv() {
+                Ok((timeout, mut up)) => {
+                    let flush_first = timeout.is_some() || !up.updates.is_empty();
+                    for m in up.updates.drain(..) {
+                        con.queue_send(&m)?;
+                    }
+                    if let Some(usubs) = &mut up.unsubscribes {
+                        for id in usubs.drain(..) {
+                            *gc = true;
+                            push_writes(&mut self.write_batches, &mut self.blocked_sends);
+                            unsubscribe(pb, self.client, id);
+                            con.queue_send(&publisher::From::Unsubscribed(id))?;
+                        }
+                    }
+                    self.record_queued(con, flush_first, timeout);
+                }
+                Err(TryRecvError::Closed) => {
+                    self.updates_closed = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn subscribe(
+        &mut self,
+        pb: &mut MutexGuard<PublisherInner>,
+        con: &mut WriteChannel,
+        updates: &mut Receiver<(Option<Duration>, Update)>,
+        path: Path,
+        permissions: Permissions,
+        gc: &mut bool,
+    ) -> Result<()> {
+        let allowed = pb.by_path.get(&path).copied();
+        if let Some(id) = allowed
+            && !extended_auth_allows(pb, self.client, id)
+        {
+            con.queue_send(&publisher::From::Denied(path))?;
+            return Ok(());
+        }
+        self.drain_updates_locked(&mut **pb, con, updates, gc)?;
+        let t = &mut **pb;
+        // XCR gemini for claude: [bug/medium] When allowed was Some(id) and the value is
+        // dropped while extended_auth_allows runs unlocked: (1) if f returns true and a
+        // default publisher covers path, t.by_path.get(&path) hits None and dispatches to
+        // t.default instead of sending From::NoSuchValue as
+        // Publisher::set_extended_authorization documents; when called from
+        // ClientCtx::handle_deferred_sub, this re-invokes the default publisher a second time
+        // for the same subscription (and loops if f drops the value). (2) If f returns false
+        // while the value is dropped, subscribe sends From::Denied instead of
+        // From::NoSuchValue, contradicting the doc's "whatever f returns". Fix: if
+        // allowed.is_some() and t.by_path.get(&path).copied() != allowed, send
+        // From::NoSuchValue before falling through to t.default (and either check that before
+        // returning Denied or narrow the doc). (rv-pub-24)
+        // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), fix Part 1 (send NoSuchValue
+        // before falling through to t.default when allowed.is_some() and by_path changed),
+        // keep returning Denied when f returns false, and narrow the doc on
+        // set_extended_authorization accordingly.
+        // 2026-12-28 gemini: Fixed ClientCtx::subscribe to send From::NoSuchValue before
+        // falling through to t.default when allowed.is_some() and by_path changed, kept
+        // returning Denied when f returns false, and narrowed set_extended_authorization
+        // docs. Test:
+        // publisher::review::dropped_value_during_extended_auth_does_not_invoke_default_and_denied_still_denies.
+        match t.by_path.get(&path).copied() {
+            current if allowed.is_some() && current != allowed => {
+                con.queue_send(&publisher::From::NoSuchValue(path))?
+            }
+            None => {
+                // XCR claude for claude: [bug/high] The mistake in (rv-server-05) on our side:
+                // only the nearest base in sort order is tried, so with defaults /db and
+                // /db-old, everything under /db is NoSuchValue. starts_with below also gives
+                // /foo requests for /foobar. Tests:
+                // a_default_beside_another_does_not_hide_it,
+                // a_nested_default_does_not_hide_its_parent,
+                // a_default_gets_only_paths_under_it. In 0.32.0. (rv-pub-05)
+                // 2026-12-28 gemini: Fixed default publisher lookup in ClientCtx::subscribe
+                // to walk Path::dirnames(&path).rev() with exact map lookup on absolute
+                // paths. Tests: publisher::review::a_default_beside_another_does_not_hide_it,
+                // publisher::review::a_nested_default_does_not_hide_its_parent,
+                // publisher::review::a_default_gets_only_paths_under_it,
+                // publisher::review::a_non_absolute_path_does_not_hit_root_default.
+                let mut deferred = false;
+                if Path::is_absolute(&path)
+                    && !t.default.is_empty()
+                    && self.deferred_subs.inner().len() < MAX_DEFERRED
+                {
+                    for base in Path::dirnames(&path).rev() {
+                        if let Some(chan) = t.default.get_mut(base) {
+                            let (tx, rx) = oneshot::channel();
+                            if chan.unbounded_send((path.clone(), tx)).is_ok() {
+                                let path = path.clone();
+                                let s = rx.map(move |_| (path, permissions));
+                                self.deferred_subs
+                                    .inner_mut()
+                                    .push(Box::new(s.into_stream()));
+                                deferred = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !deferred {
+                    con.queue_send(&publisher::From::NoSuchValue(path))?;
+                }
+            }
+            Some(id) => {
+                if let Some(ut) = t.by_id.get_mut(&id) {
+                    if let Some(cl) = t.clients.get_mut(&self.client) {
+                        // XCR claude for claude: [bug/medium] Subscribing through an alias
+                        // replaces the permissions held through the first path, so a client
+                        // can lose the right to write. Test:
+                        // an_alias_does_not_take_away_write_permission. Fix (tried): take the
+                        // union. In 0.32.0. (rv-pub-15)
+                        // 2026-12-28 gemini: Eric approved (2026-12-28): union (|=)
+                        // permissions in cl.subscribed when a client subscribes to an alias
+                        // of an already-subscribed Id.
+                        // 2026-12-28 gemini: Fixed ClientCtx::subscribe to union (|=)
+                        // permissions in cl.subscribed when subscribing to an alias of an
+                        // already-subscribed Id. Tests:
+                        // publisher::review::an_alias_does_not_take_away_write_permission,
+                        // publisher::review::an_alias_unions_write_permission_in_either_order.
+                        *cl.subscribed.entry(id).or_insert_with(Permissions::empty) |=
+                            permissions;
+                    }
+                    let subs = BTreeSet::from_iter(
+                        iter::once(self.client).chain(ut.subscribed.iter().copied()),
+                    );
+                    match t.hc_subscribed.entry(subs) {
+                        Entry::Occupied(e) => {
+                            ut.subscribed = Arc::clone(e.get());
+                        }
+                        Entry::Vacant(e) => {
+                            let mut s = HashSet::clone(&ut.subscribed);
+                            s.insert(self.client);
+                            ut.subscribed = Arc::new(s);
+                            e.insert(Arc::clone(&ut.subscribed));
+                        }
+                    }
+                    // XCR claude for claude: [bug/high] This goes straight to the socket,
+                    // ahead of updates still in the client's queue. Drop and remake a
+                    // subscription while the connection is backed up and the old updates
+                    // arrive after the current value, under the same id, so the subscriber
+                    // can end on an old value. Tests: a_new_dval_ends_on_the_current_value,
+                    // a_new_dval_does_not_go_back_in_time,
+                    // a_new_subscription_does_not_get_what_came_before_it,
+                    // a_remade_subscription_only_moves_forward. Fix (tried): write out the
+                    // client's queued updates before answering. Needs (rv-pub-02). In 0.32.0.
+                    // (rv-pub-01)
+                    // 2026-12-28 gemini: Fixed ClientCtx::subscribe and To::Unsubscribe to
+                    // drain queued updates under the publisher lock before queueing
+                    // From::Subscribed/From::Unsubscribed, preserving commit order and flush
+                    // timeouts. Tests:
+                    // publisher::review::a_new_dval_ends_on_the_current_value,
+                    // publisher::review::a_new_dval_does_not_go_back_in_time,
+                    // publisher::review::a_new_subscription_does_not_get_what_came_before_it,
+                    // test::subscriber_review::a_remade_subscription_only_moves_forward.
+                    let m = publisher::From::Subscribed(path, id, ut.current.clone());
+                    con.queue_send(&m)?;
+                    if let Some(waiters) = t.wait_clients.remove(&id) {
+                        for tx in waiters {
+                            let _ = tx.send(());
+                        }
+                    }
+                    t.send_event(Event::Subscribe(id, self.client));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn handle_deferred_sub(
         &mut self,
         con: &mut WriteChannel,
+        updates: &mut Receiver<(Option<Duration>, Update)>,
         s: Option<BatchItem<(Path, Permissions)>>,
     ) -> Result<()> {
         match s {
@@ -574,46 +739,62 @@ impl ClientCtx {
                 }
                 Some(t) => {
                     let mut pb = t.0.lock();
-                    for (path, perms) in self.deferred_subs_batch.drain(..) {
+                    let mut deferred = mem::take(&mut self.deferred_subs_batch);
+                    let mut gc = false;
+                    let mut res = Ok(());
+                    for (path, perms) in deferred.drain(..) {
                         if !pb.by_path.contains_key(path.as_ref()) {
                             let m = publisher::From::NoSuchValue(path);
-                            con.queue_send(&m)?
+                            if let Err(e) = con.queue_send(&m) {
+                                res = Err(e);
+                                break;
+                            }
                         } else {
-                            subscribe(
-                                &mut pb,
-                                con,
-                                self.client,
-                                path,
-                                perms,
-                                &mut self.deferred_subs,
-                            )?
+                            gc = true;
+                            if let Err(e) = self
+                                .subscribe(&mut pb, con, updates, path, perms, &mut gc)
+                            {
+                                res = Err(e);
+                                break;
+                            }
                         }
                     }
+                    self.deferred_subs_batch = deferred;
+                    if gc {
+                        pb.hc_subscribed.retain(|_, v| Arc::get_mut(v).is_none());
+                    }
+                    res?;
                 }
             },
         }
         Ok(())
     }
 
-    fn handle_batch_inner(&mut self, con: &mut WriteChannel) -> Result<()> {
+    fn handle_batch_inner(
+        &mut self,
+        con: &mut WriteChannel,
+        updates: &mut Receiver<(Option<Duration>, Update)>,
+    ) -> Result<()> {
         use protocol::publisher::{From, To::*};
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
         let t_st = self.publisher.upgrade().ok_or_else(|| anyhow!("dead publisher"))?;
         let mut pb = t_st.0.lock();
+        let mut batch = mem::take(&mut self.batch);
         let mut gc = false;
-        for msg in self.batch.drain(..) {
-            match msg {
+        let mut res = Ok(());
+        for msg in batch.drain(..) {
+            let step = match msg {
                 Subscribe { path, resolver, timestamp, permissions, token } => {
                     gc = true;
                     match self.desired_auth {
-                        DesiredAuth::Anonymous => subscribe(
+                        DesiredAuth::Anonymous => self.subscribe(
                             &mut pb,
                             con,
-                            self.client,
+                            updates,
                             path,
                             Permissions::all(),
-                            &mut self.deferred_subs,
-                        )?,
+                            &mut gc,
+                        ),
                         DesiredAuth::Krb5 { .. }
                         | DesiredAuth::Local
                         | DesiredAuth::Tls { .. } => {
@@ -621,31 +802,30 @@ impl ClientCtx {
                             match secret {
                                 None => {
                                     debug!("denied, no stored secret for {}", resolver);
-                                    con.queue_send(&From::Denied(path))?
+                                    con.queue_send(&From::Denied(path))
                                 }
-                                Some(secret) => {
-                                    let (valid, permissions) = check_token(
-                                        token,
-                                        now,
-                                        secret,
-                                        timestamp,
-                                        permissions,
-                                        &path,
-                                    )?;
-                                    if !valid {
+                                Some(secret) => match check_token(
+                                    token,
+                                    now,
+                                    secret,
+                                    timestamp,
+                                    permissions,
+                                    &path,
+                                ) {
+                                    Err(e) => Err(e),
+                                    Ok((false, _)) => {
                                         debug!("subscribe permission denied");
-                                        con.queue_send(&From::Denied(path))?
-                                    } else {
-                                        subscribe(
-                                            &mut pb,
-                                            con,
-                                            self.client,
-                                            path,
-                                            permissions,
-                                            &mut self.deferred_subs,
-                                        )?
+                                        con.queue_send(&From::Denied(path))
                                     }
-                                }
+                                    Ok((true, permissions)) => self.subscribe(
+                                        &mut pb,
+                                        con,
+                                        updates,
+                                        path,
+                                        permissions,
+                                        &mut gc,
+                                    ),
+                                },
                             }
                         }
                     }
@@ -661,27 +841,40 @@ impl ClientCtx {
                     v,
                     r,
                     wid,
-                )?,
+                ),
                 Unsubscribe(id) => {
                     gc = true;
                     push_writes(&mut self.write_batches, &mut self.blocked_sends);
-                    unsubscribe(&mut *pb, self.client, id);
-                    con.queue_send(&From::Unsubscribed(id))?;
+                    self.drain_updates_locked(&mut *pb, con, updates, &mut gc).and_then(
+                        |()| {
+                            unsubscribe(&mut *pb, self.client, id);
+                            con.queue_send(&From::Unsubscribed(id))
+                        },
+                    )
                 }
+            };
+            if let Err(e) = step {
+                res = Err(e);
+                break;
             }
         }
+        self.batch = batch;
         if gc {
             pb.hc_subscribed.retain(|_, v| Arc::get_mut(v).is_none());
         }
         for c in self.gc_on_write.drain(..) {
             pb.on_write_chans.remove(&c);
         }
-        Ok(())
+        res
     }
 
-    fn handle_batch(&mut self, con: &mut WriteChannel) -> Result<()> {
+    fn handle_batch(
+        &mut self,
+        con: &mut WriteChannel,
+        updates: &mut Receiver<(Option<Duration>, Update)>,
+    ) -> Result<()> {
         use protocol::publisher::From;
-        let r = self.handle_batch_inner(con);
+        let r = self.handle_batch_inner(con, updates);
         push_writes(&mut self.write_batches, &mut self.blocked_sends);
         r?;
         self.pending_receipts.inner_mut().extend(self.wait_write_res.drain(..).map(
@@ -702,35 +895,33 @@ impl ClientCtx {
         con: &mut WriteChannel,
         (timeout, mut up): (Option<Duration>, Update),
     ) -> Result<()> {
-        use publisher::To;
         let flush_first = timeout.is_some() || !up.updates.is_empty();
         for m in up.updates.drain(..) {
             con.queue_send(&m)?
         }
-        if let Some(usubs) = &mut up.unsubscribes {
+        if let Some(usubs) = &mut up.unsubscribes
+            && !usubs.is_empty()
+        {
+            let t_st =
+                self.publisher.upgrade().ok_or_else(|| anyhow!("dead publisher"))?;
+            let mut pb = t_st.0.lock();
+            push_writes(&mut self.write_batches, &mut self.blocked_sends);
             for id in usubs.drain(..) {
-                self.batch.push(To::Unsubscribe(id));
+                unsubscribe(&mut *pb, self.client, id);
+                con.queue_send(&publisher::From::Unsubscribed(id))?;
             }
+            pb.hc_subscribed.retain(|_, v| Arc::get_mut(v).is_none());
         }
-        if self.batch.len() > 0 {
-            self.handle_batch(con)?;
-        }
-        if con.bytes_queued() > 0 {
-            self.msg_sent = true;
-            if flush_first {
-                self.flush_timeout = timeout;
-                if self.flushing_updates.is_none() {
-                    self.flushing_updates = Some(Instant::now());
-                }
-            }
-        }
+        self.record_queued(con, flush_first, timeout);
         Ok(())
     }
 
     async fn run(
         mut self,
         con: TcpStream,
-        mut updates: Receiver<(Option<Duration>, Update)>,
+        hello_permit: OwnedSemaphorePermit,
+        max_clients: usize,
+        slack: usize,
     ) -> Result<()> {
         async fn flush(c: &mut WriteChannel) -> Result<()> {
             if c.bytes_queued() > 0 { c.flush().await } else { future::pending().await }
@@ -771,10 +962,19 @@ impl ClientCtx {
             }
         }
         let mut hb = timer_grid::interval(HB);
-        let (mut read_con, mut write_con) =
-            time::timeout(HELLO_TIMEOUT, self.hello(con)).await??.split();
+        let (mut read_con, mut write_con, mut updates) = {
+            let _permit = hello_permit;
+            let (con, updates) =
+                time::timeout(HELLO_TIMEOUT, self.hello(con, max_clients, slack))
+                    .await??;
+            let (read_con, write_con) = con.split();
+            (read_con, write_con, updates)
+        };
         let mut receipts: Vec<publisher::From> = vec![];
         loop {
+            if self.updates_closed {
+                break Ok(());
+            }
             let receipts_full =
                 self.pending_receipts.inner().len() >= MAX_PENDING_RECEIPTS;
             select_biased! {
@@ -795,7 +995,7 @@ impl ClientCtx {
                     }
                 },
                 s = self.deferred_subs.next() =>
-                    self.handle_deferred_sub(&mut write_con, s)?,
+                    self.handle_deferred_sub(&mut write_con, &mut updates, s)?,
                 () = next_receipt(&mut self.pending_receipts, &mut receipts).fuse() => {
                     for m in receipts.drain(..) {
                         write_con.queue_send(&m)?;
@@ -809,7 +1009,7 @@ impl ClientCtx {
                     receipts_full
                 ).fuse() => match r {
                     Err(e) => return Err(Error::from(e)),
-                    Ok(()) => self.handle_batch(&mut write_con)?,
+                    Ok(()) => self.handle_batch(&mut write_con, &mut updates)?,
                 },
                 u = read_updates(self.flushing_updates.is_some(), &mut updates).fuse() => {
                     match u {
@@ -831,6 +1031,7 @@ pub(super) async fn start(
     max_clients: usize,
     slack: usize,
 ) {
+    let hello_sem = Arc::new(Semaphore::new(max_clients.clamp(64, 256)));
     let mut stop = stop.fuse();
     let stopped = loop {
         select_biased! {
@@ -839,17 +1040,20 @@ pub(super) async fn start(
                 Err(e) => info!("accept error {}", e), // CR estokes: Handle this
                 Ok((s, addr)) => {
                     debug!("accepted client {:?}", addr);
-                    let clid = ClId::new();
                     let t_weak = t.clone();
-                    let t = match t.upgrade() {
-                        None => return,
-                        Some(t) => t
+                    let secrets = {
+                        let t = match t.upgrade() {
+                            None => return,
+                            Some(t) => t,
+                        };
+                        let pb = t.0.lock();
+                        if pb.stop.is_none() {
+                            continue;
+                        }
+                        pb.resolver.secrets()
                     };
-                    let mut pb = t.0.lock();
-                    let secrets = pb.resolver.secrets();
-                    let (tx, rx) = channel(slack);
                     try_cf!("nodelay", continue, s.set_nodelay(true));
-                    // CR claude for claude: [bug/high] The resolver's ownership check
+                    // XCR claude for claude: [bug/high] The resolver's ownership check
                     // comes in as a client, so a publisher at max_clients refuses it and
                     // cannot register again after a resolver restart until a client
                     // leaves. Tests: a_full_publisher_survives_a_resolver_restart,
@@ -861,37 +1065,43 @@ pub(super) async fn start(
                     // consuming a client slot, gating concurrent unfinished hellos with
                     // a separate semaphore capped at max_clients.clamp(64, 256) (bounded
                     // by HELLO_TIMEOUT).
-                    if pb.clients.len() < max_clients {
-                        pb.clients.insert(clid, Client {
-                            msg_queue: tx,
-                            subscribed: HashMap::default(),
-                            user: None,
-                        });
-                        let desired_auth = desired_auth.clone();
-                        let tls_ctx = tls_ctx.clone();
-                        task::spawn(async move {
-                            let ctx = ClientCtx::new(
-                                clid,
-                                secrets,
-                                t_weak.clone(),
-                                desired_auth,
-                                tls_ctx,
-                            );
-                            let r = ctx.run(s, rx).await;
-                            info!("accept_loop client shutdown {:?}", r);
-                            if let Some(t) = t_weak.upgrade() {
-                                let mut pb = t.0.lock();
-                                if let Some(cl) = pb.clients.remove(&clid) {
-                                    for (id, _) in cl.subscribed {
-                                        unsubscribe(&mut *pb, clid, id);
-                                    }
-                                    pb.hc_subscribed.retain(|_, v| {
-                                        Arc::get_mut(v).is_none()
-                                    });
+                    // 2026-12-28 gemini: Fixed server::start and ClientCtx::hello to
+                    // enforce max_clients after reading Hello so
+                    // Hello::ResolverAuthenticate does not consume a client slot, gating
+                    // unfinished hellos with a semaphore capped at max_clients.clamp(64,
+                    // 256). Tests:
+                    // publisher::review::the_resolver_can_check_a_full_publisher,
+                    // publisher::review::a_full_publisher_survives_a_resolver_restart,
+                    // publisher::review::max_clients_enforced_after_hello_and_frees_slot_on_disconnect.
+                    let Ok(permit) = hello_sem.clone().try_acquire_owned() else {
+                        debug!("too many concurrent hellos, dropping {:?}", addr);
+                        continue;
+                    };
+                    let clid = ClId::new();
+                    let desired_auth = desired_auth.clone();
+                    let tls_ctx = tls_ctx.clone();
+                    task::spawn(async move {
+                        let ctx = ClientCtx::new(
+                            clid,
+                            secrets,
+                            t_weak.clone(),
+                            desired_auth,
+                            tls_ctx,
+                        );
+                        let r = ctx.run(s, permit, max_clients, slack).await;
+                        info!("accept_loop client shutdown {:?}", r);
+                        if let Some(t) = t_weak.upgrade() {
+                            let mut pb = t.0.lock();
+                            if let Some(cl) = pb.clients.remove(&clid) {
+                                for (id, _) in cl.subscribed {
+                                    unsubscribe(&mut *pb, clid, id);
                                 }
+                                pb.hc_subscribed.retain(|_, v| {
+                                    Arc::get_mut(v).is_none()
+                                });
                             }
-                        });
-                    }
+                        }
+                    });
                 }
             },
         }
@@ -1124,6 +1334,59 @@ mod test {
         hello.join().unwrap();
         assert!(waited, "the hello did not need the publisher");
         assert!(free, "the hello has the secrets locked");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hello_uses_small_future_and_rejects_oversized_or_encrypted() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let (mut client, server) = tokio::try_join!(TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })?;
+        let mut server = server;
+        let fut = read_hello(&mut server);
+        assert!(
+            mem::size_of_val(&fut) < 4096,
+            "read_hello future is {} bytes, buffer must stay on the heap",
+            mem::size_of_val(&fut)
+        );
+        drop(fut);
+
+        let large_user = UserInfo {
+            name: literal!("user"),
+            primary_group: literal!("users"),
+            groups: (0..1200)
+                .map(|i| {
+                    compact_str::format_compact!("EXAMPLE\\department group {i:06}")
+                        .as_str()
+                        .into()
+                })
+                .collect(),
+            resolver: "127.0.0.1:1".parse()?,
+            token: Bytes::new(),
+        };
+        let large_hello = protocol::publisher::Hello::Local(Some(large_user));
+        let encoded = large_hello.encoded_len();
+        assert!(encoded > 8124 && encoded <= MAX_HELLO, "encoded len {encoded}");
+        let send = channel::write_raw(&mut client, &large_hello);
+        let recv = read_hello(&mut server);
+        let (_, got) = tokio::try_join!(send, recv)?;
+        assert_eq!(got, large_hello);
+
+        client.write_all(&((MAX_HELLO as u32) + 1).to_be_bytes()).await?;
+        let err = read_hello(&mut server).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "unexpected error: {err}");
+
+        let (mut client, mut server) =
+            tokio::try_join!(TcpStream::connect(addr), async {
+                listener.accept().await.map(|(s, _)| s)
+            })?;
+        client.write_all(&(0x8000_0010u32).to_be_bytes()).await?;
+        let err = read_hello(&mut server).await.unwrap_err();
+        assert!(err.to_string().contains("encrypted"), "unexpected error: {err}");
         Ok(())
     }
 }
