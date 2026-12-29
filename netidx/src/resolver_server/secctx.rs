@@ -27,6 +27,9 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::{RwLock, RwLockReadGuard};
+use triomphe::Arc as TArc;
+
+const MAX_REFRESH_ASKING: usize = MAX_ASKING / 2;
 
 pub(super) struct LocalAuth(AuthServer);
 
@@ -75,7 +78,12 @@ impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
             Mapper::new(cfg, member).await?,
         );
         let data = RwLock::new(SecCtxData {
-            pmap: PMap::from_file(&cfg.perms, &users, cfg.root(), &cfg.children)?,
+            pmap: TArc::new(PMap::from_file(
+                &cfg.perms,
+                &users,
+                cfg.root(),
+                &cfg.children,
+            )?),
             root: Path::from(ArcStr::from(cfg.root())),
             children: cfg.children.clone(),
             data: HashMap::default(),
@@ -85,11 +93,23 @@ impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
 
     async fn reload_pmap(&self, new_perms: &config::PMap) -> Result<()> {
         let mut data = self.data.write().await;
-        data.pmap = PMap::from_file(new_perms, &self.users, &*data.root, &data.children)?;
+        data.pmap = TArc::new(PMap::from_file(
+            new_perms,
+            &self.users,
+            &*data.root,
+            &data.children,
+        )?);
         Ok(())
     }
 
-    // CR gemini for claude: [perf/low] AuthCtx::refresh_publishers fans out up to
+    async fn set_user(&self, id: &PublisherId, user: &Arc<UserInfo>) {
+        if !self.data.read().await.needs_user(id, user) {
+            return;
+        }
+        self.data.write().await.set_user(id, user)
+    }
+
+    // XCR gemini for claude: [perf/low] AuthCtx::refresh_publishers fans out up to
     // MAX_ASKING concurrent UserDb::ifo calls, which can occupy all MAX_ASKING permits
     // of UserDb::slots if a resolver has at least MAX_ASKING distinct publisher
     // identities and the id map stalls on an invalidation, queuing fresh reader/writer
@@ -97,6 +117,11 @@ impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
     // AuthCtx::data.write().await for chunks where every lookup returned Err. Fix: cap
     // buffer_unordered below MAX_ASKING (e.g. MAX_ASKING / 2) and skip the write lock
     // when a chunk has no Ok answers. (rv-server-46)
+    // 2026-12-28 gemini: Fixed by capping AuthCtx::refresh_publishers concurrency at
+    // MAX_ASKING / 2 and skipping the AuthCtx::data write lock when a chunk has no Ok
+    // answers. Regression tests:
+    // resolver_server::secctx::tests::refresh_publishers_skips_write_lock_on_all_errors,
+    // resolver_server::secctx::tests::refresh_publishers_leaves_slots_for_live_auth.
     /// Ask again who every publisher is. One that there is no answer for is left as it
     /// is, and will be refused when it next says something.
     async fn refresh_publishers(&self) {
@@ -115,14 +140,21 @@ impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
             .map(|(name, (resolver, ids))| async move {
                 (self.users.ifo(resolver, Some(&name)).await, name, ids)
             })
-            .buffer_unordered(MAX_ASKING)
-            .ready_chunks(MAX_ASKING);
+            .buffer_unordered(MAX_REFRESH_ASKING)
+            .ready_chunks(MAX_REFRESH_ASKING);
+        let mut ok: LPooled<Vec<(Arc<UserInfo>, Vec<PublisherId>)>> = LPooled::take();
         while let Some(answers) = answers.next().await {
-            let mut data = self.data.write().await;
+            ok.clear();
             for (user, name, ids) in answers {
                 match user {
-                    Ok(user) => ids.iter().for_each(|id| data.set_user(id, &user)),
+                    Ok(user) => ok.push((user, ids)),
                     Err(e) => warn!("could not look up the publisher {name:?}: {e:#}"),
+                }
+            }
+            if !ok.is_empty() {
+                let mut data = self.data.write().await;
+                for (user, ids) in ok.drain(..) {
+                    ids.iter().for_each(|id| data.set_user(id, &user));
                 }
             }
         }
@@ -130,7 +162,7 @@ impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
 }
 
 pub(super) struct SecCtxData<S: 'static> {
-    pub(super) pmap: PMap,
+    pub(super) pmap: TArc<PMap>,
     /// Cluster root path captured at construction. Used as the
     /// `root` argument to `PMap::from_file` on perms reload so the
     /// reload validates against the running structure rather than a
@@ -155,6 +187,10 @@ impl<S: 'static + SecDataCommon> SecCtxData<S> {
 
     pub(super) fn insert(&mut self, id: PublisherId, auth: S, user: Arc<UserInfo>) {
         self.data.insert(id, PublisherData { auth, user });
+    }
+
+    fn needs_user(&self, id: &PublisherId, user: &Arc<UserInfo>) -> bool {
+        self.data.get(id).is_some_and(|d| d.user.asked < user.asked)
     }
 
     /// `user` is who `id` is, unless something newer is known.
@@ -236,15 +272,6 @@ pub(super) enum SecCtxDataReadGuard<'a> {
 }
 
 impl<'a> SecCtxDataReadGuard<'a> {
-    pub(super) fn pmap(&'a self) -> Option<&'a PMap> {
-        match self {
-            SecCtxDataReadGuard::Anonymous => None,
-            SecCtxDataReadGuard::Krb5(r) => Some(&r.pmap),
-            SecCtxDataReadGuard::Local(r) => Some(&r.pmap),
-            SecCtxDataReadGuard::Tls(r) => Some(&r.pmap),
-        }
-    }
-
     /// The secret shared with a publisher, if it has one, and who it is.
     pub(super) fn publisher(&self, id: &PublisherId) -> (Option<u128>, &UserInfo) {
         match self {
@@ -346,6 +373,15 @@ impl SecCtx {
         Ok(t)
     }
 
+    pub(super) async fn pmap(&self) -> Option<TArc<PMap>> {
+        match self {
+            SecCtx::Anonymous => None,
+            SecCtx::Krb5(a) => Some(a.data.read().await.pmap.clone()),
+            SecCtx::Local(a) => Some(a.data.read().await.pmap.clone()),
+            SecCtx::Tls(a) => Some(a.data.read().await.pmap.clone()),
+        }
+    }
+
     pub(super) async fn read<'a>(&'a self) -> SecCtxDataReadGuard<'a> {
         match self {
             SecCtx::Anonymous => SecCtxDataReadGuard::Anonymous,
@@ -355,7 +391,7 @@ impl SecCtx {
         }
     }
 
-    // CR gemini for claude: [perf/medium] SecCtx::set_user dropped the read-lock
+    // XCR gemini for claude: [perf/medium] SecCtx::set_user dropped the read-lock
     // staleness check and now unconditionally takes AuthCtx::data.write().await,
     // stalling all reads and writes on every shard. client_loop_write guards its call
     // with !Arc::ptr_eq, but hello_client_write calls SecCtx::set_user unconditionally
@@ -366,12 +402,16 @@ impl SecCtx {
     // is false. Fix: restore the read-lock fast check (d.user.asked < user.asked) in
     // AuthCtx::set_user and skip calling it on fresh auth, or check under the existing
     // read guard in write_client_reuse_*. (rv-server-44)
+    // 2026-12-28 gemini: Fixed by restoring the read-lock staleness check (needs_user:
+    // d.user.asked < user.asked) in AuthCtx::set_user and only calling SecCtx::set_user
+    // on AuthWrite::Reuse in hello_client_write. Regression test:
+    // resolver_server::secctx::tests::set_user_skips_write_lock_when_not_newer.
     /// See [`SecCtxData::set_user`].
     pub(super) async fn set_user(&self, id: &PublisherId, user: &Arc<UserInfo>) {
         match self {
-            SecCtx::Krb5(a) => a.data.write().await.set_user(id, user),
-            SecCtx::Local(a) => a.data.write().await.set_user(id, user),
-            SecCtx::Tls(a) => a.data.write().await.set_user(id, user),
+            SecCtx::Krb5(a) => a.set_user(id, user).await,
+            SecCtx::Local(a) => a.set_user(id, user).await,
+            SecCtx::Tls(a) => a.set_user(id, user).await,
             SecCtx::Anonymous => (),
         }
     }
@@ -387,15 +427,33 @@ impl SecCtx {
 }
 
 #[cfg(test)]
+impl SecCtx {
+    pub(super) fn test_with_users(users: UserDb, perms: &config::PMap) -> Result<Self> {
+        let pmap = TArc::new(PMap::from_file(perms, &users, "/", &BTreeMap::new())?);
+        Ok(SecCtx::Krb5(Arc::new(AuthCtx {
+            auth: arcstr::literal!(""),
+            users,
+            data: RwLock::new(SecCtxData {
+                pmap,
+                root: Path::root(),
+                children: BTreeMap::new(),
+                data: HashMap::default(),
+            }),
+        })))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tokio::time;
 
     #[test]
     fn an_older_answer_does_not_replace_a_newer_one() {
         let id = PublisherId::new();
         let mut data = SecCtxData {
-            pmap: PMap::default(),
+            pmap: TArc::new(PMap::default()),
             root: Path::root(),
             children: BTreeMap::new(),
             data: HashMap::default(),
@@ -411,5 +469,172 @@ mod tests {
             data.set_user(&id, &users[says]);
             assert_eq!(data.publisher(&id).1, &*users[is], "after {says}");
         }
+    }
+
+    #[tokio::test]
+    async fn set_user_skips_write_lock_when_not_newer() {
+        let id = PublisherId::new();
+        let asked = |secs| {
+            let mut user = UserInfo::clone(&ANONYMOUS);
+            user.asked += Duration::from_secs(secs);
+            Arc::new(user)
+        };
+        let older = asked(0);
+        let current = asked(1);
+        let newer = asked(2);
+        let ctx: AuthCtx<(), TlsSecData> = AuthCtx {
+            auth: (),
+            users: UserDb::new(
+                Duration::from_secs(60),
+                Duration::from_secs(1),
+                Mapper::DoNotMap,
+            ),
+            data: RwLock::new(SecCtxData {
+                pmap: TArc::new(PMap::default()),
+                root: Path::root(),
+                children: BTreeMap::new(),
+                data: HashMap::default(),
+            }),
+        };
+        ctx.data.write().await.insert(id, TlsSecData(0), current.clone());
+        {
+            let _read_guard = ctx.data.read().await;
+            time::timeout(Duration::from_secs(2), ctx.set_user(&id, &current))
+                .await
+                .expect("set_user blocked on write lock for identical asked");
+            time::timeout(Duration::from_secs(2), ctx.set_user(&id, &older))
+                .await
+                .expect("set_user blocked on write lock for older asked");
+            let missing = PublisherId::new();
+            time::timeout(Duration::from_secs(2), ctx.set_user(&missing, &newer))
+                .await
+                .expect("set_user blocked on write lock for unknown publisher");
+        }
+        ctx.set_user(&id, &newer).await;
+        assert_eq!(ctx.data.read().await.publisher(&id).1, &*newer);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_publishers_skips_write_lock_on_all_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_sock = ArcStr::from(dir.path().join("missing").to_str().unwrap());
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let ctx: AuthCtx<(), TlsSecData> = AuthCtx {
+            auth: (),
+            users: UserDb::new(
+                Duration::from_secs(60),
+                Duration::from_secs(1),
+                Mapper::Socket(missing_sock),
+            ),
+            data: RwLock::new(SecCtxData {
+                pmap: TArc::new(PMap::default()),
+                root: Path::root(),
+                children: BTreeMap::new(),
+                data: HashMap::default(),
+            }),
+        };
+        let mut user = UserInfo::clone(&ANONYMOUS);
+        user.user_info = Some(crate::protocol::resolver::UserInfo {
+            name: arcstr::literal!("alice"),
+            primary_group: arcstr::literal!("all"),
+            groups: Default::default(),
+            resolver: addr,
+            token: bytes::Bytes::new(),
+        });
+        ctx.data.write().await.insert(PublisherId::new(), TlsSecData(0), Arc::new(user));
+        let _read_guard = ctx.data.read().await;
+        time::timeout(Duration::from_secs(2), ctx.refresh_publishers())
+            .await
+            .expect("refresh_publishers took write lock even though all lookups errored");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_publishers_leaves_slots_for_live_auth() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+            task,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let accept_task = task::spawn({
+            let in_flight = in_flight.clone();
+            async move {
+                while let Ok((con, _)) = listener.accept().await {
+                    let in_flight = in_flight.clone();
+                    task::spawn(async move {
+                        let mut con = BufReader::new(con);
+                        let mut user = String::new();
+                        if con.read_line(&mut user).await.is_err() {
+                            return;
+                        }
+                        let user = user.trim();
+                        if user.starts_with("stuck") {
+                            in_flight.fetch_add(1, Ordering::Relaxed);
+                            std::future::pending::<()>().await;
+                        }
+                        let r = format!("uid=1({user}) gid=2(all) groups=3(staff)");
+                        let _ = con.write_all(r.as_bytes()).await;
+                    });
+                }
+            }
+        });
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let ctx: Arc<AuthCtx<(), TlsSecData>> = Arc::new(AuthCtx {
+            auth: (),
+            users: UserDb::new(
+                Duration::from_secs(60),
+                Duration::from_secs(10),
+                Mapper::Socket(ArcStr::from(sock_path.to_str().unwrap())),
+            ),
+            data: RwLock::new(SecCtxData {
+                pmap: TArc::new(PMap::default()),
+                root: Path::root(),
+                children: BTreeMap::new(),
+                data: HashMap::default(),
+            }),
+        });
+        {
+            let mut data = ctx.data.write().await;
+            for i in 0..MAX_ASKING {
+                let mut user = UserInfo::clone(&ANONYMOUS);
+                user.user_info = Some(crate::protocol::resolver::UserInfo {
+                    name: ArcStr::from(format!("stuck{i}")),
+                    primary_group: arcstr::literal!("all"),
+                    groups: Default::default(),
+                    resolver: addr,
+                    token: bytes::Bytes::new(),
+                });
+                data.insert(PublisherId::new(), TlsSecData(0), Arc::new(user));
+            }
+        }
+        let refresh = task::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.refresh_publishers().await }
+        });
+        time::timeout(Duration::from_secs(2), async {
+            while in_flight.load(Ordering::Relaxed) < MAX_REFRESH_ASKING {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("refresh did not reach expected concurrency");
+        time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            in_flight.load(Ordering::Relaxed),
+            MAX_REFRESH_ASKING,
+            "refresh should cap concurrency at MAX_REFRESH_ASKING"
+        );
+        time::timeout(Duration::from_secs(2), ctx.users.ifo(addr, Some("fresh")))
+            .await
+            .expect("live auth starved behind refresh_publishers")
+            .unwrap();
+        refresh.abort();
+        accept_task.abort();
     }
 }

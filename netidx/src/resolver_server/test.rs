@@ -592,10 +592,12 @@ mod review {
         let member = cfg.member_servers[0].clone();
         let secctx = SecCtx::new(&cfg, &member).await.unwrap();
         let id = member.addr;
+        let (store, _handles) =
+            shard_store::Store::new(None, BTreeMap::new(), secctx.clone(), id);
         Arc::new(Ctx {
             clinfos: Clinfos::new(),
             ctracker: CTracker::new(),
-            store: shard_store::Store::new(None, BTreeMap::new(), secctx.clone(), id),
+            store,
             secctx,
             cfg: member,
             id,
@@ -1124,7 +1126,8 @@ mod review {
                     }
                     let mut want = BTreeMap::new();
                     for (p, def, _) in &model {
-                        let root = Path::dirname(p).and_then(Path::dirname);
+                        let root =
+                            Path::dirname(p).map(|r| Path::dirname(r).unwrap_or("/"));
                         if !def && root == Some(&**q) {
                             *want
                                 .entry(Path::basename(p).unwrap().to_string())
@@ -1170,6 +1173,623 @@ mod review {
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn the_root_glob_lists_every_name() {
+        let mut store = Store::new(None, BTreeMap::new());
+        let pb = publisher(1);
+        for path in ["/$x", "/-x", "/.x", "/x"] {
+            store.publish(p(path), &pb, false, None);
+        }
+        assert_eq!(
+            matching(&store, &["/*"]),
+            vec![p("/$x"), p("/-x"), p("/.x"), p("/x")]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_that_panics_gives_its_slot_back() {
+        let tracker = CTracker::new();
+        let guard = tracker.open();
+        assert_eq!(tracker.num_open(), 1);
+        let res = tokio::task::spawn(async move {
+            let _guard = guard;
+            panic!("simulated connection panic");
+        })
+        .await;
+        assert!(res.unwrap_err().is_panic());
+        assert_eq!(tracker.num_open(), 0);
+    }
+
+    async fn anon_server_cfg(
+        port: u16,
+        parent: Option<sfile::Referral>,
+        read_gated: ReadGate,
+        writer_ttl: u64,
+    ) -> sfile::Config {
+        let member = sfile::MemberServerBuilder::default()
+            .addr(SocketAddr::from(([127, 0, 0, 1], port)))
+            .bind_addr("127.0.0.1".parse().unwrap())
+            .auth(sfile::Auth::Anonymous)
+            .read_gated(read_gated)
+            .writer_ttl(writer_ttl)
+            .build()
+            .unwrap();
+        let mut b = sfile::ConfigBuilder::default();
+        b.member_servers(vec![member]);
+        if let Some(parent) = parent {
+            b.parent(parent);
+        }
+        b.build().unwrap()
+    }
+
+    async fn raw_connect_read(server: SocketAddr) -> Result<crate::channel::Channel> {
+        use crate::{
+            channel::{self, Channel},
+            protocol::resolver::{AuthRead, ClientHello},
+        };
+        use cross_krb5::ClientCtx;
+        let mut con = tokio::net::TcpStream::connect(server).await?;
+        channel::write_raw(&mut con, &3u64).await?;
+        assert_eq!(channel::read_raw::<u64, _, 1024>(&mut con).await?, 3);
+        channel::write_raw(&mut con, &ClientHello::ReadOnly(AuthRead::Anonymous)).await?;
+        channel::read_raw::<AuthRead, _, 1024>(&mut con).await?;
+        Ok(Channel::new::<ClientCtx, _>(None, con))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shut_gate_disconnects_an_idle_reader() -> Result<()> {
+        use super::super::Server;
+        use crate::{
+            protocol::resolver::{FromRead, ToRead},
+            testing::free_port,
+        };
+        use tokio::time;
+        for gate in [
+            ReadGate::Yes,
+            ReadGate::Until(chrono::Utc::now() + chrono::Duration::seconds(60)),
+        ] {
+            let port = free_port();
+            let open = anon_server_cfg(port, None, ReadGate::No, 120).await;
+            let server = Server::new(config::Config::from_file(open)?, false, 0).await?;
+            let mut con = raw_connect_read(*server.local_addr()).await?;
+            con.send_one(&ToRead::List(p("/"))).await?;
+            con.receive::<FromRead>().await?;
+            let shut = anon_server_cfg(port, None, gate, 120).await;
+            server.reload(&shut).await?;
+            assert!(!server.reads_allowed());
+            let r = time::timeout(Duration::from_secs(2), con.receive::<FromRead>())
+                .await
+                .expect("idle reader was not disconnected promptly when gate shut");
+            assert!(r.is_err(), "expected disconnect on idle reader, got {r:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delay_reads_waits_for_one_writer_ttl() -> Result<()> {
+        use super::super::Server;
+        use crate::{
+            protocol::resolver::{FromRead, ToRead},
+            testing::free_port,
+        };
+        use tokio::time;
+        let port = free_port();
+        let cfg = anon_server_cfg(port, None, ReadGate::No, 1).await;
+        let server = Server::new(config::Config::from_file(cfg)?, true, 0).await?;
+        assert!(raw_connect_read(*server.local_addr()).await.is_err());
+        time::sleep(Duration::from_millis(1200)).await;
+        let mut con = raw_connect_read(*server.local_addr()).await?;
+        con.send_one(&ToRead::List(p("/"))).await?;
+        con.receive::<FromRead>().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_parent_path_is_reported_and_ignored() -> Result<()> {
+        use super::super::Server;
+        use crate::{
+            protocol::resolver::{FromRead, ToRead},
+            testing::free_port,
+        };
+        let mk_parent = |path: &str, port: u16| sfile::Referral {
+            path: ArcStr::from(path),
+            ttl: None,
+            addrs: vec![(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                sfile::RefAuth::Anonymous,
+            )],
+        };
+        let port = free_port();
+        let cfg =
+            anon_server_cfg(port, Some(mk_parent("/eu", 11111)), ReadGate::No, 120).await;
+        let server = Server::new(config::Config::from_file(cfg)?, false, 0).await?;
+        let mut con = raw_connect_read(*server.local_addr()).await?;
+
+        // Same parent path with new address applies live.
+        let same_path =
+            anon_server_cfg(port, Some(mk_parent("/eu", 22222)), ReadGate::No, 120).await;
+        let na = server.reload(&same_path).await?;
+        assert!(na.is_empty(), "{na:?}");
+        con.send_one(&ToRead::Resolve(p("/other/x"))).await?;
+        match con.receive::<FromRead>().await? {
+            FromRead::Referral(r) => {
+                assert_eq!(r.addrs[0].0, SocketAddr::from(([127, 0, 0, 1], 22222)));
+            }
+            other => panic!("expected referral, got {other:?}"),
+        }
+
+        // Changed parent path is reported and not applied to the store.
+        let moved =
+            anon_server_cfg(port, Some(mk_parent("/us", 33333)), ReadGate::No, 120).await;
+        let na = server.reload(&moved).await?;
+        assert!(na.parent_changed);
+        assert!(!na.is_empty());
+        con.send_one(&ToRead::Resolve(p("/eu/x"))).await?;
+        assert!(matches!(con.receive::<FromRead>().await?, FromRead::Resolved(_)));
+        con.send_one(&ToRead::Resolve(p("/us/x"))).await?;
+        match con.receive::<FromRead>().await? {
+            FromRead::Referral(r) => {
+                assert_eq!(r.addrs[0].0, SocketAddr::from(([127, 0, 0, 1], 22222)));
+            }
+            other => panic!("expected old parent referral, got {other:?}"),
+        }
+
+        // Removed parent is reported and old parent stays in the store.
+        let removed = anon_server_cfg(port, None, ReadGate::No, 120).await;
+        let na = server.reload(&removed).await?;
+        assert!(na.parent_changed);
+        con.send_one(&ToRead::Resolve(p("/us/x"))).await?;
+        match con.receive::<FromRead>().await? {
+            FromRead::Referral(r) => {
+                assert_eq!(r.addrs[0].0, SocketAddr::from(([127, 0, 0, 1], 22222)));
+            }
+            other => panic!("expected old parent referral, got {other:?}"),
+        }
+
+        // Added parent on a root server is reported and ignored.
+        let root_port = free_port();
+        let root_cfg = anon_server_cfg(root_port, None, ReadGate::No, 120).await;
+        let root_server =
+            Server::new(config::Config::from_file(root_cfg)?, false, 0).await?;
+        let with_parent =
+            anon_server_cfg(root_port, Some(mk_parent("/eu", 44444)), ReadGate::No, 120)
+                .await;
+        let na = root_server.reload(&with_parent).await?;
+        assert!(na.parent_changed);
+        let mut rcon = raw_connect_read(*root_server.local_addr()).await?;
+        rcon.send_one(&ToRead::Resolve(p("/other/x"))).await?;
+        assert!(matches!(rcon.receive::<FromRead>().await?, FromRead::Resolved(_)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_changed_hears_of_a_resolver_restart() -> Result<()> {
+        use super::super::Server;
+        use crate::{
+            config::{Config as ClientConfig, DefaultAuthMech, file as cfile},
+            resolver_client::{ChangeTracker, DesiredAuth, ResolverRead, ResolverWrite},
+            testing::free_port,
+        };
+        use tokio::time;
+        let port = free_port();
+        let server_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let cfg_file = anon_server_cfg(port, None, ReadGate::No, 120).await;
+        let server =
+            Server::new(config::Config::from_file(cfg_file.clone())?, false, 0).await?;
+        let client_cfg = ClientConfig::from_file(
+            cfile::ConfigBuilder::default()
+                .addrs(vec![(server_addr, cfile::Auth::Anonymous)])
+                .default_auth(DefaultAuthMech::Anonymous)
+                .build()?,
+        )?;
+        let r = ResolverRead::new(client_cfg.clone(), DesiredAuth::Anonymous);
+        let w = ResolverWrite::new(
+            client_cfg.clone(),
+            DesiredAuth::Anonymous,
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            PublisherPriority::Normal,
+        )?;
+        w.publish([p("/t/a")]).await?;
+        let mut tracker = ChangeTracker::new(p("/t"));
+        assert!(r.check_changed(&mut tracker).await?);
+        assert!(!r.check_changed(&mut tracker).await?);
+        drop(w);
+        drop(server);
+        let _server2 = loop {
+            match Server::new(config::Config::from_file(cfg_file.clone())?, false, 0)
+                .await
+            {
+                Ok(s) => break s,
+                Err(_) => time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let w2 = ResolverWrite::new(
+            client_cfg,
+            DesiredAuth::Anonymous,
+            SocketAddr::from(([127, 0, 0, 1], 2)),
+            PublisherPriority::Normal,
+        )?;
+        w2.publish([p("/t/a")]).await?;
+        assert!(
+            r.check_changed(&mut tracker).await?,
+            "check_changed missed a resolver restart with identical paths"
+        );
+        assert!(!r.check_changed(&mut tracker).await?);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn reads_survive_a_permissions_reload() -> Result<()> {
+        use crate::{
+            channel::Channel,
+            protocol::resolver::{FromRead, ToRead},
+        };
+        use cross_krb5::{ClientCtx, ServerCtx};
+        use futures::future::join_all;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            task, time,
+        };
+
+        let mk_perms = |allow: bool| {
+            let mut pm = config::PMap::default();
+            if allow {
+                pm.0.entry(arcstr::literal!("/"))
+                    .or_default()
+                    .insert(arcstr::literal!(""), arcstr::literal!("swlpd"));
+            }
+            pm
+        };
+        let db = user_db(60, Mapper::DoNotMap);
+        let secctx = SecCtx::test_with_users(db, &mk_perms(true))?;
+        let id = SocketAddr::from(([127, 0, 0, 1], 9));
+        let (store, _handles) =
+            shard_store::Store::new(None, BTreeMap::new(), secctx.clone(), id);
+        let anon = super::super::auth::ANONYMOUS.clone();
+        let pb = publisher(1);
+        store
+            .handle_batch_write(
+                None,
+                anon.clone(),
+                pb,
+                GPooled::orphan(vec![ToWrite::Publish(p("/a/b"))]),
+            )
+            .await?;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let anon = anon.clone();
+            let done = done.clone();
+            readers.push(task::spawn(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                let (c, s) =
+                    tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+                let mut client = Channel::new::<ClientCtx, _>(None, c);
+                let mut server = Channel::new::<ServerCtx, _>(None, s.0);
+                while !done.load(Ordering::Relaxed) {
+                    store
+                        .handle_batch_read(
+                            &mut server,
+                            anon.clone(),
+                            [ToRead::List(p("/")), ToRead::Table(p("/"))].into_iter(),
+                        )
+                        .await?;
+                    let r0 = client.receive::<FromRead>().await?;
+                    let r1 = client.receive::<FromRead>().await?;
+                    assert!(matches!(r0, FromRead::List(_) | FromRead::Denied));
+                    assert!(matches!(r1, FromRead::Table(_) | FromRead::Denied));
+                }
+                Ok::<(), anyhow::Error>(())
+            }));
+        }
+        let allow_pm = mk_perms(true);
+        let deny_pm = mk_perms(false);
+        for i in 0..200 {
+            secctx.reload_pmap(if i % 2 == 0 { &deny_pm } else { &allow_pm }).await?;
+            time::sleep(Duration::from_millis(1)).await;
+        }
+        done.store(true, Ordering::Relaxed);
+        for r in join_all(readers).await {
+            r??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_lost_during_clear_is_still_cleaned_up() -> Result<()> {
+        use super::super::client_loop_write;
+        use crate::channel::Channel;
+        use cross_krb5::{ClientCtx, ServerCtx};
+        use futures::channel::oneshot;
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            task, time,
+        };
+
+        let member = sfile::MemberServerBuilder::default()
+            .addr("127.0.0.1:9".parse().unwrap())
+            .bind_addr("127.0.0.1".parse().unwrap())
+            .auth(sfile::Auth::Anonymous)
+            .build()
+            .unwrap();
+        let cfg =
+            sfile::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
+        let mut cfg = config::Config::from_file(cfg)?;
+        cfg.member_servers[0].writer_ttl = Duration::from_millis(80);
+        let member = cfg.member_servers[0].clone();
+        let secctx = SecCtx::new(&cfg, &member).await?;
+        let id = member.addr;
+        let (store, _handles) =
+            shard_store::Store::new(None, BTreeMap::new(), secctx.clone(), id);
+        let ctx = Arc::new(Ctx {
+            clinfos: Clinfos::new(),
+            ctracker: CTracker::new(),
+            store,
+            secctx,
+            cfg: member,
+            id,
+            mount: Path::from("/"),
+            delay_reads: None,
+            read_gate: Arc::new(Gate::new(ReadGate::No)),
+        });
+        let anon = super::super::auth::ANONYMOUS.clone();
+        let hello = ClientHelloWrite {
+            write_addr: "127.0.0.1:42".parse()?,
+            auth: AuthWrite::Anonymous,
+            priority: PublisherPriority::Normal,
+        };
+        let (pub_entry, _, rx_stop) =
+            ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (c_stream, (s_stream, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+        let mut client = Channel::new::<ClientCtx, _>(None, c_stream);
+        let server = Channel::new::<ServerCtx, _>(None, s_stream);
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let guard = ctx.ctracker.open();
+        let loop_task = task::spawn({
+            let ctx = ctx.clone();
+            let pub_entry = pub_entry.clone();
+            let anon = anon.clone();
+            async move {
+                let r = client_loop_write(
+                    ctx,
+                    guard.id(),
+                    server,
+                    stop_rx,
+                    rx_stop,
+                    anon,
+                    pub_entry,
+                )
+                .await;
+                drop(guard);
+                r
+            }
+        });
+        // Publish paths first so handle_clear takes long enough for our socket
+        // close to arrive before the Clear loop flushes its replies.
+        for i in 0..5_000 {
+            client.queue_send(&ToWrite::Publish(p(&format!("/p/{i}"))))?;
+        }
+        client.flush().await?;
+        for _ in 0..5_000 {
+            client.receive::<crate::protocol::resolver::FromWrite>().await?;
+        }
+        // Queue enough replies before Clear to span multiple writes, then drop
+        // the socket so c.flush().await inside the Clear loop hits EPIPE/ECONNRESET.
+        for _ in 0..100_000 {
+            client.queue_send(&ToWrite::Publish(p("/a")))?;
+        }
+        client.queue_send(&ToWrite::Clear)?;
+        client.flush().await?;
+        drop(client);
+        let loop_res = time::timeout(Duration::from_secs(5), loop_task).await??;
+        let err = loop_res.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("write client timed out"),
+            "expected write loop to survive Clear flush error and time out cleanly, got: {err:#}"
+        );
+        assert!(
+            ctx.clinfos.lock().await.id(&hello.write_addr).is_none(),
+            "publisher remained in clinfos after connection lost during Clear"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_batch_does_not_reset_writer_ttl() -> Result<()> {
+        use super::super::client_loop_write;
+        use crate::channel::Channel;
+        use cross_krb5::{ClientCtx, ServerCtx};
+        use futures::channel::oneshot;
+        use parking_lot::Mutex;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::{TcpListener, TcpStream, UnixListener},
+            task, time,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let sock_path = dir.path().join("sock");
+        let ulistener = UnixListener::bind(&sock_path)?;
+        let broken = Arc::new(Mutex::new(false));
+        let id_task = task::spawn({
+            let broken = broken.clone();
+            async move {
+                while let Ok((con, _)) = ulistener.accept().await {
+                    let broken = broken.clone();
+                    task::spawn(async move {
+                        let mut con = BufReader::new(con);
+                        let mut user = String::new();
+                        if con.read_line(&mut user).await.is_err() {
+                            return;
+                        }
+                        if !*broken.lock() {
+                            let r = "uid=1(alice) gid=2(all) groups=3(staff)";
+                            let _ = con.write_all(r.as_bytes()).await;
+                        }
+                    });
+                }
+            }
+        });
+        let db = UserDb::new(
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Mapper::Socket(ArcStr::from(sock_path.to_str().unwrap())),
+        );
+        let id: SocketAddr = "127.0.0.1:9".parse()?;
+        let uifo = db.ifo(id, Some("alice")).await?;
+        let secctx = SecCtx::test_with_users(db, &config::PMap::default())?;
+
+        let member = sfile::MemberServerBuilder::default()
+            .addr(id)
+            .bind_addr("127.0.0.1".parse().unwrap())
+            .auth(sfile::Auth::Anonymous)
+            .build()
+            .unwrap();
+        let cfg =
+            sfile::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
+        let mut cfg = config::Config::from_file(cfg)?;
+        let ttl = Duration::from_millis(500);
+        cfg.member_servers[0].writer_ttl = ttl;
+        let member = cfg.member_servers[0].clone();
+        let (store, _handles) =
+            shard_store::Store::new(None, BTreeMap::new(), secctx.clone(), id);
+        let ctx = Arc::new(Ctx {
+            clinfos: Clinfos::new(),
+            ctracker: CTracker::new(),
+            store,
+            secctx,
+            cfg: member,
+            id,
+            mount: Path::from("/"),
+            delay_reads: None,
+            read_gate: Arc::new(Gate::new(ReadGate::No)),
+        });
+        let hello = ClientHelloWrite {
+            write_addr: "127.0.0.1:43".parse()?,
+            auth: AuthWrite::Anonymous,
+            priority: PublisherPriority::Normal,
+        };
+        let (pub_entry, _, rx_stop) =
+            ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (c_stream, (s_stream, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+        let mut client = Channel::new::<ClientCtx, _>(None, c_stream);
+        let server = Channel::new::<ServerCtx, _>(None, s_stream);
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let guard = ctx.ctracker.open();
+        // Align to a grid boundary so we know the exact tick 1 and tick 2 times.
+        timer_grid::sleep(ttl).await;
+        let first_tick = time::Instant::from_std(timer_grid::next(
+            ttl,
+            std::time::Instant::now() + ttl,
+        ));
+        let loop_task = task::spawn({
+            let ctx = ctx.clone();
+            let pub_entry = pub_entry.clone();
+            let uifo = uifo.clone();
+            async move {
+                let r = client_loop_write(
+                    ctx,
+                    guard.id(),
+                    server,
+                    stop_rx,
+                    rx_stop,
+                    uifo,
+                    pub_entry,
+                )
+                .await;
+                drop(guard);
+                r
+            }
+        });
+        // Break authorization and send a heartbeat well before tick 1. Wait for
+        // the server to disconnect us so we know the rejected arm actually ran.
+        *broken.lock() = true;
+        client.send_one(&ToWrite::Heartbeat).await?;
+        assert!(
+            time::timeout(
+                Duration::from_millis(400),
+                client.receive::<crate::protocol::resolver::FromWrite>(),
+            )
+            .await?
+            .is_err()
+        );
+        // Because SecCtx::current failed, `act` must remain false so tick 1
+        // removes the publisher (before tick 1 + ttl/2) rather than tick 2.
+        let _ = time::timeout_at(first_tick + ttl / 2, loop_task)
+            .await
+            .expect("rejected heartbeat extended writer_ttl past the first tick")?;
+        assert!(ctx.clinfos.lock().await.id(&hello.write_addr).is_none());
+        id_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_clear_returns_err_when_shard_dies() -> Result<()> {
+        use tokio::time;
+        let ctx = ctx().await;
+        let anon = &*super::super::auth::ANONYMOUS;
+        let hello = ClientHelloWrite {
+            write_addr: "127.0.0.1:44".parse()?,
+            auth: AuthWrite::Anonymous,
+            priority: PublisherPriority::Normal,
+        };
+        let (pb, _, _stop) = ctx.clinfos.lock().await.insert(&ctx, anon, &hello).await?;
+        ctx.store.kill_shard_for_test(0);
+        time::sleep(Duration::from_millis(50)).await;
+        let res = ctx.clinfos.lock().await.remove(&ctx, &pb, anon).await;
+        assert!(res.is_err(), "expected Err from dead shard, got {res:?}");
+        // Clinfos must not stay stuck in CleaningUp after handle_clear errors.
+        assert!(ctx.clinfos.lock().await.id(&hello.write_addr).is_none());
+        let inserted = time::timeout(
+            Duration::from_secs(1),
+            ctx.clinfos.lock().await.insert(&ctx, anon, &hello),
+        )
+        .await
+        .expect("insert deadlocked on stuck CleaningUp entry")?;
+        assert_eq!(ctx.clinfos.lock().await.id(&hello.write_addr), Some(inserted.0.id));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_shard_shuts_down_the_server() -> Result<()> {
+        use super::super::Server;
+        use crate::{
+            protocol::resolver::{FromRead, ToRead},
+            testing::free_port,
+        };
+        use tokio::time;
+        let port = free_port();
+        let cfg = anon_server_cfg(port, None, ReadGate::No, 120).await;
+        let server = Server::new(config::Config::from_file(cfg)?, false, 0).await?;
+        let mut rcon = raw_connect_read(*server.local_addr()).await?;
+        rcon.send_one(&ToRead::List(p("/"))).await?;
+        rcon.receive::<FromRead>().await?;
+        server.store.kill_shard_for_test(0);
+        let r = time::timeout(Duration::from_secs(2), rcon.receive::<FromRead>())
+            .await
+            .expect("connected reader was not disconnected after shard death");
+        assert!(r.is_err());
+        time::timeout(Duration::from_secs(2), async {
+            while tokio::net::TcpStream::connect(*server.local_addr()).await.is_ok() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("listener stayed open after shard death");
+        Ok(())
     }
 }
 

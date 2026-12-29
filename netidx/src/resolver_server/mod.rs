@@ -19,7 +19,9 @@ use arcstr::{ArcStr, literal};
 use auth::{ANONYMOUS, UserInfo};
 use config::{Config, MemberServer, ReadGate};
 use cross_krb5::{AcceptFlags, K5ServerCtx, ServerCtx, Step};
-use futures::{channel::oneshot, prelude::*, select_biased};
+use futures::{
+    channel::oneshot, future::Fuse, prelude::*, select_biased, stream::FuturesUnordered,
+};
 use log::{debug, error, info, trace, warn};
 use netidx_core::{pack::BoundedBytes, utils::make_sha3_token};
 use nohash::IntSet;
@@ -42,8 +44,8 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::Mutex,
-    task,
+    sync::{Mutex, Notify},
+    task::{self, JoinHandle},
     time::{self, Instant},
 };
 use tokio_rustls::server::TlsStream;
@@ -67,17 +69,35 @@ static READ_BATCHES: LazyLock<Pool<Vec<ToRead>>> =
 
 atomic_id!(CId);
 
-struct CTracker(SyncMutex<IntSet<CId>>);
+#[derive(Clone)]
+struct CTracker(Arc<SyncMutex<IntSet<CId>>>);
+
+struct CGuard {
+    tracker: CTracker,
+    id: CId,
+}
+
+impl CGuard {
+    fn id(&self) -> CId {
+        self.id
+    }
+}
+
+impl Drop for CGuard {
+    fn drop(&mut self) {
+        self.tracker.close(self.id);
+    }
+}
 
 impl CTracker {
     fn new() -> Self {
-        CTracker(SyncMutex::new(IntSet::default()))
+        CTracker(Arc::new(SyncMutex::new(IntSet::default())))
     }
 
-    fn open(&self) -> CId {
+    fn open(&self) -> CGuard {
         let id = CId::new();
         self.0.lock().insert(id);
-        id
+        CGuard { tracker: self.clone(), id }
     }
 
     fn close(&self, id: CId) {
@@ -124,11 +144,14 @@ impl ClinfosInner {
         }
     }
 
-    // CR claude for claude: [bug/low] Goes by address and does not check the publisher
+    // XCR claude for claude: [bug/low] Goes by address and does not check the publisher
     // id, so an old connection's timeout that waits for the lock behind a new
     // registration removes the new one, and its paths then never expire. The window is
     // narrow; the test stages it: a_late_timeout_removes_only_its_own_publisher. Fix
     // (tried): compare the ids. In 0.32.0. (rv-server-21)
+    // 2026-12-28 gemini: Fixed by comparing cur.id == publisher.id in
+    // ClinfosInner::remove before clearing. Regression test:
+    // resolver_server::test::review::a_late_timeout_removes_only_its_own_publisher.
     async fn remove(
         &mut self,
         ctx: &Ctx,
@@ -139,17 +162,24 @@ impl ClinfosInner {
             .wait_running(&publisher.addr, |e| async {
                 match e {
                     Entry::Vacant(_) => false,
-                    Entry::Occupied(mut e) => {
-                        *e.get_mut() = ClientInfo::CleaningUp(Vec::new());
-                        ctx.secctx.remove(&publisher.id).await;
-                        true
-                    }
+                    Entry::Occupied(mut e) => match e.get() {
+                        ClientInfo::Running { publisher: cur, .. }
+                            if cur.id == publisher.id =>
+                        {
+                            *e.get_mut() = ClientInfo::CleaningUp(Vec::new());
+                            ctx.secctx.remove(&publisher.id).await;
+                            true
+                        }
+                        ClientInfo::Running { .. } => false,
+                        ClientInfo::CleaningUp(_) => unreachable!(),
+                    },
                 }
             })
             .await;
         if cleanup {
-            ctx.store.handle_clear(uifo.clone(), publisher.clone()).await?;
+            let res = ctx.store.handle_clear(uifo.clone(), publisher.clone()).await;
             self.0.remove(&publisher.addr);
+            res?;
         }
         Ok(())
     }
@@ -227,8 +257,9 @@ impl ClinfosInner {
             match r {
                 R::Finished(publisher, t, rx) => break Ok((publisher, t, rx)),
                 R::ClearClient(publisher) => {
-                    ctx.store.handle_clear(uifo.clone(), publisher).await?;
+                    let res = ctx.store.handle_clear(uifo.clone(), publisher).await;
                     self.0.remove(&hello.write_addr);
+                    res?;
                 }
             }
         }
@@ -258,29 +289,36 @@ impl Clinfos {
     }
 }
 
-/// The read gate as the accept path wants it: one relaxed load.
+/// The read gate as the accept path wants it: one acquire load, plus a
+/// notification to immediately drop connected readers when the gate shuts.
 ///
 /// Every read connection checks this at hello, so it must not be a lock. A
 /// herd of subscribers reconnecting at once would serialize on the cache
 /// line, and an `RwLock` would not help — a reader still has to take the line
 /// exclusively to count itself in, where a shared load leaves it shared.
-struct Gate(AtomicI64);
+struct Gate {
+    opens_at: AtomicI64,
+    closed: Notify,
+}
 
 impl Gate {
     fn new(gate: ReadGate) -> Gate {
-        Gate(AtomicI64::new(gate.opens_at()))
+        Gate { opens_at: AtomicI64::new(gate.opens_at()), closed: Notify::new() }
     }
 
     fn is_open(&self) -> bool {
-        ReadGate::open_at(self.0.load(Ordering::Relaxed))
+        ReadGate::open_at(self.opens_at.load(Ordering::Acquire))
     }
 
-    /// Set the gate, returning whether that changed it. Relaxed is enough
-    /// either way: the gate publishes nothing but itself, so a connection that
-    /// reads the old one is indistinguishable from one that arrived sooner.
+    /// Set the gate, returning whether that changed it. When the gate shuts,
+    /// wake every waiting read connection so idle readers disconnect at once.
     fn set(&self, gate: ReadGate) -> bool {
         let opens_at = gate.opens_at();
-        self.0.swap(opens_at, Ordering::Relaxed) != opens_at
+        let changed = self.opens_at.swap(opens_at, Ordering::Release) != opens_at;
+        if !ReadGate::open_at(opens_at) {
+            self.closed.notify_waiters();
+        }
+        changed
     }
 }
 
@@ -374,15 +412,19 @@ async fn client_loop_write(
                 },
                 Ok(()) => {
                     trace!("{:?} received a batch {batch:?}", connection_id);
-                    // CR gemini for claude: [bug/low] act = true is set before
+                    // XCR gemini for claude: [bug/low] act = true is set before
                     // SecCtx::current succeeds, so a rejected batch or heartbeat from a
                     // publisher that can no longer be authorized still resets the
                     // writer_ttl timeout, keeping its published paths served for up to
                     // 2 * writer_ttl instead of writer_ttl. Fix: move act = true into the
                     // Ok(now) arm after SecCtx::current succeeds. (rv-server-45)
-                    act = true;
+                    // 2026-12-28 gemini: Fixed by moving act = true into the Ok(now) arm
+                    // after SecCtx::current succeeds in client_loop_write. Regression
+                    // test:
+                    // resolver_server::test::review::a_rejected_batch_does_not_reset_writer_ttl.
                     uifo = match ctx.secctx.current(ctx.id, &uifo).await {
                         Ok(now) => {
+                            act = true;
                             if !Arc::ptr_eq(&now, &uifo) {
                                 ctx.secctx.set_user(&publisher.id, &now).await
                             }
@@ -409,40 +451,58 @@ async fn client_loop_write(
                         None => unreachable!("bug, con is none and we received a batch"),
                     };
                     trace!("{:?} checking batch of len {} for clear", connection_id, batch.len());
-                    // CR claude for claude: [bug/low] The ? exits in this loop skip
+                    // XCR claude for claude: [bug/low] The ? exits in this loop skip
                     // clinfos.remove, so a connection lost while a Clear is being
                     // answered leaves its entry and its secret behind until the same
                     // address says hello again. The paths themselves are usually cleared
                     // already. Read, not tested. (rv-server-30)
-                    while let Some((i, _)) =
-                        batch.iter().enumerate().find(|(_, m)| *m == &ToWrite::Clear)
-                    {
-                        debug!("batch {} contains clear at pos {}", batch.len(), i);
-                        let rest = batch.split_off(i + 1);
-                        for m in batch.drain(..) {
-                            match m {
-                                ToWrite::Heartbeat => (),
-                                ToWrite::Publish(_)
-                                    | ToWrite::PublishDefault(_)
-                                    | ToWrite::PublishWithFlags(_, _)
-                                    | ToWrite::PublishDefaultWithFlags(_, _) =>
-                                    c.queue_send(&FromWrite::Published)?,
-                                ToWrite::Unpublish(_) =>
-                                    c.queue_send(&FromWrite::Unpublished)?,
-                                ToWrite::UnpublishDefault(_) =>
-                                    c.queue_send(&FromWrite::Unpublished)?,
-                                ToWrite::Clear => {
-                                    trace!("{:?} handling clear", connection_id);
-                                    ctx.store.handle_clear(
-                                        uifo.clone(),
-                                        publisher.clone()
-                                    ).await?;
-                                    c.queue_send(&FromWrite::Unpublished)?
+                    // 2026-12-28 gemini: Fixed by catching errors in the ToWrite::Clear
+                    // loop of client_loop_write and dropping con while staying in the
+                    // loop until writer_ttl runs clinfos.remove. Regression test:
+                    // resolver_server::test::review::a_connection_lost_during_clear_is_still_cleaned_up.
+                    let clear_res: Result<()> = async {
+                        while let Some((i, _)) =
+                            batch.iter().enumerate().find(|(_, m)| *m == &ToWrite::Clear)
+                        {
+                            debug!("batch {} contains clear at pos {}", batch.len(), i);
+                            let rest = batch.split_off(i + 1);
+                            for m in batch.drain(..) {
+                                match m {
+                                    ToWrite::Heartbeat => (),
+                                    ToWrite::Publish(_)
+                                        | ToWrite::PublishDefault(_)
+                                        | ToWrite::PublishWithFlags(_, _)
+                                        | ToWrite::PublishDefaultWithFlags(_, _) =>
+                                        c.queue_send(&FromWrite::Published)?,
+                                    ToWrite::Unpublish(_) =>
+                                        c.queue_send(&FromWrite::Unpublished)?,
+                                    ToWrite::UnpublishDefault(_) =>
+                                        c.queue_send(&FromWrite::Unpublished)?,
+                                    ToWrite::Clear => {
+                                        trace!("{:?} handling clear", connection_id);
+                                        ctx.store.handle_clear(
+                                            uifo.clone(),
+                                            publisher.clone()
+                                        ).await?;
+                                        c.queue_send(&FromWrite::Unpublished)?
+                                    }
                                 }
                             }
+                            c.flush().await?;
+                            batch = GPooled::orphan(rest);
                         }
-                        c.flush().await?;
-                        batch = GPooled::orphan(rest);
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(e) = clear_res {
+                        warn!("handle_clear batch failed {}", e);
+                        batch.clear();
+                        con = None;
+                        ctx.ctracker.close(connection_id);
+                        continue 'main;
+                    }
+                    if batch.is_empty() {
+                        continue 'main;
                     }
                     trace!("{:?} handling write batch of size {}", connection_id, batch.len());
                     if let Err(e) = ctx.store.handle_batch_write(
@@ -915,20 +975,23 @@ async fn hello_client_write(
             }
             SecCtx::Anonymous | SecCtx::Local(_) | SecCtx::Krb5(_) => bail!(NO),
         },
-        AuthWrite::Reuse => match &ctx.secctx {
-            SecCtx::Local(a) => {
-                write_client_reuse_local(&ctx, con, a, &hello, refused).await?
-            }
-            SecCtx::Krb5(a) => {
-                write_client_reuse_krb5(&ctx, con, a, &hello, refused).await?
-            }
-            SecCtx::Tls(a) => {
-                write_client_reuse_tls(&ctx, con, a, &hello, refused).await?
-            }
-            SecCtx::Anonymous => bail!(NO),
-        },
+        AuthWrite::Reuse => {
+            let res = match &ctx.secctx {
+                SecCtx::Local(a) => {
+                    write_client_reuse_local(&ctx, con, a, &hello, refused).await?
+                }
+                SecCtx::Krb5(a) => {
+                    write_client_reuse_krb5(&ctx, con, a, &hello, refused).await?
+                }
+                SecCtx::Tls(a) => {
+                    write_client_reuse_tls(&ctx, con, a, &hello, refused).await?
+                }
+                SecCtx::Anonymous => bail!(NO),
+            };
+            ctx.secctx.set_user(&res.2.id, &res.1).await;
+            res
+        }
     };
-    ctx.secctx.set_user(&publisher.id, &uifo).await;
     Ok(client_loop_write(ctx, connection_id, con, server_stop, rx_stop, uifo, publisher)
         .await?)
 }
@@ -946,28 +1009,52 @@ async fn hello_client_write(
 async fn client_loop_read(
     ctx: Arc<Ctx>,
     mut con: Channel,
-    server_stop: oneshot::Receiver<()>,
+    mut server_stop: oneshot::Receiver<()>,
     mut uifo: Arc<UserInfo>,
 ) -> Result<()> {
     let mut batch = READ_BATCHES.take();
-    let mut server_stop = server_stop.fuse();
     let mut act = false;
     let mut timeout =
         timer_grid::interval_at(Instant::now() + ctx.cfg.reader_ttl, ctx.cfg.reader_ttl);
+    let gate_closed = ctx.read_gate.closed.notified();
+    tokio::pin!(gate_closed);
+    // Register before checking reads_allowed so a concurrent Gate::set cannot
+    // notify before we enter the waiter list without us seeing the new state.
+    gate_closed.as_mut().enable();
+    if !ctx.reads_allowed() {
+        bail!("read gate closed");
+    }
     loop {
-        select_biased! {
-            _ = server_stop => break Ok(()),
-            _ = timeout.tick().fuse() => {
+        tokio::select! {
+            biased;
+            _ = &mut server_stop => break Ok(()),
+            _ = &mut gate_closed => {
+                if !ctx.reads_allowed() {
+                    bail!("read gate closed");
+                }
+                gate_closed.set(ctx.read_gate.closed.notified());
+                gate_closed.as_mut().enable();
+                if !ctx.reads_allowed() {
+                    bail!("read gate closed");
+                }
+            }
+            _ = timeout.tick() => {
                 if act {
                     act = false;
                 } else {
                     bail!("client timed out");
                 }
             }
-            m = con.receive_batch(&mut batch).fuse() => {
+            m = con.receive_batch(&mut batch) => {
                 m?;
+                if !ctx.reads_allowed() {
+                    bail!("read gate closed");
+                }
                 act = true;
                 uifo = ctx.secctx.current(ctx.id, &uifo).await?;
+                if !ctx.reads_allowed() {
+                    bail!("read gate closed");
+                }
                 ctx.store.handle_batch_read(
                     &mut con,
                     uifo.clone(),
@@ -1047,7 +1134,7 @@ async fn hello_client(
     let hello: ClientHello = recv(ctx.cfg.hello_timeout, &mut s).await?;
     match hello {
         ClientHello::ReadOnly(hello) => {
-            // CR claude for claude: [bug/medium] The gate is checked only here, so
+            // XCR claude for claude: [bug/medium] The gate is checked only here, so
             // shutting it does not stop answers to readers already connected. Test:
             // a_shut_gate_stops_answers_to_who_is_connected. Fix (tried): check it for
             // each batch in client_loop_read and drop the connection. New since 0.32.0.
@@ -1057,6 +1144,13 @@ async fn hello_client(
             // closes, select on it in client_loop_read to immediately disconnect all
             // read connections (including idle ones), and keep the per-batch
             // ctx.reads_allowed() check before handle_batch_read to close any race.
+            // 2026-12-28 gemini: Fixed per Eric ruling: added tokio::sync::Notify to
+            // Gate (Release/Acquire on opens_at, notify_waiters() on close), selected
+            // on a connection-scoped pinned Notified in client_loop_read to immediately
+            // disconnect idle and active readers, and kept per-batch
+            // ctx.reads_allowed() checks before handle_batch_read. Regression tests:
+            // test::server_review::a_shut_gate_stops_answers_to_who_is_connected,
+            // resolver_server::test::review::a_shut_gate_disconnects_an_idle_reader.
             if !ctx.reads_allowed() {
                 bail!("no read clients allowed yet");
             }
@@ -1093,12 +1187,14 @@ async fn server_loop(
     debug!("creating resolver store");
     let mount =
         cfg.parent.as_ref().map(|r| r.path.clone()).unwrap_or_else(|| Path::from("/"));
-    let store = Store::new(
+    let (store, shard_handles) = Store::new(
         cfg.parent.clone().map(|s| s.into()),
         cfg.children.iter().map(|(p, s)| (p.clone(), s.clone().into())).collect(),
         secctx.clone(),
         id,
     );
+    let mut shard_tasks: FuturesUnordered<JoinHandle<()>> =
+        shard_handles.into_iter().collect();
     let read_gate = Arc::new(Gate::new(member.read_gated));
     let ctx = Arc::new(Ctx {
         cfg: member,
@@ -1112,11 +1208,14 @@ async fn server_loop(
         read_gate: read_gate.clone(),
     });
     let mut stop = stop.fuse();
-    // CR claude for claude: [bug/medium] Never pruned, so every connection that closes
+    // XCR claude for claude: [bug/medium] Never pruned, so every connection that closes
     // leaves about 100 bytes. Idle publishers reconnect at each heartbeat, so I estimate
     // 1,000 of them cost about 130 MB a day. Test:
     // a_closed_connection_leaves_nothing_behind. Fix (tried): retain(|s|
     // !s.is_canceled()). In 0.32.0. (rv-server-23)
+    // 2026-12-28 gemini: Fixed by pruning canceled oneshot senders from client_stops
+    // (retain(|s| !s.is_canceled())) before growing on accept. Regression test:
+    // test::server_review::a_closed_connection_leaves_nothing_behind.
     let mut client_stops: Vec<oneshot::Sender<()>> = Vec::new();
     // Hold a line open to the id-map daemon, if this member takes its
     // identities from one, so a group revoked by an administrator stops being
@@ -1140,35 +1239,71 @@ async fn server_loop(
         store: ctx.store.clone(),
         read_gate,
     });
-    loop {
+    async fn wait_or_stop(
+        dur: Duration,
+        mut stop: &mut Fuse<oneshot::Receiver<()>>,
+        shard_tasks: &mut FuturesUnordered<JoinHandle<()>>,
+    ) -> Option<Result<()>> {
         select_biased! {
             _ = stop => {
                 debug!("server loop stop requested");
-                for cl in client_stops.drain(..) {
-                    let _ = cl.send(());
-                }
-                return Ok(())
+                Some(Ok(()))
+            }
+            res = shard_tasks.next() => {
+                error!("resolver shard task exited unexpectedly: {:?}", res);
+                Some(Err(anyhow!("resolver shard task died: {:?}", res)))
+            }
+            _ = time::sleep(dur).fuse() => None,
+        }
+    }
+    let res = 'main: loop {
+        select_biased! {
+            _ = stop => {
+                debug!("server loop stop requested");
+                break Ok(());
+            },
+            res = shard_tasks.next() => {
+                error!("resolver shard task exited unexpectedly: {:?}", res);
+                break Err(anyhow!("resolver shard task died: {:?}", res));
             },
             cl = listener.accept().fuse() => match cl {
-                // CR claude for claude: [bug/low] Out of file descriptors, this retries
+                // XCR claude for claude: [bug/low] Out of file descriptors, this retries
                 // at once and uses a whole core. Test: out_of_files_is_not_a_busy_loop
                 // (alone, under ulimit -n 100). Fix (tried): sleep 100 ms. In 0.32.0.
                 // (rv-server-24)
-                Err(e) => warn!("accept failed: {}", e),
+                // 2026-12-28 gemini: Fixed by backing off 100 ms on listener.accept()
+                // errors while selecting on server stop and shard task death.
+                // Regression test:
+                // test::server_review::out_of_files_is_not_a_busy_loop.
+                Err(e) => {
+                    warn!("accept failed: {}", e);
+                    if let Some(res) = wait_or_stop(
+                        Duration::from_millis(100),
+                        &mut stop,
+                        &mut shard_tasks,
+                    )
+                    .await
+                    {
+                        break res;
+                    }
+                }
                 Ok((client, _)) => {
+                    if client_stops.len() == client_stops.capacity() {
+                        client_stops.retain(|s| !s.is_canceled());
+                    }
                     let (tx, rx) = oneshot::channel();
                     client_stops.push(tx);
-                    let connection_id = ctx.ctracker.open();
+                    let guard = ctx.ctracker.open();
                     task::spawn({
                         let ctx = Arc::clone(&ctx);
                         async move {
                             let r = hello_client(
                                 Arc::clone(&ctx),
-                                connection_id,
+                                guard.id(),
                                 client,
                                 rx
                             ).await;
-                            // CR claude for claude: [bug/medium] A connection that panics
+                            // XCR claude for claude: [bug/medium] A connection that panics
                             // never gets here and keeps its slot. Test:
                             // a_connection_that_panics_gives_its_slot_back. Fix (tried):
                             // close it in a Drop guard. In 0.32.0. (rv-server-15)
@@ -1176,22 +1311,46 @@ async fn server_loop(
                             // panic with (rv-server-01), which is fixed, and I know of no
                             // other panic that a client can cause at will. Still open:
                             // the next one found would leak slots again.
-                            ctx.ctracker.close(connection_id);
+                            // 2026-12-28 gemini: Fixed by returning a RAII CGuard from
+                            // CTracker::open() whose Drop always closes the slot even on
+                            // panic. Regression test:
+                            // resolver_server::test::review::a_connection_that_panics_gives_its_slot_back.
+                            drop(guard);
                             info!("server_loop client shutting down {:?}", r);
                         }
                     });
-                    // CR claude for claude: [bug/low] Ignores stop, so a server at its
+                    // XCR claude for claude: [bug/low] Ignores stop, so a server at its
                     // connection limit does not stop when dropped. Test:
                     // a_full_server_stops. Fix (tried): select on stop. In 0.32.0.
                     // (rv-server-26)
+                    // 2026-12-28 gemini: Fixed by selecting on server stop (and shard
+                    // task death) inside the max_connections backpressure wait loop.
+                    // Regression test: test::server_review::a_full_server_stops.
                     while ctx.ctracker.num_open() > max_connections {
-                        time::sleep(Duration::from_millis(10u64)).await;
+                        if let Some(res) = wait_or_stop(
+                            Duration::from_millis(10),
+                            &mut stop,
+                            &mut shard_tasks,
+                        )
+                        .await
+                        {
+                            break 'main res;
+                        }
                     }
                     debug!("I have {} writers", ctx.clinfos.lock().await.0.len())
                 }
             },
         }
+    };
+    for cl in client_stops.drain(..) {
+        let _ = cl.send(());
     }
+    if res.is_err() {
+        for h in shard_tasks.iter() {
+            h.abort();
+        }
+    }
+    res
 }
 
 /// What `server_loop` hands back once the server is up.
@@ -1203,14 +1362,16 @@ struct Ready {
 }
 
 /// The parts of a config that are fixed once the server is running: which
-/// members exist, and where each child cluster attaches.
+/// members exist, where this cluster mounts below its parent, and where each
+/// child cluster attaches.
 fn startup_shape(
     cfg: &Config,
     id: usize,
-) -> (SocketAddr, Vec<SocketAddr>, BTreeSet<Path>) {
+) -> (SocketAddr, Vec<SocketAddr>, Option<Path>, BTreeSet<Path>) {
     let members = cfg.member_servers.iter().map(|m| m.addr).collect::<Vec<_>>();
+    let parent = cfg.parent.as_ref().map(|r| r.path.clone());
     let children = cfg.children.keys().cloned().collect::<BTreeSet<_>>();
-    (members[id], members, children)
+    (members[id], members, parent, children)
 }
 
 /// Run a resolver server
@@ -1229,6 +1390,9 @@ pub struct Server {
     /// applied live, so this — not whatever the file says now — is what a
     /// reloaded referral must not point back at.
     member_addrs: Vec<SocketAddr>,
+    /// The parent referral path this server started with, if any. Where this
+    /// cluster attaches to its parent is fixed when the server starts.
+    parent_path: Option<Path>,
     /// The child paths this server started with. Where a child attaches is
     /// structural; only its addresses can change under a running server.
     child_paths: BTreeSet<Path>,
@@ -1245,11 +1409,17 @@ pub struct NotApplied {
     pub children_added: Vec<Path>,
     /// Child paths the running server serves that the file no longer lists.
     pub children_removed: Vec<Path>,
+    /// The parent referral path changed (added, removed, or moved). The
+    /// cluster root is fixed at startup, so the running store keeps its
+    /// startup parent until restart.
+    pub parent_changed: bool,
 }
 
 impl NotApplied {
     pub fn is_empty(&self) -> bool {
-        self.children_added.is_empty() && self.children_removed.is_empty()
+        self.children_added.is_empty()
+            && self.children_removed.is_empty()
+            && !self.parent_changed
     }
 }
 
@@ -1272,16 +1442,19 @@ impl Server {
     ///
     /// # Parameters
     /// - cfg: the config
-    /// - delay_reads: don't allow reads until 2x the writer timeout, this allows
-    ///   publisher to republish to this resolver server before subscribers are allowed
-    ///   to use it.
+    /// - delay_reads: don't allow reads until the writer timeout has elapsed, this
+    ///   allows publishers to republish to this resolver server before subscribers are
+    ///   allowed to use it.
     /// - id: the index of this resolver server in the config's members array
     ///
     /// When this future is resolved the server will be running. If
     /// the returned `Server` is dropped the server will stop.
     pub async fn new(cfg: Config, delay_reads: bool, id: usize) -> Result<Server> {
-        // CR claude for claude: [doc-drift/low] The doc above says reads are delayed for
+        // XCR claude for claude: [doc-drift/low] The doc above says reads are delayed for
         // 2x the writer timeout. server_loop and the book use 1x. (rv-server-33)
+        // 2026-12-28 gemini: Fixed doc comment on Server::new to match server_loop's 1x
+        // writer_ttl delay. Regression test:
+        // resolver_server::test::review::delay_reads_waits_for_one_writer_ttl.
         Self::start(cfg, delay_reads, id, None).await
     }
 
@@ -1293,7 +1466,8 @@ impl Server {
         id: usize,
         listener: Option<TcpListener>,
     ) -> Result<Server> {
-        let (member_addr, member_addrs, child_paths) = startup_shape(&cfg, id);
+        let (member_addr, member_addrs, parent_path, child_paths) =
+            startup_shape(&cfg, id);
         let (send_stop, recv_stop) = oneshot::channel();
         let (send_ready, recv_ready) = oneshot::channel();
         task::spawn(async move {
@@ -1317,6 +1491,7 @@ impl Server {
             read_gate: ready.read_gate,
             member_addr,
             member_addrs,
+            parent_path,
             child_paths,
         })
     }
@@ -1401,10 +1576,17 @@ impl Server {
             &self.member_addrs,
         )
         .context("validating referrals")?;
-        // CR claude for claude: [bug/low] A changed parent path is not reported here.
+        // XCR claude for claude: [bug/low] A changed parent path is not reported here.
         // set_referrals gives it to the store, but the permissions keep the root they
         // were built with, so the two disagree until a restart. Read, not tested. Fix:
         // report it, and keep the old path in the store. (rv-server-32)
+        // 2026-12-28 gemini: Fixed by capturing startup parent_path on Server,
+        // reporting parent_changed on NotApplied (included in is_empty()), and keeping
+        // the startup parent in Referrals::updated whenever the parent path changes.
+        // Regression test:
+        // resolver_server::test::review::a_changed_parent_path_is_reported_and_ignored.
+        let parent_changed =
+            parent.as_ref().map(|r| &r.path) != self.parent_path.as_ref();
         let not_applied = NotApplied {
             children_added: children
                 .keys()
@@ -1417,14 +1599,13 @@ impl Server {
                 .filter(|p| !children.contains_key(*p))
                 .cloned()
                 .collect(),
+            parent_changed,
         };
         self.secctx.reload_pmap(&perms).await.context("swapping the live PMap")?;
-        self.store
-            .set_referrals(
-                parent.map(|r| r.into()),
-                children.into_iter().map(|(p, r)| (p, r.into())).collect(),
-            )
-            .await;
+        self.store.set_referrals(
+            parent.map(|r| r.into()),
+            children.into_iter().map(|(p, r)| (p, r.into())).collect(),
+        );
         // Found by address, not by index: a reordered `member_servers` must
         // not hand this process someone else's gate. If we aren't in the file
         // at all the gate is left alone — that is a `member_servers` edit,

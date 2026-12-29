@@ -13,11 +13,7 @@ use arcstr::ArcStr;
 use netidx_derive::Pack;
 use serde_json::from_str;
 use std::{
-    collections::{
-        BTreeMap, Bound,
-        Bound::{Excluded, Unbounded},
-        HashMap,
-    },
+    collections::{BTreeMap, HashMap},
     convert::AsRef,
     convert::Into,
     default::Default,
@@ -676,36 +672,27 @@ pub(super) fn check_referrals(
             Ok((r.path.clone(), r))
         })
         .collect::<Result<BTreeMap<Path, Referral>>>()?;
-    for (p, r) in children.iter() {
-        // Component-aware containment (matches the overlap check below):
-        // `/european` is not under `/eu`, so a byte-prefix test would wrongly
-        // accept it as a child of a `/eu`-rooted resolver.
+    for p in children.keys() {
+        // Component-aware containment: `/european` is not under `/eu`, so a
+        // byte-prefix test would wrongly accept it as a child of a `/eu`-rooted
+        // resolver.
         if !Path::is_parent(root, p) {
             bail!("child paths much be under the root path {}", p)
         }
         if Path::levels(&*p) <= Path::levels(&*root) {
             bail!("child paths must be deeper than the root {}", p);
         }
-        // CR claude for claude: [bug/low] Looks only at the next entry, so a child nested
+        // XCR claude for claude: [bug/low] Looks only at the next entry, so a child nested
         // in another is accepted if a similar name sorts between them (/app, /app-dev,
         // /app/x). Test:
         // a_child_nested_in_another_is_refused_whatever_its_sibling_is_called. Fix: check
         // every ancestor, see (rv-server-05). (rv-server-22)
-        let mut res = children.range::<str, (Bound<&str>, Bound<&str>)>((
-            Excluded(r.path.as_ref()),
-            Unbounded,
-        ));
-        match res.next() {
-            None => (),
-            Some((p, _)) => {
-                // The immediate successor is the lexicographically smallest
-                // path greater than r.path; if r.path is an ancestor of
-                // anything, its descendants sort first, so this catches every
-                // nested (overlapping) child. Component-aware: `/european` is
-                // not below `/eu`.
-                if Path::is_parent(&r.path, p) {
-                    bail!("can't put a referral {} below {}", p, r.path);
-                }
+        // 2026-12-28 gemini: Fixed by checking every strict ancestor via
+        // Path::dirnames(p).rev().skip(1) in config::check_referrals. Regression test:
+        // resolver_server::test::review::a_child_nested_in_another_is_refused_whatever_its_sibling_is_called.
+        for anc in Path::dirnames(p.as_ref()).rev().skip(1) {
+            if children.contains_key(anc) {
+                bail!("can't put a referral {} below {}", p, anc);
             }
         }
     }
@@ -838,7 +825,7 @@ impl Config {
     /// [`resolve_relative_includes`]).
     /// Also returns the modification time of the descriptor the config was
     /// read from — not of the path, which is a different thing and wrong in
-    /// the dangerous direction. See [`crate::config_file`].
+    /// the dangerous direction.
     pub fn load_raw<P: AsRef<FsPath>>(
         file: P,
     ) -> Result<(file::Config, Option<std::time::SystemTime>)> {
@@ -852,7 +839,7 @@ impl Config {
     /// Load the cluster config from the specified file.
     ///
     /// Relative paths in `include_permissions` are resolved against
-    /// the config file's parent directory (via [`Config::load_file`]),
+    /// the config file's parent directory (via [`Config::load_raw`]),
     /// so an operator can write
     /// `"include_permissions": ["perms.d/main.json"]` and have it
     /// keep working after `daemonize` chdirs the process to `/`.

@@ -16,12 +16,15 @@ use bytes::Bytes;
 use immutable_chunkmap::set::Set as ISet;
 use log::debug;
 use nohash::IntMap;
-use poolshark::global::{GPooled, Pool};
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use std::{
     clone::Clone,
     collections::{
         BTreeMap,
-        Bound::{self, Excluded, Included, Unbounded},
+        Bound::{self, Excluded, Unbounded},
         hash_map::Entry,
     },
     convert::AsRef,
@@ -30,6 +33,7 @@ use std::{
     net::SocketAddr,
     sync::{Arc, LazyLock},
 };
+use triomphe::Arc as TArc;
 
 static SIGNED_PUBS_POOL: LazyLock<Pool<Vec<PublisherRef>>> =
     LazyLock::new(|| Pool::new(100, 100));
@@ -48,24 +52,21 @@ pub(super) const MAX_READ_BATCH: usize = 1_000_000;
 pub(super) const GC_THRESHOLD: usize = 100_000;
 
 fn with_trailing<R, F: FnOnce(&str) -> R>(p: &str, f: F) -> R {
-    // CR claude for claude: [bug/low] Turns / into //, so list("/") leaves out names that
+    // XCR claude for claude: [bug/low] Turns / into //, so list("/") leaves out names that
     // start with a character below /, such as /-x and /.x. Test:
     // the_root_lists_every_name. Fix (tried): treat the root apart. In 0.32.0.
     // (rv-server-19)
-    use std::{cell::RefCell, fmt::Write};
-    const MAX: usize = 8 * 1024;
-    thread_local! {
-        static TMP: RefCell<String> = RefCell::new(String::new());
+    // 2026-12-28 gemini: Fixed by treating root / directly in with_trailing (without
+    // appending a second /) and using LPooled<String> for non-root paths. Regression
+    // tests: resolver_server::test::review::the_root_lists_every_name,
+    // resolver_server::test::review::the_root_glob_lists_every_name.
+    if p == "/" {
+        return f("/");
     }
-    TMP.with(|tmp| {
-        let mut tmp = tmp.borrow_mut();
-        tmp.clear();
-        if tmp.capacity() > MAX {
-            tmp.shrink_to(MAX)
-        }
-        write!(&mut *tmp, "{}/", p).unwrap();
-        f(&*tmp)
-    })
+    let mut tmp: LPooled<String> = LPooled::take();
+    tmp.push_str(p);
+    tmp.push('/');
+    f(&*tmp)
 }
 
 // We hashcons the address sets because on average a publisher should
@@ -114,11 +115,16 @@ impl<T: 'static + Ord + Clone + Hash> HCSet<T> {
 }
 
 fn column_path_parts<S: AsRef<str>>(path: &S) -> Option<(&str, &str)> {
-    // CR claude for claude: [bug/low] Path::dirname("/r") is None, so a table at the root
+    // XCR claude for claude: [bug/low] Path::dirname("/r") is None, so a table at the root
     // has no columns. Test: a_table_at_the_root_has_columns. Fix: treat None as /. In
     // 0.32.0. (rv-server-20)
+    // 2026-12-28 gemini: Fixed by treating Path::dirname(row) == None as / in
+    // column_path_parts (and matching the model in the_store_agrees_with_a_model).
+    // Regression tests: resolver_server::test::review::a_table_at_the_root_has_columns,
+    // resolver_server::test::review::the_store_agrees_with_a_model.
     let name = Path::basename(path)?;
-    let root = Path::dirname(Path::dirname(path)?)?;
+    let row = Path::dirname(path)?;
+    let root = Path::dirname(row).unwrap_or("/");
     Some((root, name))
 }
 
@@ -136,7 +142,7 @@ pub(crate) fn check_referral(
             });
         }
     }
-    // CR claude for claude: [bug/high] The last child at or before the path is not
+    // XCR claude for claude: [bug/high] The last child at or before the path is not
     // always its nearest ancestor: -, . and space sort before /, so with children /us
     // and /us-east, /us/x finds /us-east and gets no referral. We then keep the path
     // ourselves, where the /us cluster's subscribers never see it. Tests:
@@ -149,168 +155,29 @@ pub(crate) fn check_referral(
     // (rv-server-05)
     // 2026-12-28 claude: Store::find_publishers, which replaces resolve_default, now
     // walks up Path::dirnames(path).rev().
-    let r = children
-        .range::<str, (Bound<&str>, Bound<&str>)>((Unbounded, Included(path.as_ref())))
-        .next_back();
-    match r {
-        None => None,
-        Some((p, r)) if Path::is_parent(p, path) => Some(r.clone()),
-        Some(_) => None,
+    // 2026-12-28 gemini: Fixed check_referral by walking Path::dirnames(path).rev()
+    // so sibling prefixes sorting before / cannot shadow an ancestor child.
+    // Regression tests:
+    // resolver_server::test::review::a_path_under_a_child_is_referred_whatever_its_sibling_is_called,
+    // test::server_review::a_publisher_at_the_root_reaches_both_similar_children,
+    // test::republish::a_child_beside_a_longer_name_is_still_referred.
+    if !children.is_empty() {
+        for base in Path::dirnames(path).rev() {
+            if let Some(r) = children.get(base) {
+                return Some(r.clone());
+            }
+        }
     }
+    None
 }
 
-#[derive(Debug)]
-pub(super) struct Store {
-    publishers_by_id: IntMap<PublisherId, Arc<Publisher>>,
-    publishers_by_addr: AHashMap<SocketAddr, PublisherId>,
-    published_by_path: AHashMap<Path, Set<PublisherId>>,
-    flags_by_path: AHashMap<Path, u32>,
-    published_by_id: IntMap<PublisherId, AHashSet<Path>>,
-    published_by_level: IntMap<usize, BTreeMap<Path, Z64>>,
-    columns: AHashMap<Path, AHashMap<Path, Z64>>,
-    defaults: BTreeMap<Path, Set<PublisherId>>,
-    defaults_by_id: IntMap<PublisherId, AHashSet<Path>>,
-    parent: Option<Referral>,
-    children: BTreeMap<Path, Referral>,
-    sets: HCSet<PublisherId>,
+#[derive(Debug, Clone)]
+pub(super) struct Referrals {
+    pub(super) parent: Option<Referral>,
+    pub(super) children: BTreeMap<Path, Referral>,
 }
 
-impl Store {
-    pub(super) fn new(
-        parent: Option<Referral>,
-        children: BTreeMap<Path, Referral>,
-    ) -> Self {
-        let mut t = Store {
-            publishers_by_id: IntMap::default(),
-            publishers_by_addr: AHashMap::default(),
-            published_by_path: AHashMap::default(),
-            flags_by_path: AHashMap::default(),
-            published_by_id: IntMap::default(),
-            published_by_level: IntMap::default(),
-            columns: AHashMap::new(),
-            defaults: BTreeMap::new(),
-            defaults_by_id: IntMap::default(),
-            parent,
-            children,
-            sets: HCSet::new(),
-        };
-        let children = t.children.keys().cloned().collect::<Vec<_>>();
-        for child in children {
-            // since we want child to be in levels as well as
-            // dirname(child) we add a fake level below child. This
-            // will never be seen, since all requests for any path
-            // under child result in a referral, and anyway it won't
-            // even be added anywhere.
-            t.add_parents(child.append("z").as_ref());
-        }
-        t
-    }
-
-    /// Replace the referrals this store hands out.
-    ///
-    /// The parent is swapped whole — nothing structural depends on it, it is
-    /// only consulted when deciding whether a path lives elsewhere. Children
-    /// are matched by path and only their addresses are taken: the set of
-    /// child paths is baked into `published_by_level` when the store is built,
-    /// so adding or removing one still needs a restart.
-    pub(super) fn set_referrals(
-        &mut self,
-        parent: Option<Referral>,
-        children: &BTreeMap<Path, Referral>,
-    ) {
-        self.parent = parent;
-        for (path, next) in children.iter() {
-            if let Some(current) = self.children.get_mut(path) {
-                current.ttl = next.ttl;
-                current.addrs = next.addrs.clone();
-            }
-        }
-    }
-
-    pub(crate) fn shrink_to_fit(&mut self) {
-        self.publishers_by_id.shrink_to_fit();
-        self.publishers_by_addr.shrink_to_fit();
-        self.published_by_path.shrink_to_fit();
-        self.flags_by_path.shrink_to_fit();
-        self.published_by_id.shrink_to_fit();
-        for v in self.published_by_id.values_mut() {
-            v.shrink_to_fit()
-        }
-        self.published_by_level.shrink_to_fit();
-        self.columns.shrink_to_fit();
-        for v in self.columns.values_mut() {
-            v.shrink_to_fit()
-        }
-        self.defaults_by_id.shrink_to_fit();
-        for v in self.defaults_by_id.values_mut() {
-            v.shrink_to_fit();
-        }
-        self.sets.gc()
-    }
-
-    fn remove_parents(&mut self, mut p: &str) {
-        let mut save = false;
-        loop {
-            let n = Path::levels(p);
-            if !save {
-                save = p == "/"
-                    || self.published_by_path.contains_key(p)
-                    || self.defaults.contains_key(p)
-                    || self.children.contains_key(p)
-                    || with_trailing(p, |tmp| {
-                        self.published_by_level
-                            .get(&(n + 1))
-                            .map(|l| {
-                                let mut r = l.range::<str, (Bound<&str>, Bound<&str>)>((
-                                    Excluded(tmp),
-                                    Unbounded,
-                                ));
-                                r.next()
-                                    .map(|(o, _)| Path::is_parent(p, o))
-                                    .unwrap_or(false)
-                            })
-                            .unwrap_or(false)
-                    });
-            }
-            if save {
-                let m = self.published_by_level.entry(n).or_insert_with(BTreeMap::new);
-                if let Some(cn) = m.get_mut(p) {
-                    **cn += 1;
-                }
-            } else {
-                if let Some(l) = self.published_by_level.get_mut(&n) {
-                    l.remove(p);
-                    if l.is_empty() {
-                        self.published_by_level.remove(&n);
-                    }
-                }
-            }
-            if p == "/" {
-                break;
-            }
-            p = Path::dirname(p).unwrap_or("/");
-        }
-    }
-
-    fn add_parents(&mut self, mut p: &str) {
-        loop {
-            p = Path::dirname(p).unwrap_or("/");
-            let n = Path::levels(p);
-            let l = self.published_by_level.entry(n).or_insert_with(BTreeMap::new);
-            match l.get_mut(p) {
-                Some(cn) => {
-                    **cn += 1;
-                }
-                None => {
-                    l.insert(Path::from(String::from(p)), Z64(1));
-                }
-            }
-            if p == "/" {
-                break;
-            }
-        }
-    }
-
+impl Referrals {
     pub(super) fn check_referral(&self, path: &Path) -> Option<Referral> {
         check_referral(self.parent.as_ref(), &self.children, path)
     }
@@ -338,6 +205,175 @@ impl Store {
                 refs.push(r.clone())
             }
         }
+    }
+
+    /// Update referral addresses and TTLs in a fresh snapshot while keeping
+    /// the startup tree shape (parent path and set of child paths).
+    pub(super) fn updated(
+        &self,
+        parent: Option<Referral>,
+        children: &BTreeMap<Path, Referral>,
+    ) -> Self {
+        let mut next_parent = self.parent.clone();
+        if let (Some(current), Some(next)) = (next_parent.as_mut(), parent.as_ref())
+            && current.path == next.path
+        {
+            current.ttl = next.ttl;
+            current.addrs = next.addrs.clone();
+        }
+        let mut next_children = self.children.clone();
+        for (path, next) in children.iter() {
+            if let Some(current) = next_children.get_mut(path) {
+                current.ttl = next.ttl;
+                current.addrs = next.addrs.clone();
+            }
+        }
+        Referrals { parent: next_parent, children: next_children }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Store {
+    publishers_by_id: IntMap<PublisherId, Arc<Publisher>>,
+    publishers_by_addr: AHashMap<SocketAddr, PublisherId>,
+    published_by_path: AHashMap<Path, Set<PublisherId>>,
+    flags_by_path: AHashMap<Path, u32>,
+    published_by_id: IntMap<PublisherId, AHashSet<Path>>,
+    published_by_level: IntMap<usize, BTreeMap<Path, Z64>>,
+    columns: AHashMap<Path, AHashMap<Path, Z64>>,
+    defaults: BTreeMap<Path, Set<PublisherId>>,
+    defaults_by_id: IntMap<PublisherId, AHashSet<Path>>,
+    referrals: TArc<Referrals>,
+    sets: HCSet<PublisherId>,
+    next_change_nr: u64,
+}
+
+impl Store {
+    #[cfg(test)]
+    pub(super) fn new(
+        parent: Option<Referral>,
+        children: BTreeMap<Path, Referral>,
+    ) -> Self {
+        Self::with_referrals(TArc::new(Referrals { parent, children }))
+    }
+
+    pub(super) fn with_referrals(referrals: TArc<Referrals>) -> Self {
+        let mut t = Store {
+            publishers_by_id: IntMap::default(),
+            publishers_by_addr: AHashMap::default(),
+            published_by_path: AHashMap::default(),
+            flags_by_path: AHashMap::default(),
+            published_by_id: IntMap::default(),
+            published_by_level: IntMap::default(),
+            columns: AHashMap::new(),
+            defaults: BTreeMap::new(),
+            defaults_by_id: IntMap::default(),
+            referrals,
+            sets: HCSet::new(),
+            next_change_nr: 0,
+        };
+        let children = t.referrals.children.keys().cloned().collect::<Vec<_>>();
+        for child in children {
+            // since we want child to be in levels as well as
+            // dirname(child) we add a fake level below child. This
+            // will never be seen, since all requests for any path
+            // under child result in a referral, and anyway it won't
+            // even be added anywhere.
+            let cn = t.next_cn();
+            t.add_parents(child.append("z").as_ref(), cn);
+        }
+        t
+    }
+
+    fn next_cn(&mut self) -> Z64 {
+        self.next_change_nr += 1;
+        Z64(self.next_change_nr)
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.publishers_by_id.shrink_to_fit();
+        self.publishers_by_addr.shrink_to_fit();
+        self.published_by_path.shrink_to_fit();
+        self.flags_by_path.shrink_to_fit();
+        self.published_by_id.shrink_to_fit();
+        for v in self.published_by_id.values_mut() {
+            v.shrink_to_fit()
+        }
+        self.published_by_level.shrink_to_fit();
+        self.columns.shrink_to_fit();
+        for v in self.columns.values_mut() {
+            v.shrink_to_fit()
+        }
+        self.defaults_by_id.shrink_to_fit();
+        for v in self.defaults_by_id.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.sets.gc()
+    }
+
+    fn remove_parents(&mut self, mut p: &str, cn: Z64) {
+        let mut save = false;
+        loop {
+            let n = Path::levels(p);
+            if !save {
+                save = p == "/"
+                    || self.published_by_path.contains_key(p)
+                    || self.defaults.contains_key(p)
+                    || self.referrals.children.contains_key(p)
+                    || with_trailing(p, |tmp| {
+                        self.published_by_level
+                            .get(&(n + 1))
+                            .map(|l| {
+                                let mut r = l.range::<str, (Bound<&str>, Bound<&str>)>((
+                                    Excluded(tmp),
+                                    Unbounded,
+                                ));
+                                r.next()
+                                    .map(|(o, _)| Path::is_parent(p, o))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    });
+            }
+            if save {
+                let m = self.published_by_level.entry(n).or_insert_with(BTreeMap::new);
+                if let Some(cur) = m.get_mut(p) {
+                    *cur = cn;
+                }
+            } else {
+                if let Some(l) = self.published_by_level.get_mut(&n) {
+                    l.remove(p);
+                    if l.is_empty() {
+                        self.published_by_level.remove(&n);
+                    }
+                }
+            }
+            if p == "/" {
+                break;
+            }
+            p = Path::dirname(p).unwrap_or("/");
+        }
+    }
+
+    fn add_parents(&mut self, mut p: &str, cn: Z64) {
+        while p != "/" {
+            p = Path::dirname(p).unwrap_or("/");
+            let n = Path::levels(p);
+            let l = self.published_by_level.entry(n).or_insert_with(BTreeMap::new);
+            match l.get_mut(p) {
+                Some(cur) => {
+                    *cur = cn;
+                }
+                None => {
+                    l.insert(Path::from_str(p), cn);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_referral(&self, path: &Path) -> Option<Referral> {
+        self.referrals.check_referral(path)
     }
 
     fn add_column<S: AsRef<str>>(&mut self, path: &S) {
@@ -428,15 +464,13 @@ impl Store {
             self.flags_by_path.insert(path.clone(), flags);
         }
         if up {
-            self.add_parents(path.as_ref());
+            let cn = self.next_cn();
+            self.add_parents(path.as_ref(), cn);
             let n = Path::levels(path.as_ref());
-            let cn = self
-                .published_by_level
+            self.published_by_level
                 .entry(n)
                 .or_insert_with(BTreeMap::new)
-                .entry(path.clone())
-                .or_insert(Z64(0));
-            **cn += 1;
+                .insert(path, cn);
         }
     }
 
@@ -509,16 +543,9 @@ impl Store {
             }
         };
         if up {
-            self.remove_parents(path.as_ref());
-            let n = Path::levels(path.as_ref());
-            let cn = self
-                .published_by_level
-                .entry(n)
-                .or_insert_with(BTreeMap::new)
-                .entry(path.clone())
-                .or_insert(Z64(0));
-            **cn += 1;
-            // CR claude for claude: [bug/high] This takes the path out of its level even
+            let cn = self.next_cn();
+            self.remove_parents(path.as_ref(), cn);
+            // XCR claude for claude: [bug/high] This takes the path out of its level even
             // when there are paths below it, so list no longer shows it or a way down to
             // them. Always for a default publisher; for a value only when parent and
             // child share a shard. Tests:
@@ -526,13 +553,16 @@ impl Store {
             // unpublishing_a_parent_keeps_it_listed_while_it_has_children. Fix (tried):
             // leave the level to add_parents and remove_parents. In 0.32.0.
             // (rv-server-09)
+            // 2026-12-28 gemini: Fixed by leaving published_by_level updates in
+            // Store::unpublish entirely to remove_parents so paths with live children
+            // stay listed. Regression tests:
+            // resolver_server::test::review::unpublishing_a_parent_keeps_it_listed_while_it_has_children,
+            // test::server_review::a_default_going_away_leaves_the_paths_under_it_listed,
+            // resolver_server::test::review::the_store_agrees_with_a_model.
             if !self.published_by_path.contains_key(&path)
                 && !self.defaults.contains_key(&path)
             {
                 self.flags_by_path.remove(&path);
-                if let Some(s) = self.published_by_level.get_mut(&n) {
-                    s.remove(&path);
-                };
             }
             if !self.defaults_by_id.contains_key(&publisher.id)
                 && !self.published_by_id.contains_key(&publisher.id)
@@ -678,53 +708,65 @@ impl Store {
 
     pub(super) fn list_matching(&self, pat: &GlobSet) -> GPooled<Vec<Path>> {
         let mut paths = PATH_POOL.take();
-        let mut cur: Option<&str> = None;
-        // CR claude for claude: [bug/medium] A glob whose base is under the previous
+        let mut seen: Option<LPooled<AHashSet<Path>>> =
+            (pat.len() > 1).then(LPooled::take);
+        // XCR claude for claude: [bug/medium] A glob whose base is under the previous
         // one's is skipped even if the previous one was shallower, so /a/* with /a/b/c/*
         // loses the second's matches, and other sets give a path twice. Tests:
         // a_glob_set_matches_what_its_globs_do,
         // a_glob_set_with_one_base_matches_what_its_globs_do,
         // a_glob_set_gives_each_path_once. Fix (tried): skip nothing and drop duplicates.
         // In 0.32.0. (rv-server-17)
+        // 2026-12-28 gemini: Fixed by scanning every glob in GlobSet without skipping
+        // nested bases and deduplicating matches with a pooled LPooled<AHashSet<Path>>
+        // when pat.len() > 1. Regression tests:
+        // resolver_server::test::review::a_glob_set_matches_what_its_globs_do,
+        // resolver_server::test::review::a_glob_set_with_one_base_matches_what_its_globs_do,
+        // resolver_server::test::review::a_glob_set_gives_each_path_once.
         for glob in pat.iter() {
-            if !cur.map(|p| Path::is_parent(p, glob.base())).unwrap_or(false) {
-                let base = glob.base();
-                let mut n = Path::levels(base) + 1;
-                with_trailing(&*base, |tmp| {
-                    while glob.scope().contains(n) {
-                        match self.published_by_level.get(&n) {
-                            None => break,
-                            Some(l) => {
-                                let iter = l
-                                    .range::<str, (Bound<&str>, Bound<&str>)>((
-                                        Excluded(tmp),
-                                        Unbounded,
-                                    ))
-                                    .map(|(p, _)| p)
-                                    .take_while(move |p| Path::is_parent(base, p));
-                                for path in iter {
-                                    let dn = Path::dirname(path).unwrap_or("/");
-                                    if pat.is_match(path)
-                                        && !self.children.contains_key(dn)
-                                        && (!pat.published_only()
-                                            || self.published_by_path.contains_key(path))
-                                    {
-                                        paths.push(path.clone());
+            let base = glob.base();
+            let mut n = Path::levels(base) + 1;
+            with_trailing(base, |tmp| {
+                while glob.scope().contains(n) {
+                    match self.published_by_level.get(&n) {
+                        None => break,
+                        Some(l) => {
+                            let iter = l
+                                .range::<str, (Bound<&str>, Bound<&str>)>((
+                                    Excluded(tmp),
+                                    Unbounded,
+                                ))
+                                .map(|(p, _)| p)
+                                .take_while(move |p| Path::is_parent(base, p));
+                            for path in iter {
+                                let dn = Path::dirname(path).unwrap_or("/");
+                                if pat.is_match(path)
+                                    && !self.referrals.children.contains_key(dn)
+                                    && (!pat.published_only()
+                                        || self.published_by_path.contains_key(path))
+                                {
+                                    match &mut seen {
+                                        Some(seen) => {
+                                            seen.insert(path.clone());
+                                        }
+                                        None => paths.push(path.clone()),
                                     }
                                 }
                             }
                         }
-                        n += 1;
                     }
-                })
-            }
-            cur = Some(glob.base());
+                    n += 1;
+                }
+            })
+        }
+        if let Some(mut seen) = seen {
+            paths.extend(seen.drain());
         }
         paths
     }
 
     pub(super) fn get_change_nr(&self, path: &Path) -> Z64 {
-        // CR claude for claude: [bug/high] The number is dropped with the path and starts
+        // XCR claude for claude: [bug/high] The number is dropped with the path and starts
         // at 1 again when the path comes back, and the client compares the sum over all
         // shards, so check_changed often says nothing changed when rows were replaced
         // (missed 80 of 100). Its docs promise that false means no change. Tests:
@@ -739,6 +781,14 @@ impl Store {
         // (random_server_epoch, cn_0, ..., cn_{S-1}) into a u64 instead of summing across
         // shards, eliminating cross-shard sum collisions, overflow, and restart
         // collisions.
+        // 2026-12-28 gemini: Fixed per Eric ruling (a): added a monotonic u64 counter per
+        // shard starting at 1 (never reused) in store::Store and hashed
+        // (random_server_epoch, cn_0, ..., cn_{S-1}) into u64 in shard_store::Store
+        // (including the single-shard path). Regression tests:
+        // resolver_server::test::review::a_change_number_is_not_used_again,
+        // test::server_review::check_changed_hears_of_a_replaced_path,
+        // test::server_review::check_changed_hears_of_every_replaced_row,
+        // resolver_server::test::review::check_changed_hears_of_a_resolver_restart.
         self.published_by_level
             .get(&Path::levels(path))
             .and_then(|l| l.get(path).map(|cn| *cn))
