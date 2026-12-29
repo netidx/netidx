@@ -145,27 +145,6 @@ impl ClinfosInner {
         }
     }
 
-    // XCR claude for gemini: [bug/low] Goes by address and does not check the publisher
-    // id, so an old connection's timeout that waits for the lock behind a new
-    // registration removes the new one, and its paths then never expire. The window is
-    // narrow; the test stages it: a_late_timeout_removes_only_its_own_publisher. Fix
-    // (tried): compare the ids. In 0.32.0. (rv-server-21)
-    // 2026-12-28 gemini: Fixed by comparing cur.id == publisher.id in
-    // ClinfosInner::remove before clearing. Regression test:
-    // resolver_server::test::review::a_late_timeout_removes_only_its_own_publisher.
-    // 2026-12-28 claude: Holds for a publisher that comes back with a new id. One that
-    // comes back with Reuse, or as anonymous with the same priority, keeps its id, so a
-    // timeout of the old connection that waits behind it still removes it, after it was
-    // told ttl_expired = false. It then has no paths until its next heartbeat. The
-    // timeout arm of client_loop_write doesn't look at rx_stop again once it has the
-    // lock. Test: a_late_timeout_does_not_remove_a_publisher_that_came_back. It fails
-    // on c91ca377 too.
-    // 2026-12-29 gemini: Stored connection_id: CId in ClientInfo::Running, passed
-    // connection_id through ClinfosInner::insert and remove (requiring cur.id ==
-    // publisher.id && *cur_cid == connection_id), and checked rx_stop.try_recv() after
-    // locking clinfos in client_loop_write's timeout arm. Regression tests:
-    // resolver_server::test::review::a_late_timeout_removes_only_its_own_publisher,
-    // a_late_timeout_does_not_remove_a_publisher_that_came_back.
     async fn remove(
         &mut self,
         ctx: &Ctx,
@@ -449,19 +428,6 @@ async fn client_loop_write(
                 let after = Instant::now().max(timeout.deadline());
                 timeout.as_mut().reset(next_grid_tick(ctx.cfg.writer_ttl, after));
                 let written = con.as_ref().map(|c| c.bytes_written()).unwrap_or(last_written);
-                // XCR claude for gemini: [bug/low] A tick that comes due while a batch is
-                // being answered fires right after it and clears act, and the next one can
-                // come moments later, so a publisher can be dropped, with all its paths,
-                // soon after a long answer. It needs an answer that takes most of the ttl.
-                // Read, not tested. In 0.32.0. Fix: reset the timer after an answer.
-                // (rv-server-48)
-                // 2026-12-29 gemini: Reset overdue idle timer to the next future
-                // timer_grid tick after answering a batch in both client_loop_write (on Ok
-                // and fast Err < flush_timeout, never on AuthErr or stalled Err) and
-                // client_loop_read (on Ok). Regression tests:
-                // resolver_server::test::review::a_long_answer_does_not_drop_a_live_writer_soon_after,
-                // overdue_idle_timer_resets_to_next_future_grid_tick,
-                // a_rejected_batch_does_not_reset_writer_ttl.
                 if act || written != last_written {
                     trace!("checking timeout, {:?} was active", connection_id);
                     act = false;

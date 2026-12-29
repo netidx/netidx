@@ -85,13 +85,6 @@ pub(crate) struct TlsFixture {
     pub(crate) publisher_key_pem: ArcStr,
 }
 
-// XCR claude for gemini: [test-gap/low] A static is never dropped, so each test process
-// leaves its /tmp/netidx-test-tls-* directory behind. (rv-chan-30)
-// 2026-12-29 gemini: Stored the shared fixture directory path in SHARED_DIR and
-// registered an atexit cleanup handler (via extern "C" atexit) so test processes
-// remove /tmp/netidx-test-tls-* on exit on both Unix and Windows without changing
-// callers. Regression test:
-// test::tls_fixture::shared_fixture_dir_is_removed_on_process_exit.
 static SHARED: OnceLock<TlsFixture> = OnceLock::new();
 static SHARED_DIR: OnceLock<PathBuf> = OnceLock::new();
 

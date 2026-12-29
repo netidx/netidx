@@ -893,17 +893,6 @@ impl ResolverRead {
                         None => (true, default.clone()),
                         Some((fd, r)) => (fd, r),
                     };
-                    // XCR claude for gemini: [bug/low] What is left of (rv-client-10): if
-                    // two configs disagree on a cluster's members, and the one that
-                    // answered isn't in the other's list, the cluster is asked again and
-                    // its paths come back twice. No cluster is missed, so this is the
-                    // better way to be wrong. Read, not tested. In 0.32.0. (rv-client-93)
-                    // 2026-12-29 gemini: Deduplicated emitted paths across multi-response
-                    // list_matching calls using a lazy LPooled<AHashSet<Path>> so a
-                    // cluster asked twice under disagreeing member configs emits each
-                    // path once with zero hashing overhead on single-cluster queries.
-                    // Regression test:
-                    // resolver_client::tests::list_matching_dedups_when_configs_disagree_on_cluster_members.
                     if referral.addrs.iter().any(|(a, _)| asked.contains(a))
                         || in_flight.iter().any(|d| same_addr_set(d, &referral))
                     {

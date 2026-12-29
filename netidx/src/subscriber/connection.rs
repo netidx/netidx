@@ -441,6 +441,17 @@ impl ConnectionCtx {
         }
     }
 
+    // CR claude for gemini: [bug/medium] Holds an Unsubscribe back while any subscribe is
+    // waiting, so with steady subscribes it is never sent. 8 tasks that each subscribe to
+    // one value at a time and drop it, 20 ms from the publisher, held 869 values after 6 s,
+    // and 8 on 01d03adf. This was my suggestion in (rv-sub-23). Test:
+    // dropped_values_are_unsubscribed_while_others_are_subscribed. Fix (tried): send it at
+    // once, and when From::Subscribed names an Id in pending_unsubscribes, send that
+    // Subscribe again and leave it in pending, since the Unsubscribe is about to end it. The
+    // test passes, and the alias survived 40 of 40 times with a real publisher.
+    // dropping_a_val_leaves_a_subscribe_to_its_alias then has to answer the second
+    // Subscribe, and deferred_unsubscribe_flushes_when_pending_subscribe_ends checks for the
+    // holding back itself, so it can go. (rv-sub-26)
     fn queue_unsubscribe(&mut self, write_con: &mut WriteChannel, id: Id) -> Result<()> {
         if self.pending.is_empty() {
             info!("unsubscribe {:?}", id);
@@ -626,22 +637,6 @@ impl ConnectionCtx {
                             }
                             if e.get().is_empty() {
                                 e.remove();
-                                // XCR claude for gemini: [bug/medium] Looks only for the
-                                // same path, but a subscribe to another name of the same
-                                // value can be waiting too. Dropping the last Val on /a
-                                // while /b, its alias, is being subscribed ends /b as soon
-                                // as it succeeds. Test:
-                                // dropping_a_val_leaves_a_subscribe_to_its_alias. On
-                                // c91ca377 the subscribe failed instead. Fix: the Id of a
-                                // waiting subscribe isn't known, so send the Unsubscribe
-                                // once none are waiting. (rv-sub-23)
-                                // 2026-12-29 gemini: Deferred wire To::Unsubscribe(id)
-                                // into deferred_unsubscribes while self.pending is
-                                // non-empty and flushed deferred unsubscribes once
-                                // self.pending empties for any id not in
-                                // self.subscriptions. Tests:
-                                // subscriber::connection::review::dropping_a_val_leaves_a_subscribe_to_its_alias,
-                                // subscriber::connection::review::deferred_unsubscribe_flushes_when_pending_subscribe_ends.
                                 self.queue_unsubscribe(write_con, id)?;
                             }
                         }
@@ -660,16 +655,6 @@ impl ConnectionCtx {
                     }
                 }
                 ToCon::Flush(tx) => self.pending_flushes.push(tx),
-                // XCR claude for gemini: [bug/medium] A write made just before the last
-                // Subscriber is dropped never goes out, though write returned true: the two
-                // arrive together and the loop ends before a flush. 20 of 20 were lost,
-                // none on c91ca377. Test:
-                // a_write_made_before_the_subscriber_is_dropped_arrives. Fix: flush, with a
-                // limit, before start() returns. (rv-sub-21)
-                // 2026-12-29 gemini: Flushed write_con with bounded SHUTDOWN_FLUSH_TIMEOUT
-                // (10s) before ConnectionCtx::start() returns on clean shutdown (including
-                // ToCon::Shutdown), aborting write_con on error or timeout. Test:
-                // test::subscriber_review::a_write_made_before_the_subscriber_is_dropped_arrives.
                 ToCon::Shutdown => return Ok(false),
             }
         }
@@ -906,22 +891,6 @@ impl ConnectionCtx {
                 self.prune_pending_writes();
                 self.pending.retain(|_, req| !req.finished.is_canceled());
                 self.flush_deferred_unsubscribes(write_con)?;
-                // XCR claude for gemini: [bug/high] Plain writes are lost if the last Val is
-                // dropped while they are backed up. The subscription is now removed when
-                // the Val is dropped, not when the publisher answers, so at its next
-                // heartbeat the connection counts as idle and closes with the writes still
-                // queued: 11 of 40 were lost. Subscriber::flush after the drop returns as
-                // if they were sent. New in this round. Test:
-                // writes_made_before_a_val_is_dropped_arrive. Fix: not idle while write_con
-                // has bytes queued or an Unsubscribe is unanswered. (rv-sub-19)
-                // 2026-12-29 gemini: Tracked unanswered To::Unsubscribe replies in
-                // pending_unsubscribes and checked write_con.bytes_queued() == 0 (plus
-                // pending_flushes/deferred_unsubscribes) in maybe_disconnect_idle so
-                // connections do not close idle while writes or unsubscribes are still in
-                // flight. Tests:
-                // test::subscriber_review::writes_made_before_a_val_is_dropped_arrive,
-                // subscriber::connection::review::queued_writes_and_unanswered_unsubscribe_keep_connection_open,
-                // subscriber::review::subscriber_flush_after_val_drop_flushes_queued_writes.
                 if self.subscriptions.is_empty()
                     && self.pending.is_empty()
                     && self.blocked_channels.is_empty()
@@ -1118,21 +1087,6 @@ impl ConnectionCtx {
         let (tx_stop, rx_stop) = oneshot::channel();
         let res = self.run(decode_task(read_con, rx_stop), &mut write_con).await;
         let _ = tx_stop.send(());
-        // XCR claude for gemini: [bug/medium] The Unsubscribed waits for every send that was
-        // blocked, on any channel, but the next connection's first send to the same channel
-        // has a slot of its own and goes in at once. A slow reader sees 43 and then the old
-        // Unsubscribed, and takes a live value for dead until it next changes. New in this
-        // round. Test: the_last_event_on_a_slow_channel_is_the_latest. Fix: put the
-        // Unsubscribed in the channel with try_send on a fresh clone before start()
-        // returns. (rv-sub-22)
-        // 2026-12-29 gemini: Dropped stale blocked_channels on shutdown and delivered
-        // Event::Unsubscribed via try_send on a fresh Sender clone in
-        // send_shutdown_updates() (and on live unsubscribe when unblocked) strictly before
-        // transitioning Dvals to durable_dead and triggering resubscription, removing the
-        // spawned drain task. Tests:
-        // test::subscriber_review::the_last_event_on_a_slow_channel_is_the_latest,
-        // test::subscriber_review::a_full_channel_hears_the_subscription_end,
-        // subscriber::review::full_channel_receives_unsubscribed_in_order.
         self.blocked_channels.clear();
         self.blocked_chan_ids.clear();
         let mut unsub_subs: LPooled<Vec<Sub>> = LPooled::take();

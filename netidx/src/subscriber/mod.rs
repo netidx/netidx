@@ -966,15 +966,6 @@ struct SubscriberInner {
     error_notify: Sender<()>,
 }
 
-// XCR claude for gemini: [bug/low] Once the last Subscriber is gone, wait_subscribed on a
-// Dval and the receipt of write_with_recipt never finish. On c91ca377 they did. Test:
-// waiting_on_a_dval_ends_with_its_subscriber. (rv-sub-24)
-// 2026-12-29 gemini: Added DvState::Dropped and transitioned all
-// durable_alive/durable_pending/durable_dead Dvals to DvState::Dropped in
-// SubscriberInner::drop, waking existing and future wait_subscribed callers with
-// SubscribeError::Dropped and dropping queued write_with_recipt receipts immediately.
-// Tests: test::subscriber_review::waiting_on_a_dval_ends_with_its_subscriber,
-// subscriber::review::dropping_subscriber_wakes_already_dead_dval_waiters_and_cancels_receipts.
 impl Drop for SubscriberInner {
     fn drop(&mut self) {
         for con in self.connections.values() {
@@ -1782,26 +1773,6 @@ impl Subscriber {
             }
             update_retry(&mut *sub_strong.0.lock(), retry);
             let deadline = Instant::now() + timeout;
-            // XCR claude for gemini: [perf/high] Durable subscriptions no longer batch. The
-            // loop used to wait here, so the ones made meanwhile went out together; now
-            // each small group makes its own request, and the read client's connection()
-            // sends them one at a time. With a resolver 20 ms away, 5000 made one after
-            // another take 20 s, and took 0.2 s on c91ca377. A publisher that restarts
-            // under many Dvals should be the same, and requests that wait longer than
-            // MAX_REQUEST fail. Test: many_dvals_do_not_each_wait_for_the_resolver. Fix:
-            // have connection() merge the batches that are waiting, which keeps the
-            // clusters independent. (rv-sub-20)
-            // 2026-12-29 gemini: Merged waiting batches in read_client::connection() via
-            // try_recv() up to MAX_MERGED_BATCH (100_000), sending one combined wire batch
-            // per cluster, skipping canceled oneshots, preserving per-batch MAX_REQUEST
-            // deadlines during backoff/connect/flush/receive, and fanning replies and
-            // per-caller PublisherTables back to each caller. Tests:
-            // test::republish::many_dvals_do_not_each_wait_for_the_resolver,
-            // test::subscriber_review::a_dead_cluster_does_not_fail_paths_in_another,
-            // test::subscriber_review::a_dead_cluster_does_not_hold_up_a_new_dval,
-            // test::subscriber_review::a_dead_cluster_does_not_stop_dvals_in_another_recovering,
-            // resolver_client::read_client::tests::waiting_batches_merge_and_preserve_per_batch_deadlines,
-            // resolver_client::read_client::tests::earlier_merged_batch_expires_without_aborting_later_sibling.
             let mut prepared = sub_strong.prepare_subscribe_batch(batch);
             for (p, st) in prepared.immediate.drain() {
                 push_sub(

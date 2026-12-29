@@ -604,25 +604,6 @@ impl Core {
             } else {
                 match con.pending_cleanup {
                     PendingCleanup::None => (),
-                    // XCR claude for gemini: [bug/low] The wait starts when the last path
-                    // leaves, not when the server last heard from us, so a server that is
-                    // down is kept, and tried, for up to a ttl longer than it can still
-                    // list anything. Nothing is listed wrongly. Seeds 2205017 and 2262474
-                    // of sim_hammer_plans_and_disagreeing_starts and 707039 and 784477 of
-                    // sim_hammer_changing_permissions fail with "holds unnecessary member";
-                    // all four pass on c91ca377, and they are the only failures in 100000
-                    // plans of each. Fix: keep the time of the failed removal or of the
-                    // last contact in Deferred, and wait from there. (rv-client-90)
-                    // 2026-12-29 gemini: Changed PendingCleanup::Deferred to
-                    // Deferred(Instant) keeping the failed removal or last server contact
-                    // time (refreshed on non-expired Connected, Replies, complete
-                    // RepublishReplies, and Republishing Lost) and waiting from that
-                    // timestamp when the member empties; updated CanonicalPendingCleanup in
-                    // sim/bfs.rs. Regression tests:
-                    // sim::plan::sim_seeds_that_kept_a_down_server_past_ttl (2205017,
-                    // 2262474, 707039, 784477) and
-                    // write_client::tests::invariants::{reap_idle_members_starts_cleanup_wait_when_deferred_member_becomes_empty,
-                    // deferred_cleanup_reaps_immediately_when_ttl_elapsed_before_empty_and_refreshes_on_contact}.
                     PendingCleanup::Deferred(since) => {
                         if now.saturating_duration_since(since) >= con.ttl() {
                             con.pending_cleanup = PendingCleanup::None;

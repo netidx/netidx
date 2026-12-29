@@ -381,34 +381,6 @@ pub(super) async fn run_republish(
     .await
 }
 
-// XCR claude for gemini: [bug/high] A slow link is cut off while it is moving. After a chunk
-// is queued, its reply gets one fixed HELLO_TO (15 s), whatever bytes_written() says, so a
-// 1 MiB chunk needs 70 kB/s. The same goes for run_send_with_timeout, and for a resolver
-// that is busy with someone else. run_connection_task then removes the secret, so the next
-// hello is a full one, which makes the resolver clear every path this publisher had, and
-// the republish starts from the first path again. Publishing 20000 long paths (2.4 MB) at
-// 50 kB/s took under 100 s on c91ca377; now none are ever listed, and one that was already
-// published disappears each time. New in this round: run_republish had no limit and
-// run_send had one that grew with the batch. Tests:
-// a_slow_link_that_keeps_moving_does_not_time_out_a_republish and .._a_send. Fix: carry on
-// while bytes_written() moves, and keep the secret when a republish times out. How long a
-// resolver that has everything but is busy may take is for Eric. (rv-client-89)
-// 2026-12-29 gemini: Eric ruled (2026-12-29): (a), keep extending while bytes_written()
-// advances, keep secrets on republish timeout so reconnect can Reuse without clearing
-// paths, and once a chunk finishes writing allow up to max(HELLO_TO, writer_ttl / 2) for a
-// busy resolver to reply (adjust mock ttl in a_resolver_that_stops_answering_is_given_up_on
-// if needed so that 35s test stays fast).
-// 2026-12-29 gemini: Added receive_batch_progress polling con.bytes_written() so slow
-// moving writes extend the reply wait, plumbed ServerHelloWrite.ttl into reply_timeout =
-// max(HELLO_TO, writer_ttl / 2), kept secrets and krb5_ctxs on republish failure so
-// reconnect uses AuthWrite::Reuse, and set mock ttl=30 in
-// a_resolver_that_stops_answering_is_given_up_on. Regression tests:
-// driver::tests::{a_slow_link_that_keeps_moving_does_not_time_out_a_republish,
-// a_slow_link_that_keeps_moving_does_not_time_out_a_send,
-// reply_timeout_scales_with_writer_ttl,
-// republish_allows_busy_resolver_up_to_half_writer_ttl,
-// republish_timeout_keeps_secret_so_reconnect_uses_reuse} and
-// test::republish::a_resolver_that_stops_answering_is_given_up_on.
 async fn run_republish_with_timeout(
     con: &mut Channel,
     resolver_addr: SocketAddr,

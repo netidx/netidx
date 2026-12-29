@@ -1675,14 +1675,6 @@ mod review {
         Ok(())
     }
 
-    // XCR claude for gemini: [test-gap/low] Passes when the error ends the loop, as it did
-    // before (rv-server-30): one Clear means one flush, which only hands the replies to the
-    // flush task. It needs several in one batch, after the client is gone. (rv-server-49)
-    // 2026-12-29 gemini: Strengthened a_connection_lost_during_clear_is_still_cleaned_up to
-    // send 32 Clears plus a trailing sentinel Publish in one batch over io::duplex before
-    // dropping the peer, asserting the Clear loop aborts on flush error before publishing
-    // the sentinel and client_loop_write still cleans up clinfos on writer_ttl; verified it
-    // fails if rv-server-30 is reverted.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connection_lost_during_clear_is_still_cleaned_up() -> Result<()> {
         use super::super::client_loop_write;

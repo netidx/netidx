@@ -169,17 +169,6 @@ async fn connect(
     if addrs.is_empty() {
         return Err(ConnectError::Other(anyhow!("no resolver servers")));
     }
-    // XCR claude for gemini: [bug/low] When no member has an auth we can use, this now
-    // goes round three times with a backoff, and connection() does that four times,
-    // although nothing can change in between. Resolving with Krb5 against an anonymous
-    // cluster fails after 10 s in the tests, where backoff() is 1 s, and took 2 s on
-    // c91ca377; outside them the backoff is up to 11 s. Fix: give up at once when every
-    // member was skipped for its auth. (rv-client-91)
-    // 2026-12-29 gemini: Checked auth compatibility across all members in
-    // read_client::connect() up front and returned ConnectError::IncompatibleAuth
-    // immediately when every member is auth-incompatible, causing connection() to fail
-    // the batch at once with no retries or backoffs. Test:
-    // resolver_client::read_client::tests::incompatible_auth_cluster_fails_immediately_without_backoff.
     if !addrs.iter().any(|(_, auth)| auth_compatible(desired_auth, auth, tls.is_some())) {
         for (addr, auth) in addrs.iter() {
             let _ = select_auth(*addr, desired_auth, auth, tls, errors);
@@ -741,17 +730,6 @@ async fn connection(
                 con = None;
                 continue 'batch;
             }
-            // XCR claude for gemini: [bug/low] Panics if the
-            // resolver sends more replies than we asked for, since
-            // receive_batch_fn takes whatever is there. That ends
-            // the connection task, and every later resolve on this
-            // client fails. Read, not tested. In 0.32.0. Fix: treat
-            // it as a failed connection. (rv-client-92)
-            // 2026-12-29 gemini: Checked rx_batch.len() != total_reqs in
-            // read_client::connection() after receiving replies, logging a
-            // protocol error, recording ResolverError::Unexpected, aborting the
-            // connection, and retrying instead of panicking. Test:
-            // resolver_client::read_client::tests::extra_replies_from_resolver_abort_connection_without_panicking.
             if rx_batch.len() != total_reqs {
                 warn!(
                     "read connection protocol error: expected {} replies, got {}",

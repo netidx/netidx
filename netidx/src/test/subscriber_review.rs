@@ -1,17 +1,24 @@
 use crate::{
     path::Path,
     protocol::publisher::Id,
-    publisher::{Publisher, PublisherBuilder, WriteRequest},
+    publisher::{BindCfg, Publisher, PublisherBuilder, WriteRequest},
     subscriber::{
         Dval, Event, SubId, Subscriber, SubscriberBuilder, UpdateChan, UpdatesFlags,
         Value,
     },
+    testing::free_port,
 };
 use anyhow::Result;
+use bytes::Bytes;
 use futures::{channel::mpsc, prelude::*};
 use poolshark::global::GPooled;
-use std::time::Duration;
-use tokio::time::{self, Instant};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpSocket},
+    task,
+    time::{self, Instant},
+};
 
 const TO: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_millis(300);
@@ -918,5 +925,149 @@ async fn the_last_event_on_a_slow_channel_is_the_latest() -> Result<()> {
     assert!(reaches(&dv, u(43), TO).await);
     let seen = collect(&mut rx, Duration::from_secs(2)).await;
     assert_eq!(seen.last().map(|(_, e)| e), Some(&u(43)), "the channel saw {seen:?}");
+    Ok(())
+}
+
+/// Carries connections to `to`. Everything arrives `delay` late, and the end that connects
+/// gets no more than `rate` bytes a second.
+async fn link(from: TcpListener, to: SocketAddr, delay: Duration, rate: u32) {
+    while let Ok((near, _)) = from.accept().await {
+        let far = TcpSocket::new_v4().unwrap();
+        far.set_recv_buffer_size(64 * 1024).unwrap();
+        let Ok(far) = far.connect(to).await else { continue };
+        near.set_nodelay(true).unwrap();
+        far.set_nodelay(true).unwrap();
+        let (near_r, near_w) = near.into_split();
+        let (far_r, far_w) = far.into_split();
+        for (mut r, mut w, rate) in [(near_r, far_w, u32::MAX), (far_r, near_w, rate)] {
+            let (tx, mut rx) = mpsc::channel::<(Instant, Vec<u8>)>(0);
+            task::spawn(async move {
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n) = r.read(&mut buf).await
+                    && n > 0
+                    && tx
+                        .clone()
+                        .send((Instant::now() + delay, buf[..n].to_vec()))
+                        .await
+                        .is_ok()
+                {
+                    time::sleep(Duration::from_secs(1) * n as u32 / rate).await
+                }
+            });
+            task::spawn(async move {
+                while let Some((at, b)) = rx.next().await {
+                    time::sleep_until(at).await;
+                    if w.write_all(&b).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+}
+
+async fn far_publisher(
+    env: &crate::InternalOnly,
+    delay: Duration,
+    rate: u32,
+) -> Result<Publisher> {
+    let from = TcpListener::bind("127.0.0.1:0").await?;
+    let private = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let bind = BindCfg::ElasticExact { public: from.local_addr()?, private };
+    let pb = PublisherBuilder::new(env.cfg()).bind_cfg(Some(bind)).build().await?;
+    task::spawn(link(from, private, delay, rate));
+    Ok(pb)
+}
+
+/// 20 MB of values take the client 4 s to load. Meanwhile a small one is updated by one
+/// commit with a timeout of 1 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_client_that_keeps_reading_is_not_cut_off() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let pb = far_publisher(&env, Duration::ZERO, 5_000_000).await?;
+    let clock = pb.publish(Path::from("/clock"), 0u64)?;
+    let row = Value::from(Bytes::from(vec![7u8; 100_000]));
+    let paths = (0..200).map(|i| Path::from(format!("/rows/{i}"))).collect::<Vec<_>>();
+    let _rows = paths
+        .iter()
+        .map(|p| pb.publish(p.clone(), row.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    pb.flushed().await;
+    let clock_sub =
+        env.subscriber().subscribe_nondurable_one(Path::from("/clock"), None).await?;
+    let rows = env.subscriber().subscribe_nondurable(paths.into_iter(), Some(TO));
+    let update = async {
+        time::sleep(Duration::from_secs(1)).await;
+        let mut b = pb.start_batch();
+        clock.update(&mut b, 1u64);
+        b.commit(Some(Duration::from_secs(1))).await;
+    };
+    let (rows, ()) = tokio::join!(rows, update);
+    let loaded = rows.filter(|(_, r)| future::ready(r.is_ok())).count().await;
+    let deadline = Instant::now() + SETTLE;
+    while clock_sub.last() == u(0) && Instant::now() < deadline {
+        time::sleep(Duration::from_millis(10)).await
+    }
+    assert_eq!((loaded, clock_sub.last()), (200, u(1)));
+    Ok(())
+}
+
+/// One subscribe is decided after 3 s. Meanwhile another value is updated by a commit with
+/// a timeout of 1 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_authorization_does_not_cut_off_its_client() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let v = pb.publish(Path::from("/v"), 0u64)?;
+    let w = pb.publish(Path::from("/w"), 7u64)?;
+    pb.flushed().await;
+    let w_id = w.id();
+    pb.set_extended_authorization(Box::new(move |_, id, _| {
+        if id == w_id {
+            task::block_in_place(|| std::thread::sleep(Duration::from_secs(3)))
+        }
+        true
+    }));
+    let vs = sub.subscribe_nondurable_one(Path::from("/v"), None).await?;
+    let late = task::spawn({
+        let sub = sub.clone();
+        async move { sub.subscribe_nondurable_one(Path::from("/w"), Some(TO)).await }
+    });
+    time::sleep(SETTLE).await;
+    let mut b = pb.start_batch();
+    v.update(&mut b, 1u64);
+    b.commit(Some(Duration::from_secs(1))).await;
+    assert_eq!(late.await??.last(), u(7));
+    assert_eq!(vs.last(), u(1));
+    Ok(())
+}
+
+/// Several tasks each subscribe to one value after another and drop it at once, 20 ms from
+/// the publisher.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_values_are_unsubscribed_while_others_are_subscribed() -> Result<()> {
+    const TASKS: usize = 8;
+    let env = crate::InternalOnly::new().await?;
+    let pb = far_publisher(&env, Duration::from_millis(20), u32::MAX).await?;
+    let paths =
+        Arc::new((0..2000).map(|i| Path::from(format!("/p/{i}"))).collect::<Vec<_>>());
+    let vals =
+        paths.iter().map(|p| pb.publish(p.clone(), 0u64)).collect::<Result<Vec<_>>>()?;
+    pb.flushed().await;
+    let tasks = (0..TASKS)
+        .map(|t| {
+            let (sub, paths) = (env.subscriber().clone(), paths.clone());
+            task::spawn(async move {
+                for (i, path) in paths.iter().enumerate().skip(t).step_by(TASKS) {
+                    time::sleep(Duration::from_millis((i * 7919 % 20) as u64)).await;
+                    let _ = sub.subscribe_nondurable_one(path.clone(), Some(TO)).await;
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    time::sleep(Duration::from_secs(3)).await;
+    let held = vals.iter().filter(|v| !pb.subscribed(&v.id()).is_empty()).count();
+    tasks.iter().for_each(|t| t.abort());
+    assert!(held <= 3 * TASKS, "{held} values are subscribed, by {TASKS} tasks");
     Ok(())
 }

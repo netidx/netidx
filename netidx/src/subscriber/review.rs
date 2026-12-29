@@ -376,19 +376,6 @@ async fn stop_collecting_last_channel_order_matches_docs() -> Result<()> {
     Ok(())
 }
 
-// XCR claude for gemini: [test-gap/low] Passes with the fix for (rv-sub-08) undone: the
-// connection doesn't end until the updates have been read, and by then nothing is blocked.
-// So does shutdown_unsubscribed_does_not_overtake_prev_blocked_update, which has its own
-// copy of the code in start(). a_full_channel_hears_the_subscription_end is the one that
-// covers it, and the_last_event_on_a_slow_channel_is_the_latest covers the order.
-// (rv-sub-25)
-// 2026-12-29 gemini: Removed the copy-pasted
-// shutdown_unsubscribed_does_not_overtake_prev_blocked_update test in connection.rs and
-// rewrote full_channel_receives_unsubscribed_in_order to shut down via drop(sub) while the
-// 0-capacity channel is still full and blocked_channels is non-empty. Tests:
-// subscriber::review::full_channel_receives_unsubscribed_in_order,
-// test::subscriber_review::a_full_channel_hears_the_subscription_end,
-// test::subscriber_review::the_last_event_on_a_slow_channel_is_the_latest.
 /// rv-sub-08 / rv-sub-22: shutting down while a 0-capacity channel is full
 /// delivers Unsubscribed immediately without letting a blocked update land
 /// after it.

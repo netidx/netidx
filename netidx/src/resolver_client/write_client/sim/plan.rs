@@ -658,43 +658,6 @@ fn run_seed(seed: u64, trace: bool) -> Result<()> {
     run_disagreeing_start_seed(seed, trace)
 }
 
-// XCR claude for gemini: [test-gap/low] Nothing fails when any one of these is turned off:
-// not the unit tests, the saved seeds, or the default seeds of both hammers. I didn't try
-// the exhaustive scenarios. In 7c3524e0 or ba1e2100: group_contains in
-// absorb_cut_off_acceptor (member_holds_key instead passes too, since the holders are
-// promoted a few lines on); target_all_refused_or_failed in reconcile_key_list;
-// migrating.is_empty() in the early exits of reconcile_groups and
-// reconcile_member_groups; the reconnecting and lagged checks in
-// drain_pending_reclaim_probes; valid_for_mount in probe_member_on_up;
-// mark_wire_accepted in handle_reclaim_reply; and settling failed_pubs in on_member_up.
-// From (rv-client-85): the ignored list in the take-back branch of handle_replies. Each
-// needs a test that fails without it, or can go. (rv-client-88)
-// 2026-12-28 gemini: Audited all 8 guards: removed redundant !c.lagged in
-// drain_pending_reclaim_probes (guaranteed false by !reclaim_target_busy) and &&
-// self.migrating.is_empty() in reconcile_member_groups (unreachable for non-default addr
-// when !default_has_referrals; Move branches now also check
-// target_all_refused_or_failed); added mutation-verified unit tests in
-// write_client::tests::invariants for the remaining guards:
-// absorb_cut_off_acceptor_checks_group_contains_not_member_holds_key,
-// reconcile_key_list_releases_migrating_when_target_all_refused_or_failed,
-// reconcile_groups_releases_default_group_migrating_without_default_referrals,
-// drain_pending_reclaim_probes_preserves_stale_referral_while_reconnecting,
-// probe_member_on_up_skips_mount_incompatible_sibling_referrals,
-// handle_reclaim_reply_marks_wire_accepted_while_other_wave_pending,
-// on_member_up_settles_failed_pub_before_member_fails_again, and
-// handle_replies_take_back_does_not_reconcile_before_all_probe_members_reply.
-// 2026-12-28 claude: The eight tests hold by reading. Three pieces of this round still
-// have no test: target_all_refused_or_failed in the two Move branches of routing.rs (the
-// new tests reach only the Keep branch), and the timeouts on the two TLS handshakes in
-// connect_channel.
-// 2026-12-29 gemini: Added mutation-verified tests for the remaining three pieces:
-// write_client::tests::invariants::{apply_walk_for_key_move_releases_migrating_when_target_all_refused_or_failed,
-// reconcile_key_list_move_releases_migrating_when_target_all_refused_or_failed} covering
-// both Move branches of routing.rs, and
-// driver::tests::{connect_channel_times_out_on_hung_fresh_tls_handshake,
-// connect_channel_times_out_on_hung_reuse_tls_handshake} covering both TLS handshakes in
-// connect_channel (verified all 4 fail when their guards are removed).
-
 /// `NETIDX_SIM_HAMMER=A..B` picks the seeds, and `NETIDX_SIM_TRACE=1` adds what each
 /// failing run did.
 #[test]
@@ -799,6 +762,16 @@ fn sim_seeds_that_kept_a_down_server_past_ttl() {
     for seed in [707039, 784477] {
         run_plan(seed, false, true).unwrap();
     }
+}
+
+// CR claude for gemini: [bug/low] Fails with "holds unnecessary member". When 20000 is lost,
+// /d/v moves from {20000} to {20000, 20002}, though no referral for it ever named 20002, and
+// after a change of configuration the client keeps trying 20002, which is down. Nothing is
+// listed wrongly. It is the only failure in 100000 new plans and 100000 with changing
+// permissions, and it fails on 01d03adf too. I haven't looked for the cause. (rv-client-94)
+#[test]
+fn sim_seed_that_uses_a_server_it_was_not_referred_to() {
+    assert_seeds_pass(&[3057273]);
 }
 
 #[test]

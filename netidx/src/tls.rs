@@ -216,18 +216,6 @@ fn fetch_key_password<T>(
 /// Unlike [`load_private_key`], this function does not verify the password
 /// against a key file, so it neither consults nor populates the in-process
 /// password cache and does not save an `askpass` password to the keychain.
-// XCR claude for gemini: [bug/low] Still has both mistakes fixed next to it in
-// load_private_key: it answers from a stale cache (rv-chan-01), and saves what askpass
-// printed without trying it (rv-chan-08). Only a test calls it, but it is public. Fix:
-// share the code, or remove it. (rv-chan-29)
-// 2026-12-29 gemini: Eric ruled (2026-12-29): (a), keep pub fn load_key_password,
-// share the fetch helper with load_private_key, and stop reading/writing CACHED or
-// saving unverified askpass passwords inside load_key_password.
-// 2026-12-29 gemini: Extracted shared fetch_key_password helper used by both
-// load_private_key and load_key_password; load_key_password no longer reads or writes
-// CACHED or saves unverified askpass passwords to the keychain. Regression tests:
-// tls::test::{load_key_password_ignores_stale_cache_for_sealed_sidecar,
-// load_key_password_does_not_use_cache_or_save_unverified_askpass}.
 pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<String>> {
     fetch_key_password(askpass, path, |password, _| Ok(password))
 }

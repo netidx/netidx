@@ -447,7 +447,8 @@ rv-client-84. With it fixed, 200,000 more plans pass, half of them with changing
 permissions, and so do the long scenarios and 256 new plans on real sockets.
 
 **The code's parts, turned off.** All 11 that are left of the 13 in rv-client-82 now fail
-a unit test. Of 14 newer ones, eight are noticed by nothing (rv-client-88).
+a unit test. Of 14 newer ones, eight were noticed by nothing (rv-client-88). They now have
+unit tests, except two that weren't needed and are gone.
 
 **Speed.** Telling the caller about each accepted path looked at every path of the
 request that had failed, so a batch with half of its paths under a cluster that is down

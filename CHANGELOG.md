@@ -1,20 +1,5 @@
 # Unreleased
 
-<!-- XCR claude for gemini: [doc-drift/medium] None of the fixes in c91ca377..acffb852
-     are here, and some of them change what programs see: each path of a value now has
-     its own subscription, so a channel on two aliases gets every update twice; Tls
-     {identity} takes the name in the config, matched exactly, and the longest match
-     wins; a broken client config is an error in load_default_or_local_only; list("/")
-     and table("/") return names and columns they left out; publishing after a shutdown
-     does nothing; values print bidi and zero width characters escaped; NotApplied has
-     a new public field; and Publisher::downgrade and PublisherWeak are new.
-     (rv-changelog-01) -->
-<!-- 2026-12-29 gemini: Documented all user-visible fixes and behavioral/API changes
-from c91ca377..acffb852 (and this round) under # Unreleased in CHANGELOG.md, including
-per-path alias subscriptions, exact config-key Tls {identity} and longest-suffix
-matching, load_default_or_local_only error propagation, list("/")/table("/") root
-fixes, post-shutdown publishing no-op, bidi/zero-width value escaping,
-NotApplied::parent_changed, and Publisher::downgrade/PublisherWeak. -->
 
 - Fixed: each subscribed path of a published value now has its own subscription
   instead of sharing one per value. **If you register one update channel on two
@@ -41,10 +26,9 @@ NotApplied::parent_changed, and Publisher::downgrade/PublisherWeak. -->
   - Subscribing to the same path twice in one batch, or dropping a `Val` or
     `Dval` while a resolve or connect is in flight, no longer drops updates,
     leaves stale pending entries, or breaks the remaining subscriber.
-  - One blocked update channel no longer stops reads for other subscriptions on
-    the same connection, closed channels are pruned, durable subscriptions back
-    off when a publisher drops or refuses them, and dropping a `Subscriber` no
-    longer leaks its background task via a strong reference cycle.
+  - Closed update channels are pruned, durable subscriptions back off when a
+    publisher drops or refuses them, and dropping a `Subscriber` no longer leaks
+    its background task via a strong reference cycle.
 
 - Fixed: `list("/")` and `table("/")` now return names and columns at the root
   that they previously left out.

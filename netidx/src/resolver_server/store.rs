@@ -667,22 +667,6 @@ impl Store {
         }
         let mut paths = PATH_POOL.take();
         let mut scanned: LPooled<Vec<(usize, Scope)>> = LPooled::take();
-        // XCR claude for gemini: [perf/medium] Scans the tree once for each glob, even when
-        // they share a base, and there is no limit on how many a client may send. 64 copies
-        // of /a/** over 20000 paths take 68 times as long as one, and the shard answers
-        // nobody else meanwhile; /**/foo with /**/bar takes twice as long as before. New in
-        // this round. Test: a_glob_set_reads_each_name_once. Fix: skip the levels that an
-        // earlier glob with a base at or above this one has scanned, which also makes seen
-        // unnecessary. (rv-server-47)
-        // 2026-12-29 gemini: In Store::list_matching, track active scanned (base, Scope)
-        // entries in an LPooled Vec pruned once bases sort past prev_base + '/', skip
-        // levels already covered by an earlier ancestor or same-base glob, and drop the
-        // per-call seen AHashSet. Regression tests:
-        // resolver_server::test::review::a_glob_set_reads_each_name_once,
-        // a_glob_set_with_overlapping_and_sibling_bases_matches_once,
-        // a_glob_set_matches_what_its_globs_do,
-        // a_glob_set_with_one_base_matches_what_its_globs_do,
-        // a_glob_set_gives_each_path_once.
         for (idx, glob) in pat.iter().enumerate() {
             let base = glob.base();
             let mut covered = Scope::Finite(Path::levels(base));
