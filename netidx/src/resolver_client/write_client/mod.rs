@@ -739,7 +739,7 @@ impl SentKeys {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PendingCleanup {
     None,
-    Deferred,
+    Deferred(Instant),
     Since(Instant),
 }
 
@@ -785,7 +785,7 @@ impl MemberCon {
     fn pending_cleanup_since(&self) -> Option<Instant> {
         match self.pending_cleanup {
             PendingCleanup::Since(t) => Some(t),
-            PendingCleanup::None | PendingCleanup::Deferred => None,
+            PendingCleanup::None | PendingCleanup::Deferred(_) => None,
         }
     }
 
@@ -793,12 +793,21 @@ impl MemberCon {
         if !self.has_possible_publish() {
             return;
         }
-        if pub_empty {
-            if !matches!(self.pending_cleanup, PendingCleanup::Since(_)) {
-                self.pending_cleanup = PendingCleanup::Since(now);
-            }
-        } else if matches!(self.pending_cleanup, PendingCleanup::None) {
-            self.pending_cleanup = PendingCleanup::Deferred;
+        let since = match self.pending_cleanup {
+            PendingCleanup::None => now,
+            PendingCleanup::Deferred(t) | PendingCleanup::Since(t) => t,
+        };
+        self.pending_cleanup = if pub_empty {
+            PendingCleanup::Since(since)
+        } else {
+            PendingCleanup::Deferred(since)
+        };
+    }
+
+    fn refresh_cleanup(&mut self, now: Instant) {
+        match &mut self.pending_cleanup {
+            PendingCleanup::None => (),
+            PendingCleanup::Deferred(t) | PendingCleanup::Since(t) => *t = now,
         }
     }
 

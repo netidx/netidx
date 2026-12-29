@@ -842,10 +842,10 @@ fn reap_idle_members_starts_cleanup_wait_when_deferred_member_becomes_empty() {
     );
     assert!(core.members[&c0].pending_clear);
     assert!(core.members[&c0].pending_cleanup_since().is_none());
-    assert_eq!(core.members[&c0].pending_cleanup, PendingCleanup::Deferred);
+    assert_eq!(core.members[&c0].pending_cleanup, PendingCleanup::Deferred(t0));
 
-    // k_live leaves c0 later while c0 is Idle: c0 must start its TTL cleanup wait
-    // instead of being forgotten immediately.
+    // k_live leaves c0 later while c0 is Idle: c0 keeps waiting from t0 (the failed
+    // removal / last contact) rather than restarting the TTL clock at t1.
     core.members.get_mut(&r0).unwrap().referred.clear();
     core.desired.remove(&k_live);
     core.groups.get_mut(&cg).unwrap().remove_published(&k_live);
@@ -853,35 +853,118 @@ fn reap_idle_members_starts_cleanup_wait_when_deferred_member_becomes_empty() {
     let t1 = t0 + Duration::from_secs(5);
     core.reap_idle_members(t1, &mut out);
     assert!(core.members.contains_key(&c0));
-    assert_eq!(core.members[&c0].pending_cleanup_since(), Some(t1));
+    assert_eq!(core.members[&c0].pending_cleanup_since(), Some(t0));
 
     let ttl = core.members[&c0].ttl();
-    core.reap_idle_members(t1 + ttl - Duration::from_secs(1), &mut out);
+    core.reap_idle_members(t0 + ttl - Duration::from_secs(1), &mut out);
     assert!(core.members.contains_key(&c0));
 
-    // Publishing again while waiting pauses the clock back to Deferred; leaving again
-    // starts a fresh TTL wait.
+    // Publishing again while waiting pauses the clock back to Deferred(t0); leaving
+    // again without contacting c0 resumes the same t0 clock instead of starting over.
     let cg2 = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
     core.desired.insert(k_live.clone(), DesiredMeta { group: cg2, hop_gen: 2 });
     core.groups
         .get_mut(&cg2)
         .unwrap()
         .insert_published(k_live.clone(), (3, ToWrite::Publish(k_live.path.clone())));
-    let t2 = t1 + Duration::from_secs(10);
+    let t2 = t0 + Duration::from_secs(10);
     core.reap_idle_members(t2, &mut out);
     assert!(core.members[&c0].pending_cleanup_since().is_none());
-    assert_eq!(core.members[&c0].pending_cleanup, PendingCleanup::Deferred);
+    assert_eq!(core.members[&c0].pending_cleanup, PendingCleanup::Deferred(t0));
 
     core.desired.remove(&k_live);
     core.groups.get_mut(&cg2).unwrap().remove_published(&k_live);
     let t3 = t2 + Duration::from_secs(5);
     core.reap_idle_members(t3, &mut out);
     assert!(core.members.contains_key(&c0));
-    assert_eq!(core.members[&c0].pending_cleanup_since(), Some(t3));
+    assert_eq!(core.members[&c0].pending_cleanup_since(), Some(t0));
 
-    // Once the server TTL elapses from t3, c0 is reaped.
-    core.reap_idle_members(t3 + ttl, &mut out);
+    // Once the server TTL elapses from t0, c0 is reaped.
+    core.reap_idle_members(t0 + ttl, &mut out);
     assert!(!core.members.contains_key(&c0));
+}
+
+#[test]
+fn deferred_cleanup_reaps_immediately_when_ttl_elapsed_before_empty_and_refreshes_on_contact()
+ {
+    let (r0, c0) = (addr(1), addr(2));
+    let t0 = Instant::now();
+    let k_old = PubKey { path: Path::from("/a/old"), kind: PubKind::Val };
+    let k_live = PubKey { path: Path::from("/a/live"), kind: PubKind::Val };
+
+    let setup = |k_old: &PubKey| {
+        let mut core =
+            Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        core.ensure_member(t0, r0, false, &mut out);
+        core.open_member(r0, &mut out);
+        connect_empty(&mut core, t0, r0, &mut out);
+        core.members.get_mut(&r0).unwrap().referred.insert(
+            Path::from("/a"),
+            MemberSet::from_slice(&[c0]),
+            Some(t0 + Duration::from_secs(300)),
+        );
+        let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+        core.desired.insert(k_live.clone(), DesiredMeta { group: cg, hop_gen: 1 });
+        core.groups
+            .get_mut(&cg)
+            .unwrap()
+            .insert_published(k_live.clone(), (1, ToWrite::Publish(k_live.path.clone())));
+        core.ensure_member(t0, c0, true, &mut out);
+        connect_empty(&mut core, t0, c0, &mut out);
+        core.members.get_mut(&c0).unwrap().sent_keys.insert(k_old.clone());
+
+        let mut clear_batch = TOWRITEPOOL.take();
+        clear_batch.push((2, ToWrite::Clear));
+        core.send_fire_and_forget(t0, c0, clear_batch, &mut out);
+        let con_c0 = core.members[&c0].state.active_con().unwrap();
+        core.step(
+            t0,
+            Input::Lost { con: con_c0, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        assert_eq!(core.members[&c0].pending_cleanup, PendingCleanup::Deferred(t0));
+        (core, cg, out)
+    };
+
+    // Case 1: c0 stays down past t0 + ttl before k_live leaves -> reaped immediately.
+    {
+        let (mut core, cg, mut out) = setup(&k_old);
+        let ttl = core.members[&c0].ttl();
+        core.members.get_mut(&r0).unwrap().referred.clear();
+        core.desired.remove(&k_live);
+        core.groups.get_mut(&cg).unwrap().remove_published(&k_live);
+        core.members.get_mut(&c0).unwrap().state = ConnState::Idle;
+        core.reap_idle_members(t0 + ttl, &mut out);
+        assert!(
+            !core.members.contains_key(&c0),
+            "down member whose deferred cleanup TTL already elapsed must be reaped immediately"
+        );
+    }
+
+    // Case 2: c0 reconnects (!ttl_expired) at t1 while Deferred(t0), then loses
+    // connection during republish at t2 -> Deferred clock refreshes to t2.
+    {
+        let (mut core, _cg, mut out) = setup(&k_old);
+        let t1 = t0 + Duration::from_secs(30);
+        core.members.get_mut(&c0).unwrap().state = ConnState::Idle;
+        core.open_member(c0, &mut out);
+        let con1 = core.members[&c0].state.active_con().unwrap();
+        core.step(
+            t1,
+            Input::Connected { con: con1, ttl: TTL, ttl_expired: false, mount: None },
+            &mut out,
+        );
+        assert_eq!(core.members[&c0].pending_cleanup, PendingCleanup::Deferred(t1));
+
+        let t2 = t1 + Duration::from_secs(10);
+        core.step(
+            t2,
+            Input::Lost { con: con1, reason: PublishError::ResolverUnreachable },
+            &mut out,
+        );
+        assert_eq!(core.members[&c0].pending_cleanup, PendingCleanup::Deferred(t2));
+    }
 }
 
 #[test]
@@ -1489,4 +1572,102 @@ fn handle_replies_take_back_does_not_reconcile_before_all_probe_members_reply() 
         core.desired[&ky].group, g_c,
         "reconcile_groups must not run on take-back reply before all probe members answer"
     );
+}
+
+#[test]
+fn apply_walk_for_key_move_releases_migrating_when_target_all_refused_or_failed() {
+    let (r0, c0, c1, c2) = (addr(1), addr(2), addr(3), addr(4));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/denied"), kind: PubKind::Val };
+    let msg = ToWrite::Publish(key.path.clone());
+
+    core.ensure_member(now, r0, false, &mut out);
+    {
+        let r = core.members.get_mut(&r0).unwrap();
+        r.unavailable = None;
+        r.degraded = false;
+        r.referred.insert(
+            Path::from("/a"),
+            MemberSet::from_slice(&[c0]),
+            Some(now + Duration::from_secs(60)),
+        );
+    }
+    let cur_target = Target::Cluster(MemberSet::from_slice(&[c0, c1, c2]));
+    let cur_gid = core.ensure_group(cur_target);
+    core.desired.insert(key.clone(), DesiredMeta { group: cur_gid, hop_gen: 0 });
+    core.groups.get_mut(&cur_gid).unwrap().insert_published(key.clone(), (1, msg));
+
+    for m in [c0, c1, c2] {
+        core.ensure_member(now, m, false, &mut out);
+        let con = core.members.get_mut(&m).unwrap();
+        con.unavailable = None;
+        con.degraded = false;
+    }
+    core.members.get_mut(&c0).unwrap().refused.insert(key.clone(), PublishError::Denied);
+    core.members.get_mut(&c2).unwrap().sent_keys.insert(key.clone());
+
+    // apply_walk_for_key shrinks [c0, c1, c2] -> [c0] (added is empty); move_desired_to_group
+    // puts c2 in migrating. Since c0 refused key, Move must release c2 immediately.
+    let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+    let (hop, stranded) =
+        core.apply_walk_for_key(now, &key, 1, Some(c1), true, &mut extra_unpubs);
+    assert!(hop.is_none());
+    assert!(!stranded);
+    assert!(
+        !core.migrating.contains_key(&key),
+        "apply_walk_for_key Move branch must release migrating when new target is all refused/failed"
+    );
+    assert!(!core.members[&c2].holding.contains_key(&key));
+    assert!(extra_unpubs.iter().any(|(a, k, _)| *a == c2 && k == &key));
+}
+
+#[test]
+fn reconcile_key_list_move_releases_migrating_when_target_all_refused_or_failed() {
+    let (r0, c0, c1) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/denied"), kind: PubKind::Val };
+    let msg = ToWrite::Publish(key.path.clone());
+
+    core.ensure_member(now, r0, false, &mut out);
+    {
+        let r = core.members.get_mut(&r0).unwrap();
+        r.unavailable = None;
+        r.degraded = false;
+        r.referred.insert(
+            Path::from("/a"),
+            MemberSet::from_slice(&[c0]),
+            Some(now + Duration::from_secs(60)),
+        );
+    }
+    let cur_target = Target::Cluster(MemberSet::from_slice(&[c0, c1]));
+    let cur_gid = core.ensure_group(cur_target);
+    core.desired.insert(key.clone(), DesiredMeta { group: cur_gid, hop_gen: 0 });
+    core.groups
+        .get_mut(&cur_gid)
+        .unwrap()
+        .insert_published(key.clone(), (1, msg.clone()));
+
+    for m in [c0, c1] {
+        core.ensure_member(now, m, false, &mut out);
+        let con = core.members.get_mut(&m).unwrap();
+        con.unavailable = None;
+        con.degraded = false;
+    }
+    core.members.get_mut(&c0).unwrap().refused.insert(key.clone(), PublishError::Denied);
+    core.members.get_mut(&c1).unwrap().sent_keys.insert(key.clone());
+
+    // reconcile_key_list shrinks [c0, c1] -> [c0] (to_send is empty); move_desired_to_group
+    // puts c1 in migrating. Since c0 refused key, Move must release c1 immediately.
+    let mut keys: LPooled<Vec<(GroupId, PubKey, u64, ToWrite)>> = LPooled::take();
+    keys.push((cur_gid, key.clone(), 1, msg));
+    core.reconcile_key_list(now, keys, &mut out);
+    assert!(
+        !core.migrating.contains_key(&key),
+        "reconcile_key_list Move branch must release migrating when new target is all refused/failed"
+    );
+    assert!(!core.members[&c1].holding.contains_key(&key));
 }

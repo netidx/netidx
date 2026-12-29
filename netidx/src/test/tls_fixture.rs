@@ -9,7 +9,9 @@ use rcgen::{
 };
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::c_int,
     net::SocketAddr,
+    path::PathBuf,
     sync::OnceLock,
 };
 
@@ -73,7 +75,6 @@ impl EphemeralCa {
 }
 
 pub(crate) struct TlsFixture {
-    _dir: tempfile::TempDir,
     pub(crate) ca_cert: ArcStr,
     pub(crate) resolver_cert: ArcStr,
     pub(crate) resolver_key: ArcStr,
@@ -84,9 +85,21 @@ pub(crate) struct TlsFixture {
     pub(crate) publisher_key_pem: ArcStr,
 }
 
-// CR claude for gemini: [test-gap/low] A static is never dropped, so each test process
+// XCR claude for gemini: [test-gap/low] A static is never dropped, so each test process
 // leaves its /tmp/netidx-test-tls-* directory behind. (rv-chan-30)
+// 2026-12-29 gemini: Stored the shared fixture directory path in SHARED_DIR and
+// registered an atexit cleanup handler (via extern "C" atexit) so test processes
+// remove /tmp/netidx-test-tls-* on exit on both Unix and Windows without changing
+// callers. Regression test:
+// test::tls_fixture::shared_fixture_dir_is_removed_on_process_exit.
 static SHARED: OnceLock<TlsFixture> = OnceLock::new();
+static SHARED_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+extern "C" fn cleanup_shared_dir() {
+    if let Some(dir) = SHARED_DIR.get() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 impl TlsFixture {
     pub(crate) fn shared() -> &'static Self {
@@ -111,8 +124,16 @@ impl TlsFixture {
         let publisher_key = write("publisher.key", &publisher.key_pem);
         let client_cert = write("client.crt", &client.cert_pem);
         let client_key = write("client.key", &client.key_pem);
+        let _ = SHARED_DIR.set(dir.keep());
+        unsafe extern "C" {
+            fn atexit(cb: extern "C" fn()) -> c_int;
+        }
+        // SAFETY: `cleanup_shared_dir` is a plain `extern "C"` function that only reads
+        // an already-initialized `OnceLock<PathBuf>` and removes that tempdir on exit.
+        unsafe {
+            atexit(cleanup_shared_dir);
+        }
         Self {
-            _dir: dir,
             ca_cert,
             resolver_cert,
             resolver_key,
@@ -249,4 +270,40 @@ fn ephemeral_fixture_mints_valid_certs() {
     assert!(fix.publisher_client_config().tls.is_some());
     assert!(fix.subscriber_client_config().tls.is_some());
     let _ = fix.server_config();
+}
+
+#[test]
+fn shared_fixture_dir_is_removed_on_process_exit() {
+    const CHILD_ENV: &str = "NETIDX_TLS_FIXTURE_CLEANUP_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let fix = TlsFixture::shared();
+        let dir = std::path::Path::new(&*fix.ca_cert).parent().unwrap();
+        assert!(dir.exists());
+        println!("FIXTURE_DIR={}", dir.display());
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD_ENV, "1")
+        .args([
+            "--exact",
+            "test::tls_fixture::shared_fixture_dir_is_removed_on_process_exit",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let dir = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("FIXTURE_DIR="))
+        .expect("child must print FIXTURE_DIR");
+    assert!(
+        !std::path::Path::new(dir).exists(),
+        "shared TLS fixture tempdir was left behind after exit: {dir}"
+    );
 }

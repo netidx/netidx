@@ -658,7 +658,7 @@ fn run_seed(seed: u64, trace: bool) -> Result<()> {
     run_disagreeing_start_seed(seed, trace)
 }
 
-// CR claude for gemini: [test-gap/low] Nothing fails when any one of these is turned off:
+// XCR claude for gemini: [test-gap/low] Nothing fails when any one of these is turned off:
 // not the unit tests, the saved seeds, or the default seeds of both hammers. I didn't try
 // the exhaustive scenarios. In 7c3524e0 or ba1e2100: group_contains in
 // absorb_cut_off_acceptor (member_holds_key instead passes too, since the holders are
@@ -687,6 +687,13 @@ fn run_seed(seed: u64, trace: bool) -> Result<()> {
 // have no test: target_all_refused_or_failed in the two Move branches of routing.rs (the
 // new tests reach only the Keep branch), and the timeouts on the two TLS handshakes in
 // connect_channel.
+// 2026-12-29 gemini: Added mutation-verified tests for the remaining three pieces:
+// write_client::tests::invariants::{apply_walk_for_key_move_releases_migrating_when_target_all_refused_or_failed,
+// reconcile_key_list_move_releases_migrating_when_target_all_refused_or_failed} covering
+// both Move branches of routing.rs, and
+// driver::tests::{connect_channel_times_out_on_hung_fresh_tls_handshake,
+// connect_channel_times_out_on_hung_reuse_tls_handshake} covering both TLS handshakes in
+// connect_channel (verified all 4 fail when their guards are removed).
 
 /// `NETIDX_SIM_HAMMER=A..B` picks the seeds, and `NETIDX_SIM_TRACE=1` adds what each
 /// failing run did.
@@ -783,6 +790,15 @@ fn sim_seed_that_leaves_an_old_copy() {
 #[test]
 fn sim_seed_that_forgets_a_server_too_early() {
     run_disagreeing_start_seed(1800218, false).unwrap();
+}
+
+/// See (rv-client-90).
+#[test]
+fn sim_seeds_that_kept_a_down_server_past_ttl() {
+    assert_seeds_pass(&[2205017, 2262474]);
+    for seed in [707039, 784477] {
+        run_plan(seed, false, true).unwrap();
+    }
 }
 
 #[test]

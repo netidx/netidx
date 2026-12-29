@@ -1,6 +1,6 @@
 # Unreleased
 
-<!-- CR claude for gemini: [doc-drift/medium] None of the fixes in c91ca377..acffb852
+<!-- XCR claude for gemini: [doc-drift/medium] None of the fixes in c91ca377..acffb852
      are here, and some of them change what programs see: each path of a value now has
      its own subscription, so a channel on two aliases gets every update twice; Tls
      {identity} takes the name in the config, matched exactly, and the longest match
@@ -9,6 +9,109 @@
      does nothing; values print bidi and zero width characters escaped; NotApplied has
      a new public field; and Publisher::downgrade and PublisherWeak are new.
      (rv-changelog-01) -->
+<!-- 2026-12-29 gemini: Documented all user-visible fixes and behavioral/API changes
+from c91ca377..acffb852 (and this round) under # Unreleased in CHANGELOG.md, including
+per-path alias subscriptions, exact config-key Tls {identity} and longest-suffix
+matching, load_default_or_local_only error propagation, list("/")/table("/") root
+fixes, post-shutdown publishing no-op, bidi/zero-width value escaping,
+NotApplied::parent_changed, and Publisher::downgrade/PublisherWeak. -->
+
+- Fixed: each subscribed path of a published value now has its own subscription
+  instead of sharing one per value. **If you register one update channel on two
+  aliases of the same value, it now receives each update twice (once per
+  subscribed path).** Unsubscribing one alias no longer stops updates on the
+  other, and the publisher now checks permissions against the subscribed alias
+  path itself.
+
+- Fixed: publishing after `Publisher::shutdown` now does nothing instead of
+  queuing publishes or hanging `flushed()`, and dropping the last `Publisher` no
+  longer panics during shutdown. `Publisher::downgrade` and `PublisherWeak` are
+  new, so callbacks such as extended authorization can hold a weak reference
+  without keeping the publisher alive.
+  - Unpublishing a default publisher no longer unpublishes paths still covered by
+    another default publisher.
+  - Writes from an unsubscribed client are refused, a full or closed write
+    channel no longer stalls other clients or leaks state, `wait_client` and
+    `wait_any_client` wake reliably, and TLS/Kerberos publisher connections
+    enforce ownership checks and handshake/write timeouts.
+
+- Fixed: durable subscriptions to healthy clusters no longer stall behind one
+  unreachable child cluster; resolves now stream per cluster so healthy clusters
+  connect immediately.
+  - Subscribing to the same path twice in one batch, or dropping a `Val` or
+    `Dval` while a resolve or connect is in flight, no longer drops updates,
+    leaves stale pending entries, or breaks the remaining subscriber.
+  - One blocked update channel no longer stops reads for other subscriptions on
+    the same connection, closed channels are pruned, durable subscriptions back
+    off when a publisher drops or refuses them, and dropping a `Subscriber` no
+    longer leaks its background task via a strong reference cycle.
+
+- Fixed: `list("/")` and `table("/")` now return names and columns at the root
+  that they previously left out.
+  - `list_matching` and default/child referral lookups no longer miss the last
+    child before a path, drop a path from its level on unpublish, miss globs
+    whose base sits under an earlier glob's base, or reset a path's change number
+    when a path is unpublished and republished.
+  - `Server::reload` now reports a changed parent referral path via the new
+    public field `NotApplied::parent_changed` (also checked by
+    `NotApplied::is_empty`), and sharded stores apply reloads atomically across
+    shards.
+  - Resolver server connection handling now prunes closed connections, releases
+    connection slots if a task panics, wakes promptly on stop when at
+    `max_connections`, backs off on out-of-file-descriptor accept errors, and
+    enforces progress timeouts on slow replies.
+
+- Fixed: expired referrals are no longer returned by `list`, `list_matching`, or
+  `table`, and `list_matching` no longer misses moved members or returns
+  duplicate paths when configs reorder or disagree on a cluster's members.
+
+- Fixed: `ResolverWrite` now times out hung TLS handshakes and silent resolvers
+  while continuing to extend timeouts as long as bytes are moving on a slow link,
+  allows up to `max(15s, writer_ttl / 2)` for a busy resolver to answer once a
+  chunk finishes writing, keeps session secrets on republish timeout so
+  reconnecting reuses the session instead of clearing published paths, and tracks
+  cleanup expiry from the failed removal or last server contact rather than from
+  when the last path leaves.
+
+- Fixed: **`DesiredAuth::Tls { identity }` now takes the identity name as written
+  in the config** (for example `"example.com"`, rather than the internal reversed
+  form), matched exactly. When choosing an identity for a peer name, the closest
+  (longest matching suffix) identity now wins instead of the shortest, and the
+  default identity is loaded directly.
+  - Private key loading evicts a stale cached password on decryption failure so
+    renewed keys with a new TPM-sealed password load without a restart, falls
+    through to `askpass` when there is no system keychain, checks `askpass`'s
+    exit status, and saves an `askpass` password only after it decrypts the key.
+    `tls::load_key_password` no longer reads or writes the in-process password
+    cache or saves unverified `askpass` passwords.
+  - CRL watching records file modification times before building the acceptor so
+    a CRL written during startup is not missed.
+
+- Fixed: **`Config::load_default_or_local_only` now returns an error when a
+  default config file exists but is broken**, instead of silently falling back
+  to a local-only resolver.
+  - Config watching follows symlink replacements, keeps the startup config as its
+    baseline, and retries once per broken file update.
+  - `Config::local_only` no longer panics when called from inside a tokio runtime
+    and no longer double-closes the socket handle on Windows.
+  - External id-map commands refuse usernames starting with `-`, and Windows
+    local group lookups pass the full `DOMAIN\user` name to
+    `NetUserGetLocalGroups`.
+
+- Fixed: dropping a `Channel` now bounds background draining to 60 seconds
+  instead of lingering forever on a stalled peer, aborted connections close
+  immediately, and a failed `Pack::encode` no longer leaves partial bytes in the
+  send buffer.
+
+- Value strings now print Unicode bidi controls, zero-width characters, and
+  line/paragraph separators as `\u{hex}` escapes (in addition to `Cc` control
+  characters).
+
+- `netidx-core` adds `Path::ancestors`, `Path::find_ancestor`, and
+  `Path::find_ancestor_mut`. Fixed `netidx-container` refusing paths under a root
+  when another root sorted between them (such as `/db` and `/db-old`) or treating
+  `/foobar` as under `/foo`, and fixed `netidx-archive` creating duplicate change
+  trackers for nested glob bases.
 
 - Fixed: one client could stop a resolver server.
   - On a server with authentication, one request for a path with a name that

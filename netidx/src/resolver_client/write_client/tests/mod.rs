@@ -1446,7 +1446,7 @@ async fn paths_that_move_during_a_republish_are_still_sent() {
     });
     let republish = tokio::spawn(async move {
         let mut con = Channel::new::<ClientCtx, TcpStream>(None, client.unwrap());
-        run_republish(&mut con, r1, &prefix, &entries).await.is_ok()
+        run_republish(&mut con, r1, &prefix, &entries, 120).await.is_ok()
     });
     move_to(&mut core, &[r1, b]);
     assert!(republish.await.unwrap());

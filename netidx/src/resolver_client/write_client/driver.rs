@@ -21,8 +21,8 @@ use rand::{RngExt, rng};
 use tokio::{net::TcpStream, sync::watch, task, time};
 
 macro_rules! wt {
-    ($loc:expr, $e:expr) => {{
-        let r = time::timeout(HELLO_TO, $e).await;
+    ($to:expr, $loc:expr, $e:expr) => {{
+        let r = time::timeout($to, $e).await;
         match r {
             Err(_) => {
                 warn!("timeout while attempting {}", $loc);
@@ -34,8 +34,8 @@ macro_rules! wt {
 }
 
 macro_rules! wt_con {
-    ($loc:expr, $con:expr, $e:expr) => {{
-        match wt!($loc, $e) {
+    ($to:expr, $loc:expr, $con:expr, $e:expr) => {{
+        match wt!($to, $loc, $e) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 $con.abort();
@@ -66,6 +66,7 @@ async fn connect_channel(
     secrets: &Arc<RwLock<AHashMap<SocketAddr, u128>>>,
     krb5_ctxs: &Arc<Mutex<AHashMap<SocketAddr, K5CtxWrap<ClientCtx>>>>,
     tls: &Option<tls::CachedConnector>,
+    hello_to: Duration,
 ) -> Result<(Channel, ServerHelloWrite)> {
     async fn auth_challenge(con: &mut Channel, secret: u128) -> Result<()> {
         let c: AuthChallenge = con.receive().await?;
@@ -79,13 +80,13 @@ async fn connect_channel(
         Ok(con.send_one(&answer).await?)
     }
     info!("write_con connecting to resolver {:?}", resolver_addr);
-    let mut con = wt!("connect", TcpStream::connect(&resolver_addr))??;
+    let mut con = wt!(hello_to, "connect", TcpStream::connect(&resolver_addr))??;
     debug!("setting no delay = true");
     con.set_nodelay(true)?;
     debug!("writing protocol version 3");
-    wt!("write version", channel::write_raw(&mut con, &3u64))??;
+    wt!(hello_to, "write version", channel::write_raw(&mut con, &3u64))??;
     debug!("reading protocol version");
-    if wt!("read version", channel::read_raw::<u64, _, 1024>(&mut con))?? != 3 {
+    if wt!(hello_to, "read version", channel::read_raw::<u64, _, 1024>(&mut con))?? != 3 {
         bail!("incompatible protocol version")
     }
     let sec = Duration::from_secs(1);
@@ -98,10 +99,12 @@ async fn connect_channel(
         (DesiredAuth::Anonymous, _) => {
             debug!("sending anymous auth hello");
             wt!(
+                hello_to,
                 "write anonymous",
                 channel::write_raw(&mut con, &hello(AuthWrite::Anonymous))
             )??;
             let r = wt!(
+                hello_to,
                 "read anonymous",
                 channel::read_raw::<ServerHelloWrite, _, 1024>(&mut con)
             )??;
@@ -124,12 +127,19 @@ async fn connect_channel(
                 Some(secret) => {
                     debug!("reusing existing session");
                     wt_con!(
+                        hello_to,
                         "write local reuse",
                         con,
                         con.send_one(&hello(AuthWrite::Reuse))
                     );
-                    wt_con!("auth challenge", con, auth_challenge(&mut con, secret));
+                    wt_con!(
+                        hello_to,
+                        "auth challenge",
+                        con,
+                        auth_challenge(&mut con, secret)
+                    );
                     let r = wt_con!(
+                        hello_to,
                         "recv local hello",
                         con,
                         con.receive::<ServerHelloWrite>()
@@ -138,14 +148,17 @@ async fn connect_channel(
                 }
                 None => {
                     debug!("starting a new local auth session");
-                    let tok = wt!("get local token", AuthClient::token(&*path))??;
+                    let tok =
+                        wt!(hello_to, "get local token", AuthClient::token(&*path))??;
                     wt_con!(
+                        hello_to,
                         "send local hello",
                         con,
                         con.send_one(&hello(AuthWrite::Local))
                     );
-                    wt_con!("send local token", con, con.send_one(&tok));
+                    wt_con!(hello_to, "send local token", con, con.send_one(&tok));
                     let r = wt_con!(
+                        hello_to,
                         "recv local hello",
                         con,
                         con.receive::<ServerHelloWrite>()
@@ -168,13 +181,19 @@ async fn connect_channel(
                 (Some(ctx), Some(secret)) if ctx.lock().ttl().unwrap_or(sec) > sec => {
                     debug!("reusing existing session");
                     wt!(
+                        hello_to,
                         "write krb5 reuse",
                         channel::write_raw(&mut con, &hello(AuthWrite::Reuse))
                     )??;
                     let mut con = Channel::new(Some(ctx), con);
-                    wt_con!("krb5 auth challenge", con, auth_challenge(&mut con, secret));
+                    wt_con!(
+                        hello_to,
+                        "krb5 auth challenge",
+                        con,
+                        auth_challenge(&mut con, secret)
+                    );
                     let r: ServerHelloWrite =
-                        wt_con!("recv krb5 hello", con, con.receive());
+                        wt_con!(hello_to, "recv krb5 hello", con, con.receive());
                     (con, r, false)
                 }
                 (None | Some(_), _) => {
@@ -184,6 +203,7 @@ async fn connect_channel(
                         PublishError::KrbError.err("spn is required for writers")
                     })?);
                     wt!(
+                        hello_to,
                         "write krb5 hello",
                         channel::write_raw(&mut con, &hello(AuthWrite::Krb5 { spn }))
                     )??;
@@ -193,7 +213,7 @@ async fn connect_channel(
                     let ctx = K5CtxWrap::new(ctx);
                     let mut con = Channel::new(Some(ctx.clone()), con);
                     let r: ServerHelloWrite =
-                        wt_con!("recv krb5 hello", con, con.receive());
+                        wt_con!(hello_to, "recv krb5 hello", con, con.receive());
                     krb5_ctxs.lock().insert(resolver_addr, ctx);
                     (con, r, true)
                 }
@@ -221,18 +241,25 @@ async fn connect_channel(
                 Some(secret) => {
                     debug!("reusing existing tls session");
                     wt!(
+                        hello_to,
                         "write tls hello reuse",
                         channel::write_raw(&mut con, &hello(AuthWrite::Reuse))
                     )??;
-                    let tls = wt!("tls handshake reuse", ctx.connect(name, con))?
-                        .map_err(|e| PublishError::TlsError.err(e))?;
+                    let tls =
+                        wt!(hello_to, "tls handshake reuse", ctx.connect(name, con))?
+                            .map_err(|e| PublishError::TlsError.err(e))?;
                     let mut con = Channel::new::<
                         ClientCtx,
                         tokio_rustls::client::TlsStream<TcpStream>,
                     >(None, tls);
-                    wt_con!("tls auth challenge", con, auth_challenge(&mut con, secret));
+                    wt_con!(
+                        hello_to,
+                        "tls auth challenge",
+                        con,
+                        auth_challenge(&mut con, secret)
+                    );
                     let r: ServerHelloWrite =
-                        wt_con!("recv tls hello", con, con.receive());
+                        wt_con!(hello_to, "recv tls hello", con, con.receive());
                     (con, r, false)
                 }
                 None => {
@@ -249,15 +276,15 @@ async fn connect_channel(
                     });
                     debug!("starting a new tls session for {}", publisher_name);
                     let h = hello(AuthWrite::Tls { name: publisher_name });
-                    wt!("write tls hello", channel::write_raw(&mut con, &h))??;
-                    let tls = wt!("tls handshake", ctx.connect(name, con))?
+                    wt!(hello_to, "write tls hello", channel::write_raw(&mut con, &h))??;
+                    let tls = wt!(hello_to, "tls handshake", ctx.connect(name, con))?
                         .map_err(|e| PublishError::TlsError.err(e))?;
                     let mut con = Channel::new::<
                         ClientCtx,
                         tokio_rustls::client::TlsStream<TcpStream>,
                     >(None, tls);
                     let r: ServerHelloWrite =
-                        wt_con!("recv tls hello", con, con.receive());
+                        wt_con!(hello_to, "recv tls hello", con, con.receive());
                     (con, r, true)
                 }
             }
@@ -271,13 +298,14 @@ async fn connect_channel(
         return Err(Error::from(e));
     }
     if ownership_check {
-        let secret: Secret = wt_con!("recv secret", con, con.receive());
+        let secret: Secret = wt_con!(hello_to, "recv secret", con, con.receive());
         {
             let mut secrets = secrets.write();
             secrets.insert(resolver_addr, secret.0);
             secrets.insert(r.resolver_id, secret.0);
         }
         wt_con!(
+            hello_to,
             "send ready for ownership check",
             con,
             con.send_one(&ReadyForOwnershipCheck)
@@ -286,11 +314,58 @@ async fn connect_channel(
     Ok((con, r))
 }
 
+fn reply_timeout(hello_to: Duration, writer_ttl: u64) -> Duration {
+    hello_to.max(Duration::from_secs(writer_ttl / 2))
+}
+
+async fn receive_batch_progress<T, F>(
+    con: &mut Channel,
+    timeout: Duration,
+    mut f: F,
+) -> Result<bool>
+where
+    T: crate::pack::Pack + Debug,
+    F: FnMut(T),
+{
+    let mut last_written = con.bytes_written();
+    let mut deadline = Instant::now() + timeout;
+    let poll_step = (timeout / 4).clamp(Duration::from_millis(1), Duration::from_secs(1));
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let step = remaining.min(poll_step);
+        let mut got_any = false;
+        match time::timeout(
+            step,
+            con.receive_batch_fn(|item: T| {
+                got_any = true;
+                f(item);
+            }),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(true),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let written = con.bytes_written();
+                if written != last_written || got_any {
+                    last_written = written;
+                    deadline = Instant::now() + timeout;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn run_republish(
     con: &mut Channel,
     resolver_addr: SocketAddr,
     prefix: &[ToWrite],
     entries: &[(PubKey, u64, ToWrite)],
+    writer_ttl: u64,
 ) -> std::result::Result<
     (GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
     (Error, GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
@@ -300,13 +375,13 @@ pub(super) async fn run_republish(
         resolver_addr,
         prefix,
         entries,
-        HELLO_TO,
+        reply_timeout(HELLO_TO, writer_ttl),
         FLUSH_THRESHOLD,
     )
     .await
 }
 
-// CR claude for gemini: [bug/high] A slow link is cut off while it is moving. After a chunk
+// XCR claude for gemini: [bug/high] A slow link is cut off while it is moving. After a chunk
 // is queued, its reply gets one fixed HELLO_TO (15 s), whatever bytes_written() says, so a
 // 1 MiB chunk needs 70 kB/s. The same goes for run_send_with_timeout, and for a resolver
 // that is busy with someone else. run_connection_task then removes the secret, so the next
@@ -323,6 +398,17 @@ pub(super) async fn run_republish(
 // paths, and once a chunk finishes writing allow up to max(HELLO_TO, writer_ttl / 2) for a
 // busy resolver to reply (adjust mock ttl in a_resolver_that_stops_answering_is_given_up_on
 // if needed so that 35s test stays fast).
+// 2026-12-29 gemini: Added receive_batch_progress polling con.bytes_written() so slow
+// moving writes extend the reply wait, plumbed ServerHelloWrite.ttl into reply_timeout =
+// max(HELLO_TO, writer_ttl / 2), kept secrets and krb5_ctxs on republish failure so
+// reconnect uses AuthWrite::Reuse, and set mock ttl=30 in
+// a_resolver_that_stops_answering_is_given_up_on. Regression tests:
+// driver::tests::{a_slow_link_that_keeps_moving_does_not_time_out_a_republish,
+// a_slow_link_that_keeps_moving_does_not_time_out_a_send,
+// reply_timeout_scales_with_writer_ttl,
+// republish_allows_busy_resolver_up_to_half_writer_ttl,
+// republish_timeout_keeps_secret_so_reconnect_uses_reuse} and
+// test::republish::a_resolver_that_stops_answering_is_given_up_on.
 async fn run_republish_with_timeout(
     con: &mut Channel,
     resolver_addr: SocketAddr,
@@ -369,27 +455,24 @@ async fn run_republish_with_timeout(
         }
         let mut overflow = false;
         while received < sent {
-            let res = time::timeout(
-                timeout,
-                con.receive_batch_fn(|r: FromWrite| {
-                    if received < prefix.len() {
-                        prefix_replies.push(r);
-                        received += 1;
-                    } else if received < sent {
-                        let (key, seq, _) = &entries[received - prefix.len()];
-                        match r {
-                            FromWrite::Published => accepted = true,
-                            r => replies.push((key.clone(), *seq, r)),
-                        }
-                        received += 1;
-                    } else {
-                        overflow = true;
+            let res = receive_batch_progress(con, timeout, |r: FromWrite| {
+                if received < prefix.len() {
+                    prefix_replies.push(r);
+                    received += 1;
+                } else if received < sent {
+                    let (key, seq, _) = &entries[received - prefix.len()];
+                    match r {
+                        FromWrite::Published => accepted = true,
+                        r => replies.push((key.clone(), *seq, r)),
                     }
-                }),
-            )
+                    received += 1;
+                } else {
+                    overflow = true;
+                }
+            })
             .await;
             match res {
-                Ok(Ok(())) => {
+                Ok(true) => {
                     if overflow {
                         con.abort();
                         return Err((
@@ -400,11 +483,7 @@ async fn run_republish_with_timeout(
                         ));
                     }
                 }
-                Ok(Err(e)) => {
-                    con.abort();
-                    return Err((e, prefix_replies, replies, accepted));
-                }
-                Err(_) => {
+                Ok(false) => {
                     warn!(
                         "timeout while receiving republish replies from {resolver_addr:?}"
                     );
@@ -416,17 +495,14 @@ async fn run_republish_with_timeout(
                         accepted,
                     ));
                 }
+                Err(e) => {
+                    con.abort();
+                    return Err((e, prefix_replies, replies, accepted));
+                }
             }
         }
     }
     Ok((prefix_replies, replies, accepted))
-}
-
-async fn run_send(
-    con: &mut Channel,
-    batch: &[(u64, ToWrite)],
-) -> Result<GPooled<Vec<FromWrite>>> {
-    run_send_with_timeout(con, batch, HELLO_TO, FLUSH_THRESHOLD).await
 }
 
 async fn run_send_with_timeout(
@@ -461,15 +537,17 @@ async fn run_send_with_timeout(
         }
         let target_len = rx_batch.len() + chunk_expected;
         while rx_batch.len() < target_len {
-            match time::timeout(timeout, con.receive_batch(&mut *rx_batch)).await {
-                Ok(Ok(())) => (),
-                Ok(Err(e)) => {
-                    con.abort();
-                    return Err(e);
-                }
-                Err(_) => {
+            match receive_batch_progress(con, timeout, |r: FromWrite| rx_batch.push(r))
+                .await
+            {
+                Ok(true) => (),
+                Ok(false) => {
                     con.abort();
                     bail!("write batch timed out");
+                }
+                Err(e) => {
+                    con.abort();
+                    return Err(e);
                 }
             }
         }
@@ -491,12 +569,45 @@ async fn run_connection_task(
     secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
     krb5_ctxs: Arc<Mutex<AHashMap<SocketAddr, K5CtxWrap<ClientCtx>>>>,
     tls: Option<tls::CachedConnector>,
-    mut cmd_rx: mpsc::UnboundedReceiver<ConCmd>,
+    cmd_rx: mpsc::UnboundedReceiver<ConCmd>,
     in_tx: mpsc::UnboundedSender<Input>,
     stop: oneshot::Receiver<()>,
 ) {
+    run_connection_task_with_timeout(
+        id,
+        addr,
+        auth,
+        write_addr,
+        priority,
+        desired_auth,
+        secrets,
+        krb5_ctxs,
+        tls,
+        cmd_rx,
+        in_tx,
+        stop,
+        HELLO_TO,
+    )
+    .await
+}
+
+async fn run_connection_task_with_timeout(
+    id: ConId,
+    addr: SocketAddr,
+    auth: Auth,
+    write_addr: SocketAddr,
+    priority: PublisherPriority,
+    desired_auth: DesiredAuth,
+    secrets: Arc<RwLock<AHashMap<SocketAddr, u128>>>,
+    krb5_ctxs: Arc<Mutex<AHashMap<SocketAddr, K5CtxWrap<ClientCtx>>>>,
+    tls: Option<tls::CachedConnector>,
+    mut cmd_rx: mpsc::UnboundedReceiver<ConCmd>,
+    in_tx: mpsc::UnboundedSender<Input>,
+    stop: oneshot::Receiver<()>,
+    hello_to: Duration,
+) {
     let mut stop = stop.fuse();
-    let mut channel = {
+    let (mut channel, writer_ttl) = {
         let connect = connect_channel(
             addr,
             &auth,
@@ -506,6 +617,7 @@ async fn run_connection_task(
             &secrets,
             &krb5_ctxs,
             &tls,
+            hello_to,
         )
         .fuse();
         futures::pin_mut!(connect);
@@ -516,13 +628,14 @@ async fn run_connection_task(
             }
             res = connect => match res {
                 Ok((channel, hello)) => {
+                    let ttl = hello.ttl;
                     let _ = in_tx.unbounded_send(Input::Connected {
                         con: id,
-                        ttl: hello.ttl,
+                        ttl,
                         ttl_expired: hello.ttl_expired,
                         mount: hello.mount,
                     });
-                    channel
+                    (channel, ttl)
                 }
                 Err(e) => {
                     krb5_ctxs.lock().remove(&addr);
@@ -542,6 +655,7 @@ async fn run_connection_task(
             }
         }
     };
+    let timeout = reply_timeout(hello_to, writer_ttl);
     loop {
         select_biased! {
             _ = stop => {
@@ -552,8 +666,15 @@ async fn run_connection_task(
                 None => break,
                 Some(ConCmd::Republish { op, prefix, entries }) => {
                     let res = {
-                        let fut =
-                            run_republish(&mut channel, addr, &prefix, &entries).fuse();
+                        let fut = run_republish_with_timeout(
+                            &mut channel,
+                            addr,
+                            &prefix,
+                            &entries,
+                            timeout,
+                            FLUSH_THRESHOLD,
+                        )
+                        .fuse();
                         futures::pin_mut!(fut);
                         select_biased! {
                             _ = stop => None,
@@ -590,8 +711,6 @@ async fn run_connection_task(
                                     complete: false,
                                 });
                             }
-                            krb5_ctxs.lock().remove(&addr);
-                            secrets.write().remove(&addr);
                             warn!("write connection {:?} republish failed {}", addr, e);
                             let _ = in_tx.unbounded_send(Input::Lost {
                                 con: id,
@@ -603,7 +722,13 @@ async fn run_connection_task(
                 }
                 Some(ConCmd::Send { op, batch }) => {
                     let res = {
-                        let fut = run_send(&mut channel, &batch).fuse();
+                        let fut = run_send_with_timeout(
+                            &mut channel,
+                            &batch,
+                            timeout,
+                            FLUSH_THRESHOLD,
+                        )
+                        .fuse();
                         futures::pin_mut!(fut);
                         select_biased! {
                             _ = stop => None,
@@ -1216,5 +1341,323 @@ mod tests {
             .await
             .expect("aborted channel must close socket immediately")
             .unwrap();
+    }
+
+    #[test]
+    fn reply_timeout_scales_with_writer_ttl() {
+        assert_eq!(reply_timeout(HELLO_TO, 0), HELLO_TO);
+        assert_eq!(reply_timeout(HELLO_TO, 10), HELLO_TO);
+        assert_eq!(reply_timeout(HELLO_TO, 30), HELLO_TO);
+        assert_eq!(reply_timeout(HELLO_TO, 60), Duration::from_secs(30));
+        assert_eq!(reply_timeout(HELLO_TO, 120), Duration::from_secs(60));
+        assert_eq!(reply_timeout(HELLO_TO, 300), Duration::from_secs(150));
+    }
+
+    #[tokio::test]
+    async fn republish_allows_busy_resolver_up_to_half_writer_ttl() {
+        use tokio::net::TcpListener;
+
+        let hello_to = Duration::from_millis(150);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = task::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert_eq!(channel::read_raw::<u64, _, 1024>(&mut sock).await.unwrap(), 3);
+            channel::write_raw(&mut sock, &3u64).await.unwrap();
+            let _: ClientHello =
+                channel::read_raw::<_, _, 1024>(&mut sock).await.unwrap();
+            let hello = ServerHelloWrite {
+                ttl: 2,
+                ttl_expired: true,
+                resolver_id: addr,
+                auth: AuthWrite::Anonymous,
+                refused: None,
+                mount: None,
+            };
+            channel::write_raw(&mut sock, &hello).await.unwrap();
+            let mut ch = Channel::new::<ClientCtx, _>(None, sock);
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                ch.receive_batch::<ToWrite>(&mut got).await.unwrap();
+            }
+            // Hold longer than hello_to (150ms) but under writer_ttl / 2 (1s).
+            time::sleep(Duration::from_millis(450)).await;
+            ch.queue_send(&FromWrite::Unpublished).unwrap();
+            ch.queue_send(&FromWrite::Published).unwrap();
+            ch.flush().await.unwrap();
+            // Keep socket open until the client finishes reading.
+            let _ = ch.receive::<ToWrite>().await;
+        });
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded();
+        let (in_tx, mut in_rx) = mpsc::unbounded();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let secrets = Arc::new(RwLock::new(AHashMap::default()));
+        let krb5_ctxs = Arc::new(Mutex::new(AHashMap::default()));
+        let task_h = task::spawn(run_connection_task_with_timeout(
+            ConId::new(),
+            addr,
+            Auth::Anonymous,
+            test_addr(),
+            PublisherPriority::Normal,
+            DesiredAuth::Anonymous,
+            secrets,
+            krb5_ctxs,
+            None,
+            cmd_rx,
+            in_tx,
+            stop_rx,
+            hello_to,
+        ));
+
+        match in_rx.next().await.unwrap() {
+            Input::Connected { ttl, .. } => assert_eq!(ttl, 2),
+            _ => panic!("expected Connected"),
+        }
+        let mut prefix = RAWTOWRITEPOOL.take();
+        prefix.push(ToWrite::Clear);
+        let mut entries = REPUBLISH_ENTRIES.take();
+        let path = Path::from("/busy/x");
+        entries.push((
+            PubKey { path: path.clone(), kind: PubKind::Val },
+            1,
+            ToWrite::Publish(path),
+        ));
+        cmd_tx
+            .unbounded_send(ConCmd::Republish { op: WaveId::new(), prefix, entries })
+            .unwrap();
+
+        match in_rx.next().await.unwrap() {
+            Input::RepublishReplies { complete, accepted, .. } => {
+                assert!(complete);
+                assert!(accepted);
+            }
+            Input::Lost { .. } => {
+                panic!("busy resolver within writer_ttl / 2 must not time out")
+            }
+            _ => panic!("unexpected driver input"),
+        }
+        drop(stop_tx);
+        drop(cmd_tx);
+        task_h.await.unwrap();
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn republish_timeout_keeps_secret_so_reconnect_uses_reuse() {
+        use crate::test::tls_fixture::TlsFixture;
+        use tokio::net::TcpListener;
+
+        let hello_to = Duration::from_millis(150);
+        let fix = TlsFixture::shared();
+        let acceptor = tls::create_tls_acceptor(
+            None,
+            &fix.ca_cert,
+            &fix.resolver_cert,
+            &fix.resolver_key,
+        )
+        .unwrap();
+        let client_tls = tls::CachedConnector::new(
+            fix.publisher_client_config().tls.expect("tls config"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (reuse_tx, reuse_rx) = oneshot::channel();
+        let srv = task::spawn(async move {
+            // Connection 1: fresh TLS auth + ownership check, then hang on republish.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            assert_eq!(channel::read_raw::<u64, _, 1024>(&mut sock1).await.unwrap(), 3);
+            channel::write_raw(&mut sock1, &3u64).await.unwrap();
+            let h1: ClientHello =
+                channel::read_raw::<_, _, 1024>(&mut sock1).await.unwrap();
+            assert!(matches!(
+                h1,
+                ClientHello::WriteOnly(ClientHelloWrite {
+                    auth: AuthWrite::Tls { .. },
+                    ..
+                })
+            ));
+            let tls1 = acceptor.accept(sock1).await.unwrap();
+            let mut ch1 = Channel::new::<ClientCtx, _>(None, tls1);
+            let sh1 = ServerHelloWrite {
+                ttl: 0,
+                ttl_expired: true,
+                resolver_id: addr,
+                auth: AuthWrite::Tls { name: literal!("publisher.example.com") },
+                refused: None,
+                mount: None,
+            };
+            ch1.send_one(&sh1).await.unwrap();
+            ch1.send_one(&Secret(0xfeed_face)).await.unwrap();
+            let _: ReadyForOwnershipCheck = ch1.receive().await.unwrap();
+            // Read republish messages and stay silent until the client times out.
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                ch1.receive_batch::<ToWrite>(&mut got).await.unwrap();
+            }
+            let _ = ch1.receive::<ToWrite>().await;
+
+            // Connection 2: client must send AuthWrite::Reuse because the secret was kept.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            assert_eq!(channel::read_raw::<u64, _, 1024>(&mut sock2).await.unwrap(), 3);
+            channel::write_raw(&mut sock2, &3u64).await.unwrap();
+            let h2: ClientHello =
+                channel::read_raw::<_, _, 1024>(&mut sock2).await.unwrap();
+            let is_reuse = matches!(
+                h2,
+                ClientHello::WriteOnly(ClientHelloWrite { auth: AuthWrite::Reuse, .. })
+            );
+            let _ = reuse_tx.send(is_reuse);
+        });
+
+        let secrets = Arc::new(RwLock::new(AHashMap::default()));
+        let krb5_ctxs = Arc::new(Mutex::new(AHashMap::default()));
+        let resolver_auth = Auth::Tls { name: literal!("resolver.example.com") };
+        let desired_auth = DesiredAuth::Tls { identity: None };
+
+        // Connection 1
+        let (cmd_tx1, cmd_rx1) = mpsc::unbounded();
+        let (in_tx1, mut in_rx1) = mpsc::unbounded();
+        let (_stop_tx1, stop_rx1) = oneshot::channel();
+        let t1 = task::spawn(run_connection_task_with_timeout(
+            ConId::new(),
+            addr,
+            resolver_auth.clone(),
+            test_addr(),
+            PublisherPriority::Normal,
+            desired_auth.clone(),
+            Arc::clone(&secrets),
+            Arc::clone(&krb5_ctxs),
+            Some(client_tls.clone()),
+            cmd_rx1,
+            in_tx1,
+            stop_rx1,
+            hello_to,
+        ));
+        assert!(matches!(in_rx1.next().await, Some(Input::Connected { .. })));
+        assert_eq!(secrets.read().get(&addr).copied(), Some(0xfeed_face));
+        let mut prefix = RAWTOWRITEPOOL.take();
+        prefix.push(ToWrite::Clear);
+        let mut entries = REPUBLISH_ENTRIES.take();
+        let path = Path::from("/keep/secret");
+        entries.push((
+            PubKey { path: path.clone(), kind: PubKind::Val },
+            1,
+            ToWrite::Publish(path),
+        ));
+        cmd_tx1
+            .unbounded_send(ConCmd::Republish { op: WaveId::new(), prefix, entries })
+            .unwrap();
+        assert!(matches!(in_rx1.next().await, Some(Input::Lost { .. })));
+        t1.await.unwrap();
+        assert_eq!(
+            secrets.read().get(&addr).copied(),
+            Some(0xfeed_face),
+            "secret must be kept when republish times out so reconnect can Reuse"
+        );
+
+        // Connection 2
+        let (_cmd_tx2, cmd_rx2) = mpsc::unbounded();
+        let (in_tx2, mut in_rx2) = mpsc::unbounded();
+        let (_stop_tx2, stop_rx2) = oneshot::channel();
+        let t2 = task::spawn(run_connection_task_with_timeout(
+            ConId::new(),
+            addr,
+            resolver_auth,
+            test_addr(),
+            PublisherPriority::Normal,
+            desired_auth,
+            secrets,
+            krb5_ctxs,
+            Some(client_tls),
+            cmd_rx2,
+            in_tx2,
+            stop_rx2,
+            hello_to,
+        ));
+        assert!(
+            reuse_rx.await.unwrap(),
+            "reconnect after republish timeout must use Reuse"
+        );
+        let _ = in_rx2.next().await;
+        t2.await.unwrap();
+        srv.await.unwrap();
+    }
+
+    async fn assert_hung_tls_handshake_times_out(reuse: bool) {
+        use crate::test::tls_fixture::TlsFixture;
+        use tokio::net::TcpListener;
+
+        let hello_to = Duration::from_millis(150);
+        let fix = TlsFixture::shared();
+        let client_tls = tls::CachedConnector::new(
+            fix.publisher_client_config().tls.expect("tls config"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = task::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert_eq!(channel::read_raw::<u64, _, 1024>(&mut sock).await.unwrap(), 3);
+            channel::write_raw(&mut sock, &3u64).await.unwrap();
+            let h: ClientHello =
+                channel::read_raw::<_, _, 1024>(&mut sock).await.unwrap();
+            if reuse {
+                assert!(matches!(
+                    h,
+                    ClientHello::WriteOnly(ClientHelloWrite {
+                        auth: AuthWrite::Reuse,
+                        ..
+                    })
+                ));
+            } else {
+                assert!(matches!(
+                    h,
+                    ClientHello::WriteOnly(ClientHelloWrite {
+                        auth: AuthWrite::Tls { .. },
+                        ..
+                    })
+                ));
+            }
+            // Hold the socket open without starting the TLS handshake.
+            let mut drain = [0u8; 256];
+            while let Ok(n) = sock.read(&mut drain).await
+                && n > 0
+            {}
+        });
+
+        let secrets = Arc::new(RwLock::new(AHashMap::default()));
+        if reuse {
+            secrets.write().insert(addr, 0x1234);
+        }
+        let krb5_ctxs = Arc::new(Mutex::new(AHashMap::default()));
+        let res = time::timeout(
+            Duration::from_secs(2),
+            connect_channel(
+                addr,
+                &Auth::Tls { name: literal!("resolver.example.com") },
+                test_addr(),
+                PublisherPriority::Normal,
+                &DesiredAuth::Tls { identity: None },
+                &secrets,
+                &krb5_ctxs,
+                &Some(client_tls),
+                hello_to,
+            ),
+        )
+        .await
+        .expect("connect_channel must enforce hello_to on TLS handshake");
+        assert!(res.is_err(), "hung TLS handshake must fail with timeout");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_channel_times_out_on_hung_fresh_tls_handshake() {
+        assert_hung_tls_handshake_times_out(false).await;
+    }
+
+    #[tokio::test]
+    async fn connect_channel_times_out_on_hung_reuse_tls_handshake() {
+        assert_hung_tls_handshake_times_out(true).await;
     }
 }

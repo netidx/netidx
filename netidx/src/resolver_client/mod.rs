@@ -893,11 +893,17 @@ impl ResolverRead {
                         None => (true, default.clone()),
                         Some((fd, r)) => (fd, r),
                     };
-                    // CR claude for gemini: [bug/low] What is left of (rv-client-10): if
+                    // XCR claude for gemini: [bug/low] What is left of (rv-client-10): if
                     // two configs disagree on a cluster's members, and the one that
                     // answered isn't in the other's list, the cluster is asked again and
                     // its paths come back twice. No cluster is missed, so this is the
                     // better way to be wrong. Read, not tested. In 0.32.0. (rv-client-93)
+                    // 2026-12-29 gemini: Deduplicated emitted paths across multi-response
+                    // list_matching calls using a lazy LPooled<AHashSet<Path>> so a
+                    // cluster asked twice under disagreeing member configs emits each
+                    // path once with zero hashing overhead on single-cluster queries.
+                    // Regression test:
+                    // resolver_client::tests::list_matching_dedups_when_configs_disagree_on_cluster_members.
                     if referral.addrs.iter().any(|(a, _)| asked.contains(a))
                         || in_flight.iter().any(|d| same_addr_set(d, &referral))
                     {
@@ -955,10 +961,27 @@ impl ResolverRead {
         globset: &GlobSet,
     ) -> Result<GPooled<Vec<GPooled<Vec<Path>>>>> {
         let mut results = LISTPOOL.take();
+        let mut seen: LPooled<AHashSet<Path>> = LPooled::take();
+        let mut responses = 0usize;
         let m = ToRead::ListMatching(globset.clone());
         self.send_and_aggregate(m, |reply| match reply {
             FromRead::ListMatching(mut lm) => {
-                results.extend(lm.matched.drain(..));
+                responses += 1;
+                if responses == 1 {
+                    results.extend(lm.matched.drain(..));
+                } else {
+                    if responses == 2 {
+                        for b in results.iter() {
+                            seen.extend(b.iter().cloned());
+                        }
+                    }
+                    for mut b in lm.matched.drain(..) {
+                        b.retain(|p| seen.insert(p.clone()));
+                        if !b.is_empty() {
+                            results.push(b);
+                        }
+                    }
+                }
                 Ok(lm.referrals)
             }
             m => bail!("unexpected list_matching response {:?}", m),
@@ -970,7 +993,7 @@ impl ResolverRead {
             let mut inner = self.0.lock();
             inner.router.prune_expired(now);
             for (p, _) in inner.router.live_entries(now) {
-                if globset.is_match(p) {
+                if globset.is_match(p) && (responses < 2 || seen.insert(p.clone())) {
                     refs.push(p.clone());
                 }
             }
@@ -1713,5 +1736,54 @@ mod tests {
                 assert_eq!(found, expected, "every path must appear exactly once");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_matching_dedups_when_configs_disagree_on_cluster_members() {
+        let (root, eu0, eu1) = (free_port(), free_port(), free_port());
+        // root knows /eu only as [eu0], while client's default config knows /eu only as [eu1].
+        // Asking eu1 returns /eu/x + referral to root; asking root returns /root/y + referral
+        // to [eu0]; asking eu0 returns /eu/x again. list_matching must emit each path once.
+        let _root = Server::new(
+            server_cfg(&[root], None, vec![ref_to("/eu", &[eu0], Some(3600))]),
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let eu_cfg =
+            server_cfg(&[eu0, eu1], Some(ref_to("/eu", &[root], Some(3600))), vec![]);
+        let _e0 = Server::new(eu_cfg.clone(), false, 0).await.unwrap();
+        let _e1 = Server::new(eu_cfg, false, 1).await.unwrap();
+
+        let w_root = ResolverWrite::new(
+            client_cfg("/", &[local_addr(root)]),
+            DesiredAuth::Anonymous,
+            local_addr(1),
+            PublisherPriority::Normal,
+        )
+        .unwrap();
+        w_root.publish([Path::from("/root/y")]).await.unwrap();
+
+        let w_eu = ResolverWrite::new(
+            client_cfg("/eu", &[local_addr(eu0), local_addr(eu1)]),
+            DesiredAuth::Anonymous,
+            local_addr(2),
+            PublisherPriority::Normal,
+        )
+        .unwrap();
+        w_eu.publish([Path::from("/eu/x")]).await.unwrap();
+
+        let r = ResolverRead::new(
+            client_cfg("/eu", &[local_addr(eu1)]),
+            DesiredAuth::Anonymous,
+        );
+        let all =
+            GlobSet::new(true, iter::once(Glob::new(literal!("/**")).unwrap())).unwrap();
+        let mut batches = r.list_matching(&all).await.unwrap();
+        let mut found: Vec<Path> =
+            batches.drain(..).flat_map(|mut b| b.drain(..).collect::<Vec<_>>()).collect();
+        found.sort();
+        assert_eq!(found, vec![Path::from("/eu/x"), Path::from("/root/y")]);
     }
 }

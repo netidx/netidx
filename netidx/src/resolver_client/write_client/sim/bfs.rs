@@ -163,7 +163,7 @@ enum CanonicalRefusedRetry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CanonicalPendingCleanup {
     None,
-    Deferred,
+    Deferred(Duration),
     Since(Duration),
 }
 
@@ -1039,8 +1039,10 @@ impl SimWorld {
                             repub_unpub_keys: repub_unpub_keys.clone(),
                             pending_cleanup: match pending_cleanup {
                                 PendingCleanup::None => CanonicalPendingCleanup::None,
-                                PendingCleanup::Deferred => {
-                                    CanonicalPendingCleanup::Deferred
+                                PendingCleanup::Deferred(t) => {
+                                    CanonicalPendingCleanup::Deferred(cleanup_age(
+                                        now, *t,
+                                    ))
                                 }
                                 PendingCleanup::Since(t) => {
                                     CanonicalPendingCleanup::Since(cleanup_age(now, *t))

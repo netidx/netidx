@@ -2229,7 +2229,7 @@ async fn a_resolver_that_stops_answering_is_given_up_on() {
                 channel::write_raw(&mut con, &3u64).await.unwrap();
                 let _ = channel::read_raw::<ClientHello, _, 1024>(&mut con).await;
                 let h = ServerHelloWrite {
-                    ttl: 120,
+                    ttl: 30,
                     ttl_expired: true,
                     resolver_id: a,
                     auth: AuthWrite::Anonymous,

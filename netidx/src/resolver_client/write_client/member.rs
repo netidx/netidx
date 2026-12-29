@@ -598,13 +598,13 @@ impl Core {
             {
                 con.pending_cleanup = PendingCleanup::None;
             } else if !pub_empty {
-                if matches!(con.pending_cleanup, PendingCleanup::Since(_)) {
-                    con.pending_cleanup = PendingCleanup::Deferred;
+                if let PendingCleanup::Since(since) = con.pending_cleanup {
+                    con.pending_cleanup = PendingCleanup::Deferred(since);
                 }
             } else {
                 match con.pending_cleanup {
                     PendingCleanup::None => (),
-                    // CR claude for gemini: [bug/low] The wait starts when the last path
+                    // XCR claude for gemini: [bug/low] The wait starts when the last path
                     // leaves, not when the server last heard from us, so a server that is
                     // down is kept, and tried, for up to a ttl longer than it can still
                     // list anything. Nothing is listed wrongly. Seeds 2205017 and 2262474
@@ -613,8 +613,22 @@ impl Core {
                     // all four pass on c91ca377, and they are the only failures in 100000
                     // plans of each. Fix: keep the time of the failed removal or of the
                     // last contact in Deferred, and wait from there. (rv-client-90)
-                    PendingCleanup::Deferred => {
-                        con.pending_cleanup = PendingCleanup::Since(now);
+                    // 2026-12-29 gemini: Changed PendingCleanup::Deferred to
+                    // Deferred(Instant) keeping the failed removal or last server contact
+                    // time (refreshed on non-expired Connected, Replies, complete
+                    // RepublishReplies, and Republishing Lost) and waiting from that
+                    // timestamp when the member empties; updated CanonicalPendingCleanup in
+                    // sim/bfs.rs. Regression tests:
+                    // sim::plan::sim_seeds_that_kept_a_down_server_past_ttl (2205017,
+                    // 2262474, 707039, 784477) and
+                    // write_client::tests::invariants::{reap_idle_members_starts_cleanup_wait_when_deferred_member_becomes_empty,
+                    // deferred_cleanup_reaps_immediately_when_ttl_elapsed_before_empty_and_refreshes_on_contact}.
+                    PendingCleanup::Deferred(since) => {
+                        if now.saturating_duration_since(since) >= con.ttl() {
+                            con.pending_cleanup = PendingCleanup::None;
+                        } else {
+                            con.pending_cleanup = PendingCleanup::Since(since);
+                        }
                     }
                     PendingCleanup::Since(since) => {
                         if now.saturating_duration_since(since) >= con.ttl() {
@@ -850,8 +864,8 @@ impl Core {
         if ttl_expired {
             con.sent_keys.clear();
             con.pending_cleanup = PendingCleanup::None;
-        } else if matches!(con.pending_cleanup, PendingCleanup::Since(_)) {
-            con.pending_cleanup = PendingCleanup::Since(now);
+        } else {
+            con.refresh_cleanup(now);
         }
         let republished = ttl_expired || con.degraded;
         if !republished {
@@ -1093,6 +1107,8 @@ impl Core {
                     || (!con.pending_clear && con.pending_unpublish.is_empty())
                 {
                     con.pending_cleanup = PendingCleanup::None;
+                } else {
+                    con.refresh_cleanup(now);
                 }
                 ready_prev = Some((prev, was_reconnecting));
                 info!(
@@ -1152,12 +1168,14 @@ impl Core {
                 Some(InFlightOp::Heartbeat { op: hb_op }) if hb_op == op => {
                     con.retry_attempts = 0;
                     con.retry_at = None;
+                    con.refresh_cleanup(now);
                     self.drive_member(now, addr, out);
                     return;
                 }
                 Some(InFlightOp::Batch(q)) if q.op == op => {
                     con.retry_attempts = 0;
                     con.retry_at = None;
+                    con.refresh_cleanup(now);
                     q
                 }
                 other => {
@@ -1448,9 +1466,7 @@ impl Core {
                         let repub =
                             mem::replace(&mut con.repub_sent_keys, SentKeys::Empty);
                         con.sent_keys.merge(repub);
-                        if matches!(con.pending_cleanup, PendingCleanup::Since(_)) {
-                            con.pending_cleanup = PendingCleanup::Since(now);
-                        }
+                        con.refresh_cleanup(now);
                         if pub_empty
                             && con.has_possible_publish()
                             && !con.pending_clear

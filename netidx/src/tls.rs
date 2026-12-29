@@ -160,6 +160,49 @@ fn save_keyring_password_best_effort(path: &str, password: &str) {
     }
 }
 
+enum PasswordSource {
+    Sealed,
+    Keyring,
+    Askpass,
+}
+
+fn fetch_key_password<T>(
+    askpass: Option<&str>,
+    path: &str,
+    mut accept: impl FnMut(Zeroizing<String>, PasswordSource) -> Result<T>,
+) -> Result<T> {
+    let sealed = sealed_password_path(path);
+    if std::path::Path::new(&sealed).exists() {
+        let password = unseal_key_password(path, &sealed)?;
+        return accept(password, PasswordSource::Sealed);
+    }
+    info!("loading password for {} from the system keyring", path);
+    let askpass = match Entry::new("netidx", path).and_then(|entry| entry.get_password())
+    {
+        Ok(password) => match accept(Zeroizing::new(password), PasswordSource::Keyring) {
+            Ok(v) => return Ok(v),
+            Err(e) => match askpass {
+                None => return Err(e),
+                Some(askpass) => {
+                    warn!("keyring password failed for {}, error {}", path, e);
+                    askpass
+                }
+            },
+        },
+        Err(e) => match askpass {
+            None => {
+                bail!("password isn't in the keychain and no askpass specified: {e}")
+            }
+            Some(askpass) => {
+                info!("failed to find password entry for netidx {}, error {}", path, e);
+                askpass
+            }
+        },
+    };
+    let password = run_askpass(askpass, path)?;
+    accept(password, PasswordSource::Askpass)
+}
+
 /// load the password for the key at path
 ///
 /// A TPM-sealed sidecar (`<path>.tpm`) is authoritative when present —
@@ -169,43 +212,24 @@ fn save_keyring_password_best_effort(path: &str, password: &str) {
 /// will never be answered is strictly worse than a clear failure, and
 /// the fix is one command. Otherwise: the keychain, or else askpass, or
 /// else fail.
-// CR claude for gemini: [bug/low] Still has both mistakes fixed next to it in
+///
+/// Unlike [`load_private_key`], this function does not verify the password
+/// against a key file, so it neither consults nor populates the in-process
+/// password cache and does not save an `askpass` password to the keychain.
+// XCR claude for gemini: [bug/low] Still has both mistakes fixed next to it in
 // load_private_key: it answers from a stale cache (rv-chan-01), and saves what askpass
 // printed without trying it (rv-chan-08). Only a test calls it, but it is public. Fix:
 // share the code, or remove it. (rv-chan-29)
 // 2026-12-29 gemini: Eric ruled (2026-12-29): (a), keep pub fn load_key_password,
 // share the fetch helper with load_private_key, and stop reading/writing CACHED or
 // saving unverified askpass passwords inside load_key_password.
+// 2026-12-29 gemini: Extracted shared fetch_key_password helper used by both
+// load_private_key and load_key_password; load_key_password no longer reads or writes
+// CACHED or saves unverified askpass passwords to the keychain. Regression tests:
+// tls::test::{load_key_password_ignores_stale_cache_for_sealed_sidecar,
+// load_key_password_does_not_use_cache_or_save_unverified_askpass}.
 pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<String>> {
-    if let Some(pass) = CACHED.lock().get(path) {
-        return Ok(pass.clone());
-    }
-    let sealed = sealed_password_path(path);
-    let password = if std::path::Path::new(&sealed).exists() {
-        unseal_key_password(path, &sealed)?
-    } else {
-        info!("loading password for {} from the system keyring", path);
-        match Entry::new("netidx", path).and_then(|entry| entry.get_password()) {
-            Ok(password) => Zeroizing::new(password),
-            Err(e) => match askpass {
-                None => {
-                    bail!("password isn't in the keychain and no askpass specified: {e}")
-                }
-                Some(askpass) => {
-                    info!(
-                        "failed to find password entry for netidx {}, error {}",
-                        path, e
-                    );
-                    let password = run_askpass(askpass, path)?;
-                    save_keyring_password_best_effort(path, password.as_str());
-                    password
-                }
-            },
-        }
-    };
-    let mut cache = CACHED.lock();
-    cache.insert(path.into(), password.clone());
-    Ok(password)
+    fetch_key_password(askpass, path, |password, _| Ok(password))
 }
 
 /// Save the password in the user's keychain.
@@ -302,56 +326,16 @@ pub fn load_private_key(
                 cache.remove(path);
             }
         }
-        let sealed = sealed_password_path(path);
-        if std::path::Path::new(&sealed).exists() {
-            let password = unseal_key_password(path, &sealed)?;
+        fetch_key_password(askpass, path, |password, source| {
             let dec = enc
                 .decrypt(password.as_bytes())
                 .map_err(|e| anyhow!("failed to decrypt key {e}"))?;
-            CACHED.lock().insert(path.into(), password);
-            return private_key_from_doc(&dec);
-        }
-        info!("loading password for {} from the system keyring", path);
-        let askpass = match Entry::new("netidx", path).and_then(|e| e.get_password()) {
-            Ok(password) => {
-                let password = Zeroizing::new(password);
-                match enc.decrypt(password.as_bytes()) {
-                    Ok(dec) => {
-                        CACHED.lock().insert(path.into(), password);
-                        return private_key_from_doc(&dec);
-                    }
-                    Err(e) => match askpass {
-                        None => bail!("failed to decrypt key {e}"),
-                        Some(askpass) => {
-                            warn!(
-                                "keyring password failed to decrypt {}, error {}",
-                                path, e
-                            );
-                            askpass
-                        }
-                    },
-                }
+            if matches!(source, PasswordSource::Askpass) {
+                save_keyring_password_best_effort(path, password.as_str());
             }
-            Err(e) => match askpass {
-                None => {
-                    bail!("password isn't in the keychain and no askpass specified: {e}")
-                }
-                Some(askpass) => {
-                    info!(
-                        "failed to find password entry for netidx {}, error {}",
-                        path, e
-                    );
-                    askpass
-                }
-            },
-        };
-        let password = run_askpass(askpass, path)?;
-        let dec = enc
-            .decrypt(password.as_bytes())
-            .map_err(|e| anyhow!("failed to decrypt key {e}"))?;
-        save_keyring_password_best_effort(path, password.as_str());
-        CACHED.lock().insert(path.into(), password);
-        private_key_from_doc(&dec)
+            CACHED.lock().insert(path.into(), password);
+            private_key_from_doc(&dec)
+        })
     } else if label == PrivateKeyInfoRef::PEM_LABEL {
         private_key_from_doc(&doc)
     } else {
@@ -828,12 +812,20 @@ mod test {
     }
 
     #[test]
-    fn cached_key_password_is_zeroizing() {
-        const PATH: &str = "netidx-test-zeroizing-password";
-        pre_cache_password(PATH, "secret");
-        let password: Zeroizing<String> = load_key_password(None, PATH).unwrap();
-        assert_eq!(password.as_str(), "secret");
-        CACHED.lock().remove(PATH);
+    fn load_key_password_ignores_stale_cache_for_sealed_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("private.key");
+        let path = key.to_str().unwrap();
+        std::fs::write(sealed_password_path(path), b"not a sealed blob").unwrap();
+        pre_cache_password(path, "stale");
+        let cached: Option<Zeroizing<String>> = CACHED.lock().get(path).cloned();
+        assert_eq!(cached.as_deref().map(String::as_str), Some("stale"));
+        let err = format!("{:#}", load_key_password(None, path).unwrap_err());
+        assert!(
+            err.contains("seal"),
+            "load_key_password must ignore CACHED and consult sidecar: {err}"
+        );
+        CACHED.lock().remove(path);
     }
 
     // `f` is a bare fn pointer (can't capture), so the "build" counts through
@@ -1139,5 +1131,51 @@ mod test {
         let askpass = p("askpass");
         assert!(load_private_key(askpass.to_str(), key.to_str().unwrap()).is_err());
         assert!(CACHED.lock().get(key.to_str().unwrap()).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn load_key_password_does_not_use_cache_or_save_unverified_askpass() {
+        if !crate::test::alone(
+            "tls::test::load_key_password_does_not_use_cache_or_save_unverified_askpass",
+            NO_KEYCHAIN,
+        ) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let key = p("private.key");
+        let path = key.to_str().unwrap();
+        let askpass = p("askpass");
+        let script = format!("#! /bin/sh\ncat {}\n", p("typed").display());
+        std::fs::write(&askpass, script).unwrap();
+        std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        // Stale cache entry is ignored and left untouched.
+        pre_cache_password(path, "stale");
+        std::fs::write(p("typed"), "first\n").unwrap();
+        let pw: Zeroizing<String> = load_key_password(askpass.to_str(), path).unwrap();
+        assert_eq!(pw.as_str(), "first");
+        assert_eq!(
+            CACHED.lock().get(path).map(|s| s.as_str()),
+            Some("stale"),
+            "load_key_password must not overwrite CACHED"
+        );
+
+        // Without CACHED, askpass result is neither cached nor saved to keyring.
+        CACHED.lock().remove(path);
+        std::fs::write(p("typed"), "second\n").unwrap();
+        let pw2: Zeroizing<String> = load_key_password(askpass.to_str(), path).unwrap();
+        assert_eq!(pw2.as_str(), "second");
+        assert!(
+            CACHED.lock().get(path).is_none(),
+            "load_key_password must not populate CACHED"
+        );
+        assert!(
+            load_key_password(None, path).is_err(),
+            "load_key_password must not save unverified askpass output"
+        );
     }
 }
