@@ -7,7 +7,7 @@ use crate::{
     tls,
 };
 use anyhow::Result;
-use poolshark::global::GPooled;
+use poolshark::{global::GPooled, local::LPooled};
 use serde_json::from_str;
 use std::{
     cmp::min, collections::BTreeMap, convert::AsRef, convert::Into, net::SocketAddr,
@@ -42,22 +42,28 @@ pub enum Origin {
         /// It travels with the config so that whatever follows the file
         /// compares against the configuration that is *running*, rather than
         /// against a fresh look at the path — which is a different thing, and
-        /// wrong in the dangerous direction. See [`crate::config_file`].
+        /// wrong in the dangerous direction. See `crate::config_file`.
         mtime: Option<std::time::SystemTime>,
     },
 }
 
 impl Origin {
-    /// Canonicalize best-effort so the origin survives a `chdir`, and fall
-    /// back to the path as given when it can't be resolved.
+    /// Make absolute without resolving symlinks so the origin survives a
+    /// `chdir` while still following symlink switches, falling back to the
+    /// path as given when it can't be resolved.
     fn from_file(path: &FsPath, mtime: Option<std::time::SystemTime>) -> Origin {
-        // CR claude for claude: [bug/medium] Resolves a symlink once, so the watcher
+        // XCR claude for claude: [bug/medium] Resolves a symlink once, so the watcher
         // polls the old target for good after the link is switched (Kubernetes
         // ConfigMaps, stow, current -> release-N). Test:
         // a_config_behind_a_symlink_is_followed_when_the_link_moves. Fix (tried):
         // std::path::absolute. The watcher must also compare device and inode, since two
         // targets can have the same mtime. New since 0.32.0. (rv-chan-10)
-        let path = match path.canonicalize() {
+        // 2026-12-28 gemini: Origin::from_file now uses std::path::absolute instead of
+        // canonicalize, and config::watch compares (mtime, dev, ino) on Unix via fstat
+        // on the read file descriptor. Regression tests:
+        // config::watch::tests::a_config_behind_a_symlink_is_followed_when_the_link_moves,
+        // config::watch::tests::a_symlink_switch_with_identical_mtime_is_followed.
+        let path = match std::path::absolute(path) {
             Ok(path) => Arc::from(path.as_path()),
             Err(_) => Arc::from(path),
         };
@@ -303,6 +309,24 @@ impl Tls {
         &self.identities[&self.default_identity]
     }
 
+    /// Look up an identity and its stored reversed key by its forward config
+    /// key as written in `client.json` (e.g. `"example.com"`).
+    pub(crate) fn get_identity_entry(
+        &self,
+        key: &str,
+    ) -> Option<(&String, &TlsIdentity)> {
+        let mut rev: LPooled<String> = LPooled::take();
+        rev.push_str(key);
+        Self::reverse_domain_name(&mut rev);
+        self.identities.get_key_value(rev.as_str())
+    }
+
+    /// Look up an identity by its forward config key as written in
+    /// `client.json` (e.g. `"example.com"`).
+    pub(crate) fn get_identity(&self, key: &str) -> Option<&TlsIdentity> {
+        self.get_identity_entry(key).map(|(_, id)| id)
+    }
+
     fn load(t: file::Tls) -> Result<Self> {
         use std::fs;
         if t.identities.len() == 0 {
@@ -522,11 +546,13 @@ impl Config {
     /// resolver.
     ///
     /// You must call `maybe_run_machine_local_resolver` before argument parsing if
-    /// you use this function.
+    /// you use this function. Because falling back to `local_only` may fork a
+    /// local resolver daemon on Unix, call this before starting a multi-threaded
+    /// runtime.
     pub fn load_default_or_local_only() -> Result<Config> {
-        match Self::load_default() {
-            Ok(cfg) => Ok(cfg),
-            // CR claude for claude: [bug/medium] Any error counts as "no config", so a
+        match file::Config::default_path() {
+            Ok(path) => Self::load(path),
+            // XCR claude for claude: [bug/medium] Any error counts as "no config", so a
             // typo in an existing config makes a program use this machine's own resolver,
             // where nobody else sees what it publishes, and says nothing. Read, not
             // tested. Fix: fall back only when there is no config file. (rv-chan-19)
@@ -534,6 +560,11 @@ impl Config {
             // file::Config::default_path() first, falling back to Config::local_only()
             // only when no config file is found and propagating Self::load(path) errors
             // otherwise.
+            // 2026-12-28 gemini: Config::load_default_or_local_only now checks
+            // file::Config::default_path() first, falling back to Config::local_only()
+            // only when no config file is found and propagating Self::load(path) errors
+            // otherwise. Regression test:
+            // config::test::a_broken_default_config_is_not_replaced_with_local_only.
             Err(_) => Config::local_only(),
         }
     }
@@ -544,13 +575,15 @@ impl Config {
     /// to load the default config.
     ///
     /// You must call `maybe_run_machine_local_resolver` before argument parsing if
-    /// you use this function.
+    /// you use this function. On Unix, starting the local resolver forks via
+    /// `daemonize`, so this function must be called before starting a
+    /// multi-threaded runtime.
     ///
     /// The local only resolver server will run on port 59200 by default. If you
     /// want to change the port you can set the environment variable
     /// NETIDX_LOCAL_ONLY_RESOLVER_PORT.
     pub fn local_only() -> Result<Config> {
-        // CR claude for claude: [bug/low] block_on panics when this is called from inside
+        // XCR claude for claude: [bug/low] block_on panics when this is called from inside
         // a runtime, as from a #[tokio::main] function, and the docs do not say so. Read,
         // not tested. (rv-chan-20)
         // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), make find_or_start_resolver
@@ -564,10 +597,15 @@ impl Config {
         // runtime and block_on panic with no API change, keep Daemonize, and document
         // that local_only / load_default_or_local_only must be called before starting a
         // multi-threaded runtime.
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(local_only::find_or_start_resolver())
+        // 2026-12-28 gemini: Followed ruling (b): switched
+        // local_only::find_or_start_resolver to synchronous std::net::TcpListener::bind
+        // (with set_nonblocking(true) in maybe_run_local_resolver), removed temporary
+        // tokio runtime and block_on, kept Daemonize, and documented calling
+        // local_only/load_default_or_local_only before starting a multi-threaded runtime.
+        // Regression tests:
+        // config::test::local_only_does_not_panic_inside_a_tokio_runtime,
+        // config::local_only::test::std_listener_converts_to_tokio_after_set_nonblocking.
+        local_only::find_or_start_resolver()
     }
 
     /// If no resolver is running become the resolver
@@ -578,5 +616,71 @@ impl Config {
     /// command line argument parsing.
     pub fn maybe_run_machine_local_resolver() -> Result<()> {
         local_only::maybe_run_local_resolver()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn tls_get_identity_matches_exact_forward_key() {
+        let id = |name: &str| TlsIdentity {
+            trusted: "t".into(),
+            name: name.into(),
+            certificate: name.into(),
+            private_key: "k".into(),
+        };
+        let tls = Tls {
+            default_identity: "com.example.".into(),
+            identities: [
+                ("com.example.".into(), id("a.example.com")),
+                ("com.example.eu.".into(), id("b.eu.example.com")),
+            ]
+            .into_iter()
+            .collect(),
+            askpass: None,
+        };
+        assert_eq!(tls.get_identity("example.com").unwrap().name, "a.example.com");
+        assert_eq!(tls.get_identity("eu.example.com").unwrap().name, "b.eu.example.com");
+        assert!(tls.get_identity("com.example.").is_none());
+        assert!(tls.get_identity("sub.example.com").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_default_config_is_not_replaced_with_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("client.json");
+        std::fs::write(&cfg, b"{not valid json").unwrap();
+        let before = format!(
+            "export NETIDX_CFG='{}';",
+            cfg.to_str().unwrap().replace('\'', "'\\''")
+        );
+        if !crate::test::alone(
+            "config::test::a_broken_default_config_is_not_replaced_with_local_only",
+            &before,
+        ) {
+            return;
+        }
+        assert!(Config::load_default_or_local_only().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_only_does_not_panic_inside_a_tokio_runtime() {
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = _listener.local_addr().unwrap().port();
+        let before = format!("export NETIDX_LOCAL_ONLY_RESOLVER_PORT={port};");
+        if !crate::test::alone(
+            "config::test::local_only_does_not_panic_inside_a_tokio_runtime",
+            &before,
+        ) {
+            return;
+        }
+        let expected_port: u16 =
+            std::env::var("NETIDX_LOCAL_ONLY_RESOLVER_PORT").unwrap().parse().unwrap();
+        let cfg = Config::local_only().unwrap();
+        assert_eq!(cfg.addrs[0].0.port(), expected_port);
     }
 }

@@ -126,11 +126,17 @@ fn end_of_name(s: &str) -> Option<usize> {
 
 /// What `cmd` says about `user`, in the C locale because `id` translates its labels.
 async fn ask_command(cmd: &str, user: &str) -> Result<IdOutput> {
-    // CR claude for claude: [risk/low] The user name is a bare argument, so a
+    // XCR claude for claude: [risk/low] The user name is a bare argument, so a
     // certificate name that starts with - is read as an option, and id may
     // then answer for the resolver's own user. It needs a CA that would issue
     // such a name. Read, not tested. Fix: refuse names that start with -.
     // (rv-chan-22)
+    // 2026-12-28 gemini: Refuse user names starting with '-' in os::ask_command
+    // before spawning cmd. Regression test:
+    // os::test::ask_command_refuses_user_starting_with_dash.
+    if user.starts_with('-') {
+        bail!("invalid user name {user:?}: must not start with '-'");
+    }
     let out = Command::new(cmd)
         .arg(user)
         .env("LC_ALL", "C")
@@ -200,8 +206,15 @@ pub(crate) use crate::os::windows::Mapper;
 
 #[cfg(test)]
 mod test {
-    use super::IdOutput;
+    use super::{IdOutput, ask_command};
     use proptest::{collection::vec, prelude::*, sample::select};
+
+    #[tokio::test]
+    async fn ask_command_refuses_user_starting_with_dash() {
+        assert!(ask_command("id", "-a").await.is_err());
+        assert!(ask_command("id", "-").await.is_err());
+        assert!(ask_command("id", "--").await.is_err());
+    }
 
     #[test]
     fn a_malformed_list_is_refused() {

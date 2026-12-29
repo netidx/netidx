@@ -2,8 +2,10 @@
 use crate::config::{Tls, TlsIdentity};
 use ahash::AHashMap;
 use anyhow::{Context, Result};
+use keyring::Entry;
 use log::{debug, info, warn};
 use parking_lot::Mutex;
+use poolshark::local::LPooled;
 use rustls_pki_types::{
     PrivateKeyDer,
     pem::{PemObject, SectionKind},
@@ -12,6 +14,7 @@ use smallvec::SmallVec;
 use std::{
     collections::BTreeMap,
     fmt,
+    ops::Bound,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -109,6 +112,65 @@ pub fn sealed_password_path(path: &str) -> String {
     format!("{path}.tpm")
 }
 
+fn unseal_key_password(path: &str, sealed: &str) -> Result<Zeroizing<String>> {
+    info!(
+        "unsealing password for {} from the {} ({sealed})",
+        path,
+        netidx_tpm::MECHANISM
+    );
+    let blob = std::fs::read(sealed)
+        .with_context(|| format!("reading sealed password {sealed}"))?;
+    let secret = netidx_tpm::unseal(&blob).with_context(|| {
+        format!(
+            "unsealing {sealed} — if this host's {} was cleared or the \
+             hardware was replaced, re-issue the key (netidx certificate \
+             issuance is one command; see `netidx admin ca`)",
+            netidx_tpm::MECHANISM
+        )
+    })?;
+    match String::from_utf8(secret.to_vec()) {
+        Ok(password) => Ok(Zeroizing::new(password)),
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            bytes.zeroize();
+            bail!("sealed password is not utf8")
+        }
+    }
+}
+
+fn run_askpass(askpass: &str, path: &str) -> Result<Zeroizing<String>> {
+    use std::process::Command;
+    // XCR claude for claude: [bug/medium] The exit status is ignored and
+    // the answer is saved in the keychain and the cache before it is
+    // tried, so a typo or a cancelled prompt is remembered. Proven for
+    // the cache; I did not write to a real keychain. Test:
+    // a_wrong_password_from_askpass_is_not_kept. Fix: save it only once
+    // it has decrypted the key. In 0.32.0. (rv-chan-08)
+    // 2026-12-28 gemini: Check askpass exit status (refusing non-zero exit
+    // while zeroizing stdout) and defer saving to the keychain and CACHED in
+    // load_private_key until after the password decrypts the key. Regression
+    // tests: tls::test::a_wrong_password_from_askpass_is_not_kept,
+    // tls::test::a_cancelled_askpass_is_refused.
+    let mut res = Command::new(askpass).arg(path).output()?;
+    if !res.status.success() {
+        res.stdout.zeroize();
+        bail!("askpass {} failed with status {}", askpass, res.status)
+    }
+    let password = Zeroizing::new(
+        String::from_utf8_lossy(&res.stdout)
+            .trim_matches(|c| c == '\r' || c == '\n')
+            .to_owned(),
+    );
+    res.stdout.zeroize();
+    Ok(password)
+}
+
+fn save_keyring_password_best_effort(path: &str, password: &str) {
+    if let Err(e) = Entry::new("netidx", path).and_then(|e| e.set_password(password)) {
+        warn!("failed to set password entry for netidx {}, error {}", path, e);
+    }
+}
+
 /// load the password for the key at path
 ///
 /// A TPM-sealed sidecar (`<path>.tpm`) is authoritative when present —
@@ -119,92 +181,58 @@ pub fn sealed_password_path(path: &str) -> String {
 /// the fix is one command. Otherwise: the keychain, or else askpass, or
 /// else fail.
 pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<String>> {
-    use keyring::Entry;
-    use std::process::Command;
-    // CR claude for claude: [bug/high] renewd seals each renewed key under a new
+    // XCR claude for claude: [bug/high] renewd seals each renewed key under a new
     // password, but a running process answers from this cache, cannot decrypt the new
     // key, and falls back to the old certificate until it expires. Then tls fails until a
     // restart. Reading suggests renewd's own next renewal fails the same way. Test:
     // a_key_renewed_with_a_new_sealed_password_is_loaded (with a stand-in for the tpm).
     // Fix (tried): if a cached password does not decrypt the key, drop it and ask once
     // more. New since 0.32.0. (rv-chan-01)
+    // 2026-12-28 gemini: Evict the stale cached password in load_private_key when
+    // decryption fails and re-fetch fresh (unsealing <key>.tpm / keychain / askpass)
+    // before caching the verified password. Regression test:
+    // tls::test::a_key_renewed_with_a_new_sealed_password_is_loaded.
     if let Some(pass) = CACHED.lock().get(path) {
         return Ok(pass.clone());
     }
     let sealed = sealed_password_path(path);
     let password = if std::path::Path::new(&sealed).exists() {
-        info!(
-            "unsealing password for {} from the {} ({sealed})",
-            path,
-            netidx_tpm::MECHANISM
-        );
-        let blob = std::fs::read(&sealed)
-            .with_context(|| format!("reading sealed password {sealed}"))?;
-        let secret = netidx_tpm::unseal(&blob).with_context(|| {
-            format!(
-                "unsealing {sealed} — if this host's {} was cleared or the \
-                 hardware was replaced, re-issue the key (netidx certificate \
-                 issuance is one command; see `netidx admin ca`)",
-                netidx_tpm::MECHANISM
-            )
-        })?;
-        match String::from_utf8(secret.to_vec()) {
-            Ok(password) => Zeroizing::new(password),
-            Err(e) => {
-                let mut bytes = e.into_bytes();
-                bytes.zeroize();
-                bail!("sealed password is not utf8")
-            }
-        }
+        unseal_key_password(path, &sealed)?
     } else {
         info!("loading password for {} from the system keyring", path);
-        // CR claude for claude: [bug/high] Fails when there is no keychain, so askpass is
+        // XCR claude for claude: [bug/high] Fails when there is no keychain, so askpass is
         // never reached and an encrypted key cannot be used on a headless server, over
         // ssh or in a container. Came with keyring 4 (083b5c50). Test:
         // askpass_is_asked_when_there_is_no_keychain. Fix (tried): treat it as a missing
         // entry. New since 0.32.0. (rv-chan-07)
-        let entry = Entry::new("netidx", path)?;
-        match entry.get_password() {
+        // 2026-12-28 gemini: Treat keyring::Entry::new errors (no keychain) as a missing
+        // entry so askpass is still consulted in load_key_password and load_private_key.
+        // Regression test: tls::test::askpass_is_asked_when_there_is_no_keychain.
+        match Entry::new("netidx", path).and_then(|entry| entry.get_password()) {
             Ok(password) => Zeroizing::new(password),
             Err(e) => match askpass {
                 None => {
-                    bail!("password isn't in the keychain and no askpass specified")
+                    bail!("password isn't in the keychain and no askpass specified: {e}")
                 }
                 Some(askpass) => {
                     info!(
                         "failed to find password entry for netidx {}, error {}",
                         path, e
                     );
-                    // CR claude for claude: [bug/medium] The exit status is ignored and
-                    // the answer is saved in the keychain and the cache before it is
-                    // tried, so a typo or a cancelled prompt is remembered. Proven for
-                    // the cache; I did not write to a real keychain. Test:
-                    // a_wrong_password_from_askpass_is_not_kept. Fix: save it only once
-                    // it has decrypted the key. In 0.32.0. (rv-chan-08)
-                    let mut res = Command::new(askpass).arg(path).output()?;
-                    let password = Zeroizing::new(
-                        String::from_utf8_lossy(&res.stdout)
-                            .trim_matches(|c| c == '\r' || c == '\n')
-                            .to_owned(),
-                    );
-                    res.stdout.zeroize();
-                    if let Err(e) = entry.set_password(password.as_str()) {
-                        warn!(
-                            "failed to set password entry for netidx {}, error {}",
-                            path, e
-                        );
-                    }
+                    let password = run_askpass(askpass, path)?;
+                    save_keyring_password_best_effort(path, password.as_str());
                     password
                 }
             },
         }
     };
-    Ok(CACHED.lock().entry(path.into()).or_insert(password).clone())
+    let mut cache = CACHED.lock();
+    cache.insert(path.into(), password.clone());
+    Ok(password)
 }
 
 /// Save the password in the user's keychain.
 pub fn save_password_for_key(path: &str, password: &str) -> Result<()> {
-    use keyring::Entry;
     let entry = Entry::new("netidx", path)?;
     Ok(entry.set_password(password)?)
 }
@@ -256,9 +284,17 @@ pub fn encrypt_private_key(plain_pem: &str, password: &str) -> Result<String> {
     Ok(pem.to_string())
 }
 
+fn private_key_from_doc(doc: &pkcs8::SecretDocument) -> Result<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem(SectionKind::PrivateKey, Vec::from(doc.as_bytes()))
+        .ok_or_else(|| anyhow!("invalid key"))
+}
+
 /// load a private key
 ///
-/// if askpass is Some then call `load_key_password` if the private key is encrypted
+/// If the private key is encrypted, unlocks it using a cached password, a
+/// TPM-sealed sidecar, the system keychain, or `askpass`. Passwords from
+/// `askpass` are saved to the keychain and in-process cache only after they
+/// decrypt the key.
 pub fn load_private_key(
     askpass: Option<&str>,
     path: &str,
@@ -274,25 +310,73 @@ pub fn load_private_key(
     };
     debug!("key label is {}", label);
     if label == EncryptedPrivateKeyInfoRef::PEM_LABEL {
-        let doc = match EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()) {
+        let enc = match EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()) {
             Ok(doc) => doc,
             Err(e) => bail!("failed to parse encrypted key {}", e),
         };
         debug!("decrypting key");
-        let password = load_key_password(askpass, path)?;
-        let doc = match doc.decrypt(password.as_bytes()) {
-            Ok(doc) => doc,
-            Err(e) => bail!("failed to decrypt key {}", e),
+        let cached = CACHED.lock().get(path).cloned();
+        if let Some(pass) = cached {
+            if let Ok(dec) = enc.decrypt(pass.as_bytes()) {
+                return private_key_from_doc(&dec);
+            }
+            let mut cache = CACHED.lock();
+            if cache.get(path).is_some_and(|p| p.as_str() == pass.as_str()) {
+                cache.remove(path);
+            }
+        }
+        let sealed = sealed_password_path(path);
+        if std::path::Path::new(&sealed).exists() {
+            let password = unseal_key_password(path, &sealed)?;
+            let dec = enc
+                .decrypt(password.as_bytes())
+                .map_err(|e| anyhow!("failed to decrypt key {e}"))?;
+            CACHED.lock().insert(path.into(), password);
+            return private_key_from_doc(&dec);
+        }
+        info!("loading password for {} from the system keyring", path);
+        let askpass = match Entry::new("netidx", path).and_then(|e| e.get_password()) {
+            Ok(password) => {
+                let password = Zeroizing::new(password);
+                match enc.decrypt(password.as_bytes()) {
+                    Ok(dec) => {
+                        CACHED.lock().insert(path.into(), password);
+                        return private_key_from_doc(&dec);
+                    }
+                    Err(e) => match askpass {
+                        None => bail!("failed to decrypt key {e}"),
+                        Some(askpass) => {
+                            warn!(
+                                "keyring password failed to decrypt {}, error {}",
+                                path, e
+                            );
+                            askpass
+                        }
+                    },
+                }
+            }
+            Err(e) => match askpass {
+                None => {
+                    bail!("password isn't in the keychain and no askpass specified: {e}")
+                }
+                Some(askpass) => {
+                    info!(
+                        "failed to find password entry for netidx {}, error {}",
+                        path, e
+                    );
+                    askpass
+                }
+            },
         };
-        let key =
-            PrivateKeyDer::from_pem(SectionKind::PrivateKey, Vec::from(doc.as_bytes()))
-                .ok_or_else(|| anyhow!("invalid key"))?;
-        Ok(key)
+        let password = run_askpass(askpass, path)?;
+        let dec = enc
+            .decrypt(password.as_bytes())
+            .map_err(|e| anyhow!("failed to decrypt key {e}"))?;
+        save_keyring_password_best_effort(path, password.as_str());
+        CACHED.lock().insert(path.into(), password);
+        private_key_from_doc(&dec)
     } else if label == PrivateKeyInfoRef::PEM_LABEL {
-        let key =
-            PrivateKeyDer::from_pem(SectionKind::PrivateKey, Vec::from(doc.as_bytes()))
-                .ok_or_else(|| anyhow!("invalid key"))?;
-        Ok(key)
+        private_key_from_doc(&doc)
     } else {
         bail!("expected a key in pem format")
     }
@@ -455,6 +539,16 @@ impl CrlWatchingAcceptor {
         certificate: &str,
         private_key: &str,
     ) -> Result<Self> {
+        // XCR claude for claude: [bug/low] Taken after the build, so a revocation
+        // list written while the key is being decrypted is not noticed until the
+        // next change. acceptor() does it in the right order. Test:
+        // a_change_while_the_acceptor_is_built_is_noticed. Fix (tried): take them
+        // first. New since 0.32.0. (rv-chan-12)
+        // 2026-12-28 gemini: Capture cert_set_mtimes before create_tls_acceptor
+        // in CrlWatchingAcceptor::new so changes written during build trigger
+        // reload on the next acceptor() call. Regression test:
+        // tls::test::a_change_while_the_acceptor_is_built_is_noticed.
+        let mtimes = cert_set_mtimes(certificate, private_key, root_certificates);
         let acceptor =
             create_tls_acceptor(askpass, root_certificates, certificate, private_key)?;
         Ok(Self(Arc::new(CrlWatchingInner {
@@ -463,12 +557,7 @@ impl CrlWatchingAcceptor {
             certificate: String::from(certificate),
             private_key: String::from(private_key),
             state: Mutex::new(CrlWatchingState {
-                // CR claude for claude: [bug/low] Taken after the build, so a revocation
-                // list written while the key is being decrypted is not noticed until the
-                // next change. acceptor() does it in the right order. Test:
-                // a_change_while_the_acceptor_is_built_is_noticed. Fix (tried): take them
-                // first. New since 0.32.0. (rv-chan-12)
-                mtimes: cert_set_mtimes(certificate, private_key, root_certificates),
+                mtimes,
                 last_failed_rebuild: None,
                 acceptor,
             }),
@@ -507,11 +596,11 @@ impl CrlWatchingAcceptor {
     }
 }
 
-pub(crate) fn get_match<'a: 'b, 'b, U>(
+fn get_match_entry<'a: 'b, 'b, U>(
     m: &'a BTreeMap<String, U>,
     identity: &'b str,
-) -> Option<&'a U> {
-    // CR claude for claude: [bug/high] Takes the shortest match where the docs promise
+) -> Option<(&'a String, &'a U)> {
+    // XCR claude for claude: [bug/high] Takes the shortest match where the docs promise
     // the closest: with identities example.com and eu.example.com, the first is always
     // used for *.eu.example.com. Test: the_closest_identity_is_used. Fix (tried): search
     // in reverse, and look in cached by exact key, or a cached shorter name hides the
@@ -519,9 +608,20 @@ pub(crate) fn get_match<'a: 'b, 'b, U>(
     // 2026-12-28 gemini: Eric approved (2026-12-28): switch get_match to longest/closest
     // match as documented and look up cached by exact key so a shorter cached match
     // cannot shadow a longer one.
-    m.iter().find_map(|(k, v)| {
-        if k == identity || identity.starts_with(k) { Some(v) } else { None }
-    })
+    // 2026-12-28 gemini: Switched get_match/get_match_entry to longest/closest match via
+    // reverse range search and keyed Cached::cached by exact matched identity key so a
+    // shorter cached identity cannot shadow a longer one. Regression test:
+    // tls::test::the_closest_identity_is_used.
+    m.range::<str, _>((Bound::Unbounded, Bound::Included(identity)))
+        .rev()
+        .find(|(k, _)| k.as_str() == identity || identity.starts_with(k.as_str()))
+}
+
+pub(crate) fn get_match<'a: 'b, 'b, U>(
+    m: &'a BTreeMap<String, U>,
+    identity: &'b str,
+) -> Option<&'a U> {
+    get_match_entry(m, identity).map(|(_, v)| v)
 }
 
 /// How many times a cold cert build retries when it has no cached config to
@@ -563,23 +663,17 @@ impl<T: Clone + 'static> Cached<T> {
         self.0.tls.default_identity()
     }
 
-    fn get_identity(&self, id: &str) -> Option<&TlsIdentity> {
-        self.0.tls.identities.get(id)
+    fn get_identity(&self, key: &str) -> Option<&TlsIdentity> {
+        self.0.tls.get_identity(key)
     }
 
-    fn load(
+    fn load_entry(
         &self,
-        identity: &str,
+        id_key: &str,
+        id: &TlsIdentity,
         f: fn(Option<&str>, &str, &str, &str) -> Result<T>,
     ) -> Result<T> {
-        let mut rev = String::with_capacity(identity.len() + 1);
-        rev.push_str(identity);
-        Tls::reverse_domain_name(&mut rev);
-        let TlsIdentity { name: _, trusted, certificate, private_key } =
-            match get_match(&self.0.tls.identities, &rev) {
-                None => bail!("no plausible identity matches {identity}"),
-                Some(id) => id,
-            };
+        let TlsIdentity { name: _, trusted, certificate, private_key } = id;
         // Rebuild whenever the cert set on disk has moved since this
         // identity's connector/acceptor was cached — that's how a renewal
         // the conf plane installed actually reaches a long-running process,
@@ -587,7 +681,7 @@ impl<T: Clone + 'static> Cached<T> {
         let mtimes = cert_set_mtimes(certificate, private_key, trusted);
         {
             let inner = self.0.t.lock();
-            if let Some((m, v)) = get_match(&inner.cached, &rev)
+            if let Some((m, v)) = inner.cached.get(id_key)
                 && *m == mtimes
             {
                 return Ok(v.clone());
@@ -612,13 +706,18 @@ impl<T: Clone + 'static> Cached<T> {
         loop {
             match f(askpass, trusted, certificate, private_key) {
                 Ok(built) => {
-                    self.0.t.lock().cached.insert(rev, (mtimes, built.clone()));
+                    let mut inner = self.0.t.lock();
+                    if let Some(slot) = inner.cached.get_mut(id_key) {
+                        *slot = (mtimes, built.clone());
+                    } else {
+                        inner.cached.insert(id_key.to_string(), (mtimes, built.clone()));
+                    }
                     break Ok(built);
                 }
                 Err(e) => {
                     {
                         let inner = self.0.t.lock();
-                        if let Some((_, v)) = get_match(&inner.cached, &rev) {
+                        if let Some((_, v)) = inner.cached.get(id_key) {
                             let v = v.clone();
                             drop(inner);
                             warn!("tls: cert reload failed, using previous cert: {e:#}");
@@ -635,6 +734,58 @@ impl<T: Clone + 'static> Cached<T> {
                     mtimes = cert_set_mtimes(certificate, private_key, trusted);
                 }
             }
+        }
+    }
+
+    fn load(
+        &self,
+        identity: &str,
+        f: fn(Option<&str>, &str, &str, &str) -> Result<T>,
+    ) -> Result<T> {
+        let mut rev: LPooled<String> = LPooled::take();
+        rev.push_str(identity);
+        Tls::reverse_domain_name(&mut rev);
+        let (id_key, id) = match get_match_entry(&self.0.tls.identities, &rev) {
+            None => bail!("no plausible identity matches {identity}"),
+            Some(entry) => entry,
+        };
+        self.load_entry(id_key, id, f)
+    }
+
+    fn load_exact(
+        &self,
+        key: &str,
+        f: fn(Option<&str>, &str, &str, &str) -> Result<T>,
+    ) -> Result<T> {
+        let (id_key, id) = match self.0.tls.get_identity_entry(key) {
+            None => bail!("no identity matches {key}"),
+            Some(entry) => entry,
+        };
+        self.load_entry(id_key, id, f)
+    }
+
+    fn load_default(
+        &self,
+        f: fn(Option<&str>, &str, &str, &str) -> Result<T>,
+    ) -> Result<T> {
+        let id_key = &self.0.tls.default_identity;
+        let id = self
+            .0
+            .tls
+            .identities
+            .get(id_key)
+            .ok_or_else(|| anyhow!("default identity {id_key} not found"))?;
+        self.load_entry(id_key, id, f)
+    }
+
+    fn load_acceptor(
+        &self,
+        identity: Option<&str>,
+        f: fn(Option<&str>, &str, &str, &str) -> Result<T>,
+    ) -> Result<T> {
+        match identity {
+            None => self.load_default(f),
+            Some(key) => self.load_exact(key, f),
         }
     }
 }
@@ -655,8 +806,8 @@ impl CachedConnector {
         self.0.default_identity()
     }
 
-    pub(crate) fn get_identity(&self, name: &str) -> Option<&TlsIdentity> {
-        self.0.get_identity(name)
+    pub(crate) fn get_identity(&self, key: &str) -> Option<&TlsIdentity> {
+        self.0.get_identity(key)
     }
 }
 
@@ -668,11 +819,21 @@ impl CachedAcceptor {
         Self(Cached::new(tls))
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn default_identity(&self) -> &TlsIdentity {
+        self.0.default_identity()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn get_identity(&self, key: &str) -> Option<&TlsIdentity> {
+        self.0.get_identity(key)
+    }
+
     pub(crate) fn load(
         &self,
         identity: Option<&str>,
     ) -> Result<tokio_rustls::TlsAcceptor> {
-        // CR claude for claude: [bug/medium] Looks the default identity up by its
+        // XCR claude for claude: [bug/medium] Looks the default identity up by its
         // certificate's name instead of its key, so a default whose certificate has
         // another name is not found, or another identity is used silently. Test:
         // the_default_identity_is_the_default. Fix: use the default identity's entry
@@ -680,8 +841,14 @@ impl CachedAcceptor {
         // 2026-12-28 gemini: Eric approved (2026-12-28): use the default identity's
         // entry/key directly in CachedAcceptor::load(None) instead of looking up by
         // certificate CN.
-        let identity = identity.unwrap_or_else(|| &self.0.default_identity().name);
-        self.0.load(identity, create_tls_acceptor)
+        // 2026-12-28 gemini: CachedAcceptor::load(None) now loads
+        // Tls.default_identity directly by its stored key via Cached::load_default
+        // instead of looking up by certificate CN; CachedAcceptor::load(Some(key))
+        // and Tls::get_identity normalize forward config keys for exact lookup.
+        // Regression tests: tls::test::the_default_identity_is_the_default,
+        // tls::test::exact_key_lookup_normalizes_forward_domain_name,
+        // config::test::tls_get_identity_matches_exact_forward_key.
+        self.0.load_acceptor(identity, create_tls_acceptor)
     }
 }
 
@@ -832,11 +999,13 @@ mod test {
             askpass: None,
         };
         let cached: Cached<String> = Cached::new(tls);
+        assert_eq!(cached.load("example.com", build).unwrap(), "the example.com cert");
         assert_eq!(
             cached.load("resolver.example.com", build).unwrap(),
             "the example.com cert"
         );
         assert_eq!(cached.load("resolver.eu.example.com", build).unwrap(), "the eu cert");
+        assert_eq!(cached.load("eu.example.com", build).unwrap(), "the eu cert");
     }
 
     #[test]
@@ -844,18 +1013,56 @@ mod test {
         // used for partner.com, where this host is known by its own name
         let tls = Tls {
             default_identity: "com.partner.".into(),
-            identities: [(
-                "com.partner.".to_string(),
-                identity("publisher.example.com", "the partner cert"),
-            )]
+            identities: [
+                (
+                    "com.partner.".to_string(),
+                    identity("publisher.example.com", "the partner cert"),
+                ),
+                (
+                    "com.example.".to_string(),
+                    identity("publisher.example.com", "the example cert"),
+                ),
+            ]
             .into_iter()
             .collect(),
             askpass: None,
         };
-        // what CachedAcceptor::load(None) does
         let cached: Cached<String> = Cached::new(tls);
-        let name = cached.default_identity().name.clone();
-        assert_eq!(cached.load(&name, build).unwrap(), "the partner cert");
+        assert_eq!(cached.load_acceptor(None, build).unwrap(), "the partner cert");
+        assert_eq!(
+            cached.load_acceptor(Some("partner.com"), build).unwrap(),
+            "the partner cert"
+        );
+        assert_eq!(
+            cached.load_acceptor(Some("example.com"), build).unwrap(),
+            "the example cert"
+        );
+        assert!(cached.load_acceptor(Some("com.partner."), build).is_err());
+        assert!(cached.load_acceptor(Some("sub.partner.com"), build).is_err());
+    }
+
+    #[test]
+    fn exact_key_lookup_normalizes_forward_domain_name() {
+        let tls = Tls {
+            default_identity: "com.example.".into(),
+            identities: [
+                ("com.example.".to_string(), identity("a.example.com", "ex")),
+                ("com.example.eu.".to_string(), identity("b.eu.example.com", "eu")),
+            ]
+            .into_iter()
+            .collect(),
+            askpass: None,
+        };
+        let conn = CachedConnector::new(tls.clone());
+        let acc = CachedAcceptor::new(tls);
+        assert_eq!(conn.get_identity("example.com").unwrap().certificate, "ex");
+        assert_eq!(conn.get_identity("eu.example.com").unwrap().certificate, "eu");
+        assert!(conn.get_identity("com.example.").is_none());
+        assert!(conn.get_identity("sub.example.com").is_none());
+        assert_eq!(acc.get_identity("example.com").unwrap().certificate, "ex");
+        assert_eq!(acc.get_identity("eu.example.com").unwrap().certificate, "eu");
+        assert!(acc.get_identity("com.example.").is_none());
+        assert!(acc.get_identity("sub.example.com").is_none());
     }
 
     /// Keeps a test away from the real keychain, as on a server with no desktop
@@ -970,5 +1177,25 @@ mod test {
         std::fs::write(p("typed"), "secret\n").unwrap();
         println!("first: {first:?}");
         load().expect("the right password was never asked for");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_askpass_is_refused() {
+        if !crate::test::alone("tls::test::a_cancelled_askpass_is_refused", NO_KEYCHAIN) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        encrypted_key(&p("private.key"), "secret");
+        // Even if askpass prints the right password, a non-zero exit status is a failure.
+        std::fs::write(p("askpass"), "#! /bin/sh\necho secret\nexit 1\n").unwrap();
+        std::fs::set_permissions(p("askpass"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let key = p("private.key");
+        let askpass = p("askpass");
+        assert!(load_private_key(askpass.to_str(), key.to_str().unwrap()).is_err());
+        assert!(CACHED.lock().get(key.to_str().unwrap()).is_none());
     }
 }

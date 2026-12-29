@@ -82,6 +82,7 @@ pub(super) fn maybe_run_local_resolver() -> Result<()> {
                 self,
                 config::{self, file},
             };
+            listener.set_nonblocking(true)?;
             let listener = TcpListener::from_std(listener)?;
             let addr = listener.local_addr()?;
             let cfg = file::ConfigBuilder::default()
@@ -105,12 +106,12 @@ fn open_out(tmp: &PathBuf, name: &str) -> Result<File> {
 }
 
 #[cfg(windows)]
-fn start_local_resolver(l: TcpListener) -> Result<()> {
+fn start_local_resolver(l: std::net::TcpListener) -> Result<()> {
     use std::{
         os::{
             raw::c_void,
             windows::{
-                io::{AsRawSocket, FromRawHandle},
+                io::{AsRawSocket, FromRawHandle, IntoRawSocket},
                 process::CommandExt,
             },
         },
@@ -128,12 +129,17 @@ fn start_local_resolver(l: TcpListener) -> Result<()> {
     let td = TempDir::new("netidx_resolver")?.into_path();
     let stdout = Stdio::from(open_out(&td, "stdout")?);
     let stderr = Stdio::from(open_out(&td, "stderr")?);
+    // XCR claude for claude: [bug/low] Stdio takes ownership of the handle and closes
+    // it, and l closes it again when it is dropped. Read, not tested. Fix:
+    // into_raw_socket. (rv-chan-24)
+    // 2026-12-28 gemini: Transfer socket ownership on Windows in
+    // start_local_resolver via l.into_raw_socket() into Stdio::from_raw_handle after
+    // fallible setup succeeds so the handle is not double-closed. Verified by
+    // x86_64-pc-windows-gnu cross-check (0 errors, 0 warnings).
+    let stdin = unsafe { Stdio::from_raw_handle(l.into_raw_socket() as *mut c_void) };
     Command::new(exe)
         .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
-        // CR claude for claude: [bug/low] Stdio takes ownership of the handle and closes
-        // it, and l closes it again when it is dropped. Read, not tested. Fix:
-        // into_raw_socket. (rv-chan-24)
-        .stdin(unsafe { Stdio::from_raw_handle(raw_handle) })
+        .stdin(stdin)
         .env(VAR_WE_ARE_RESOLVER, "true")
         .env(VAR_RESOLVER_TMPDIR, &td)
         .stdout(stdout)
@@ -143,13 +149,12 @@ fn start_local_resolver(l: TcpListener) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn start_local_resolver(l: TcpListener) -> Result<PathBuf> {
+fn start_local_resolver(l: std::net::TcpListener) -> Result<PathBuf> {
     use daemonize::{Daemonize, Outcome, Stdio};
     use std::os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{FromRawFd, IntoRawFd},
         unix::process::CommandExt,
     };
-    let raw_fd = l.as_raw_fd();
     let current_exe = env::current_exe()?;
     let td = TempDir::new("netidx_resolver")?.into_path();
     let stdout = Stdio::from(open_out(&td, "stdout")?);
@@ -165,6 +170,7 @@ fn start_local_resolver(l: TcpListener) -> Result<PathBuf> {
             Ok(td)
         }
         Outcome::Child(_) => {
+            let raw_fd = l.into_raw_fd();
             let err = Command::new(current_exe)
                 .env(VAR_WE_ARE_RESOLVER, "true")
                 .env(VAR_RESOLVER_TMPDIR, &td)
@@ -176,10 +182,10 @@ fn start_local_resolver(l: TcpListener) -> Result<PathBuf> {
     }
 }
 
-pub(super) async fn find_or_start_resolver() -> Result<Config> {
+pub(super) fn find_or_start_resolver() -> Result<Config> {
     let port = get_env_as::<u16>(VAR_RESOLVER_PORT, DEFAULT_PORT);
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-    match TcpListener::bind(addr).await {
+    match std::net::TcpListener::bind(addr) {
         Ok(l) => {
             start_local_resolver(l)?;
             client_cfg_for_addr(addr)
@@ -188,5 +194,20 @@ pub(super) async fn find_or_start_resolver() -> Result<Config> {
             ErrorKind::AddrInUse => client_cfg_for_addr(addr),
             _ => bail!(e),
         },
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[tokio::test]
+    async fn std_listener_converts_to_tokio_after_set_nonblocking() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(listener)?;
+        assert_eq!(listener.local_addr()?, addr);
+        Ok(())
     }
 }

@@ -25,7 +25,11 @@ use std::{
     fmt::Debug,
     mem,
     ops::{Deref, DerefMut},
-    sync::{Arc, LazyLock},
+    pin::Pin,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -42,6 +46,9 @@ const KEPT: usize = 10;
 const LEN_MASK: u32 = 0x7FFFFFFF;
 const MAX_BATCH: usize = 0x3FFFFFFF;
 const ENC_MASK: u32 = 0x80000000;
+/// Grace period `flush_task` gets to drain already-queued batches after a
+/// normal drop of `WriteChannel` / `Channel`.
+const DRAIN_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub struct K5CtxWrap<C: K5Ctx + Debug + Send + 'static>(Arc<Mutex<C>>);
@@ -68,7 +75,7 @@ impl<C: K5Ctx + Debug + Send + 'static> Deref for K5CtxWrap<C> {
 
 /// Write a single, small, unencrypted message to the specified socket,
 /// length-prefixed (4-byte big-endian). Intended for connection
-/// initialization before the encrypted [`Channel`] is established — e.g.
+/// initialization before the encrypted `Channel` is established — e.g.
 /// the resolver's plaintext version/hello preamble. Pairs with
 /// [`read_raw`].
 pub async fn write_raw<T: Pack, S: AsyncWrite + Unpin>(
@@ -121,6 +128,7 @@ async fn flush_buf<B: Buf, S: AsyncWrite + Send + 'static>(
     soc: &mut WriteHalf<S>,
     buf: B,
     encrypted: bool,
+    bytes_written: &AtomicU64,
 ) -> Result<()> {
     let len = if encrypted {
         buf.remaining() as u32 | ENC_MASK
@@ -132,10 +140,47 @@ async fn flush_buf<B: Buf, S: AsyncWrite + Send + 'static>(
     while buf.has_remaining() {
         let i = buf.remaining();
         soc.write_buf(&mut buf).await?;
-        trace!("flush_buf wrote {}", i - buf.remaining());
+        let wrote = i - buf.remaining();
+        if wrote == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write zero byte into writer",
+            )
+            .into());
+        }
+        bytes_written.fetch_add(wrote as u64, Ordering::Relaxed);
+        trace!("flush_buf wrote {}", wrote);
     }
     soc.flush().await?;
     Ok(())
+}
+
+async fn flush_with_stop<B: Buf, S: AsyncWrite + Send + 'static>(
+    soc: &mut WriteHalf<S>,
+    buf: B,
+    encrypted: bool,
+    bytes_written: &AtomicU64,
+    drain_grace: Duration,
+    stop: &mut future::Fuse<oneshot::Receiver<()>>,
+    draining: &mut bool,
+    mut deadline: Pin<&mut time::Sleep>,
+) -> Result<()> {
+    let flush = flush_buf(soc, buf, encrypted, bytes_written);
+    tokio::pin!(flush);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut flush => return res,
+            r = &mut *stop, if !*draining => match r {
+                Ok(()) => bail!("channel aborted"),
+                Err(_) => {
+                    *draining = true;
+                    deadline.as_mut().reset(time::Instant::now() + drain_grace);
+                }
+            },
+            _ = &mut deadline, if *draining => bail!("drain grace period expired"),
+        }
+    }
 }
 
 /// Have glibc hold on to freed memory. By default it returns the top of the
@@ -184,9 +229,12 @@ impl OutBuf {
 fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>(
     ctx: Option<K5CtxWrap<C>>,
     mut soc: WriteHalf<S>,
+    stop: oneshot::Receiver<()>,
+    bytes_written: Arc<AtomicU64>,
+    drain_grace: Duration,
 ) -> Sender<GPooled<OutBuf>> {
     let (tx, mut rx) = mpsc::channel::<GPooled<OutBuf>>(3);
-    // CR claude for claude: [bug/medium] Dropping the channel does not interrupt a flush,
+    // XCR claude for claude: [bug/medium] Dropping the channel does not interrupt a flush,
     // so a client dropped for not reading keeps its socket, this task and up to five
     // batches for as long as its tcp connection lasts, and no longer counts toward the
     // limit. Tests: a_client_dropped_for_not_reading_is_disconnected,
@@ -197,20 +245,71 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
     // period to drain queued batches on normal WriteChannel/Channel drop, plus an
     // immediate abort() used when dropping a peer that already timed out or errored so
     // kicked clients release their socket and buffers immediately.
+    // 2026-12-28 gemini: Added 60s drain grace (DRAIN_GRACE) on normal
+    // WriteChannel/Channel drop, immediate abort() on WriteChannel/ReadChannel/Channel,
+    // and flush_progress_timeout() resetting on chunk/byte progress and aborting on
+    // stall. Regression tests:
+    // channel::test::a_dropped_channel_lets_go_of_a_peer_that_stopped_reading,
+    // channel::test::a_dropped_channel_drains_queued_batches_within_grace_period,
+    // channel::test::an_aborted_channel_releases_its_peer_immediately,
+    // channel::test::flush_progress_timeout_resets_on_progress_and_aborts_on_stall.
     task::spawn(async move {
+        let mut stop = stop.fuse();
+        let mut draining = false;
+        let deadline = time::sleep(Duration::ZERO);
+        tokio::pin!(deadline);
         let res = loop {
-            match rx.next().await {
-                None => break Ok(()),
-                Some(mut data) => match ctx {
-                    None => try_cf!(flush_buf(&mut soc, &data.0[..], false).await),
-                    Some(ref ctx) => {
-                        let len = data.0.len();
-                        let msg = try_cf!(ctx.lock().wrap_iov(true, data.0.split()));
-                        try_cf!(flush_buf(&mut soc, msg, true).await);
-                        // msg shared this memory, and is gone
-                        let _ = data.0.try_reclaim(len);
+            let mut data = tokio::select! {
+                biased;
+                r = &mut stop, if !draining => match r {
+                    Ok(()) => break Err(anyhow!("channel aborted")),
+                    Err(_) => {
+                        draining = true;
+                        deadline.as_mut().reset(time::Instant::now() + drain_grace);
+                        continue;
                     }
                 },
+                _ = &mut deadline, if draining => {
+                    break Err(anyhow!("drain grace period expired"))
+                }
+                next = rx.next() => match next {
+                    None => break Ok(()),
+                    Some(data) => data,
+                },
+            };
+            match ctx {
+                None => try_cf!(
+                    flush_with_stop(
+                        &mut soc,
+                        &data.0[..],
+                        false,
+                        &bytes_written,
+                        drain_grace,
+                        &mut stop,
+                        &mut draining,
+                        deadline.as_mut(),
+                    )
+                    .await
+                ),
+                Some(ref ctx) => {
+                    let len = data.0.len();
+                    let msg = try_cf!(ctx.lock().wrap_iov(true, data.0.split()));
+                    try_cf!(
+                        flush_with_stop(
+                            &mut soc,
+                            msg,
+                            true,
+                            &bytes_written,
+                            drain_grace,
+                            &mut stop,
+                            &mut draining,
+                            deadline.as_mut(),
+                        )
+                        .await
+                    );
+                    // msg shared this memory, and is gone
+                    let _ = data.0.try_reclaim(len);
+                }
             }
         };
         info!("flush task shutting down {:?}", res)
@@ -220,6 +319,10 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
 
 pub(crate) struct WriteChannel {
     to_flush: Sender<GPooled<OutBuf>>,
+    /// Sending `()` cancels `flush_task` immediately; dropping starts the
+    /// drain grace period.
+    stop: Option<oneshot::Sender<()>>,
+    bytes_written: Arc<AtomicU64>,
     /// Batches with no room for another message, oldest first.
     full: VecDeque<GPooled<OutBuf>>,
     buf: GPooled<OutBuf>,
@@ -233,11 +336,48 @@ impl WriteChannel {
         ctx: Option<K5CtxWrap<C>>,
         socket: WriteHalf<S>,
     ) -> WriteChannel {
+        Self::new_with_drain_grace(ctx, socket, DRAIN_GRACE)
+    }
+
+    fn new_with_drain_grace<
+        C: K5Ctx + Debug + Send + 'static,
+        S: AsyncWrite + Send + 'static,
+    >(
+        ctx: Option<K5CtxWrap<C>>,
+        socket: WriteHalf<S>,
+        drain_grace: Duration,
+    ) -> WriteChannel {
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let bytes_written = Arc::new(AtomicU64::new(0));
         WriteChannel {
-            to_flush: flush_task(ctx, socket),
+            to_flush: flush_task(
+                ctx,
+                socket,
+                stop_rx,
+                Arc::clone(&bytes_written),
+                drain_grace,
+            ),
+            stop: Some(stop_tx),
+            bytes_written,
             full: VecDeque::new(),
             buf: OutBuf::none(),
         }
+    }
+
+    /// Immediately cancel the background flush task and drop all queued
+    /// outgoing batches, releasing the socket and buffers without waiting for
+    /// the normal drop drain grace period.
+    #[allow(dead_code)]
+    pub(crate) fn abort(&mut self) {
+        self.clear();
+        self.to_flush.close_channel();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.stop.is_none()
     }
 
     /// Queue a message for sending. This only encodes the message and
@@ -323,6 +463,43 @@ impl WriteChannel {
     /// have been sent.
     pub(crate) async fn flush_timeout(&mut self, timeout: Duration) -> Result<()> {
         Ok(time::timeout(timeout, self.flush()).await??)
+    }
+
+    /// Initiate sending all outgoing messages, resetting `timeout` whenever a
+    /// queued chunk is accepted by `flush_task` or `flush_task` makes socket
+    /// write progress. Aborts the channel and returns an error if `timeout`
+    /// elapses with no progress.
+    #[allow(dead_code)]
+    pub(crate) async fn flush_progress_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<()> {
+        loop {
+            if self.try_flush()? {
+                return Ok(());
+            }
+            let mut progress = self.bytes_written.load(Ordering::Relaxed);
+            loop {
+                match time::timeout(
+                    timeout,
+                    future::poll_fn(|cx| self.to_flush.poll_ready(cx)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => break,
+                    Ok(Err(_)) => bail!("can't flush to closed connection"),
+                    Err(_) => {
+                        let now = self.bytes_written.load(Ordering::Relaxed);
+                        if now != progress {
+                            progress = now;
+                            continue;
+                        }
+                        self.abort();
+                        bail!("flush timed out")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -509,7 +686,7 @@ fn read_task<C: K5Ctx + Debug + Send + 'static, S: AsyncRead + Send + 'static>(
 
 pub(crate) struct ReadChannel {
     buf: PBuf,
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
     incoming: stream::Fuse<Receiver<PBuf>>,
 }
 
@@ -524,9 +701,19 @@ impl ReadChannel {
         let (stop_tx, stop_rx) = oneshot::channel();
         ReadChannel {
             buf: PBuf::default(),
-            _stop: stop_tx,
+            stop: Some(stop_tx),
             incoming: read_task(stop_rx, socket, k5ctx).fuse(),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn abort(&mut self) {
+        self.buf = PBuf::empty();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.incoming.get_mut().close();
+        while self.incoming.get_mut().try_recv().is_ok() {}
     }
 
     /// Read a load of bytes from the socket into the read buffer
@@ -608,6 +795,22 @@ impl Channel {
         }
     }
 
+    #[cfg(test)]
+    fn new_with_drain_grace<
+        C: K5Ctx + Debug + Send + 'static,
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    >(
+        k5ctx: Option<K5CtxWrap<C>>,
+        socket: S,
+        drain_grace: Duration,
+    ) -> Channel {
+        let (rh, wh) = io::split(socket);
+        Channel {
+            read: ReadChannel::new(k5ctx.clone(), rh),
+            write: WriteChannel::new_with_drain_grace(k5ctx, wh, drain_grace),
+        }
+    }
+
     pub(crate) fn split(self) -> (ReadChannel, WriteChannel) {
         (self.read, self.write)
     }
@@ -640,6 +843,24 @@ impl Channel {
 
     pub(crate) async fn flush_timeout(&mut self, timeout: Duration) -> Result<(), Error> {
         self.write.flush_timeout(timeout).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn flush_progress_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let res = self.write.flush_progress_timeout(timeout).await;
+        if res.is_err() && self.write.is_aborted() {
+            self.read.abort();
+        }
+        res
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn abort(&mut self) {
+        self.write.abort();
+        self.read.abort();
     }
 
     pub(crate) async fn receive<T: Pack + Debug>(&mut self) -> Result<T, Error> {
@@ -788,16 +1009,95 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dropped_channel_lets_go_of_a_peer_that_stopped_reading() {
+        assert_eq!(DRAIN_GRACE, Duration::from_secs(60));
+        let (a, mut peer) = io::duplex(1000);
+        let mut con = Channel::new_with_drain_grace::<ClientCtx, DuplexStream>(
+            None,
+            a,
+            Duration::from_millis(300),
+        );
+        con.send_one(&message(0, 100_000)).await.unwrap();
+        drop(con);
+        // Within the drain grace period the socket is still held for draining.
+        time::sleep(Duration::from_millis(120)).await;
+        assert!(peer.write_u8(0).await.is_ok());
+        // Once the drain grace period expires, flush_task drops the socket.
+        time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            peer.write_u8(0).await.is_err(),
+            "after the drain grace period the socket is still open"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_channel_drains_queued_batches_within_grace_period() -> Result<()> {
+        let (a, b) = io::duplex(1000);
+        let mut write = Channel::new::<ClientCtx, DuplexStream>(None, a);
+        let (mut read, _wb) = Channel::new::<ClientCtx, DuplexStream>(None, b).split();
+        let expected = message(7, 100_000);
+        write.send_one(&expected).await?;
+        drop(write);
+        time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(read.receive::<Bytes>().await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_aborted_channel_releases_its_peer_immediately() {
         let (a, mut peer) = io::duplex(1000);
         let mut con = Channel::new::<ClientCtx, DuplexStream>(None, a);
         con.send_one(&message(0, 100_000)).await.unwrap();
-        drop(con);
-        time::sleep(Duration::from_secs(20)).await;
-        // the peer has read nothing. A write fails once our end is gone.
+        con.abort();
+        time::sleep(Duration::from_millis(50)).await;
         assert!(
             peer.write_u8(0).await.is_err(),
-            "20 s after the channel was dropped its socket is still open"
+            "an aborted channel did not release its socket immediately"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flush_progress_timeout_resets_on_progress_and_aborts_on_stall() -> Result<()>
+    {
+        // Slow-but-live peer: total transfer takes well over the 250ms timeout,
+        // but keeps making progress within each 250ms window.
+        let (a, b) = io::duplex(4 * 1024);
+        let mut con = Channel::new::<ClientCtx, DuplexStream>(None, a);
+        let (mut read, _wb) = Channel::new::<ClientCtx, DuplexStream>(None, b).split();
+        let count = 8usize;
+        let size = 32 * 1024;
+        let reader = task::spawn(async move {
+            for i in 0..count {
+                time::sleep(Duration::from_millis(80)).await;
+                let got = read.receive::<Bytes>().await?;
+                assert_eq!(got, message(i, size));
+            }
+            Ok::<_, Error>(())
+        });
+        for i in 0..count {
+            con.queue_send(&message(i, size))?;
+            con.flush_progress_timeout(Duration::from_millis(250)).await?;
+        }
+        reader.await??;
+
+        // Stalled peer: stops reading completely; flush_progress_timeout times
+        // out and immediately aborts the channel.
+        let (a, mut peer) = io::duplex(1000);
+        let mut con = Channel::new::<ClientCtx, DuplexStream>(None, a);
+        let mut timed_out = false;
+        for i in 0..10 {
+            con.queue_send(&message(i, 100_000))?;
+            if con.flush_progress_timeout(Duration::from_millis(150)).await.is_err() {
+                timed_out = true;
+                break;
+            }
+        }
+        assert!(timed_out, "stalled peer should trigger flush_progress_timeout");
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            peer.write_u8(0).await.is_err(),
+            "timed-out flush_progress_timeout did not abort the channel immediately"
+        );
+        Ok(())
     }
 
     #[test]

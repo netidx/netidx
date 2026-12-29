@@ -171,15 +171,16 @@ fn pipe_name(seed: &str) -> Result<String> {
 /// the friendly names an operator writes in a perms file
 /// (`Administrators`, `Users`, …).
 fn local_groups(user: &str) -> Result<Vec<ArcStr>> {
-    // For a local-machine query, the SAM account name (the part after any
-    // `DOMAIN\`) is what NetUserGetLocalGroups expects.
-    // CR claude for claude: [bug/medium] Dropping the domain means a domain user is not
+    // XCR claude for claude: [bug/medium] Dropping the domain means a domain user is not
     // found, or gets the groups of a local account with the same name. Read, not tested.
     // Fix: ask with the full name. (rv-chan-23)
     // 2026-12-28 gemini: Eric approved (2026-12-28): pass the full user name (including
     // DOMAIN\) directly to NetUserGetLocalGroups instead of stripping the domain prefix.
-    let sam = user.rsplit('\\').next().unwrap_or(user);
-    let wuser = wide(sam);
+    // 2026-12-28 gemini: Pass full user name (including DOMAIN\) directly to
+    // NetUserGetLocalGroups in os::windows::local_groups instead of stripping the domain
+    // prefix. Verified by os::windows::test::wide_preserves_domain_prefix and
+    // x86_64-pc-windows-gnu cross-check (0 errors, 0 warnings).
+    let wuser = wide(user);
     let mut buf: *mut u8 = std::ptr::null_mut();
     let mut read = 0u32;
     let mut total = 0u32;
@@ -509,5 +510,17 @@ pub(crate) mod local_auth {
                 tries += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::wide;
+
+    #[test]
+    fn wide_preserves_domain_prefix() {
+        let w = wide(r"CORP\alice");
+        assert_eq!(w.last(), Some(&0));
+        assert_eq!(String::from_utf16(&w[..w.len() - 1]).unwrap(), r"CORP\alice");
     }
 }
