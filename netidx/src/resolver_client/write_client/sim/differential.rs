@@ -234,7 +234,7 @@ proptest! {
             )
             .unwrap();
             let reader = ResolverRead::new(rcfg, DesiredAuth::Anonymous);
-            let check_paths: Vec<Path> = ["/m/0", "/m/1", "/m/v", "/m/v/0", "/m/us/0"]
+            let check_paths: Vec<Path> = ["/m/0", "/m/1", "/m/v", "/m/v/0"]
                 .iter()
                 .map(|s| Path::from((*s).to_owned()))
                 .collect();

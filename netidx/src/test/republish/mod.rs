@@ -2246,11 +2246,13 @@ async fn a_resolver_that_stops_answering_is_given_up_on() {
         }
     });
     let w = writer(&[a]);
-    let publish = task::spawn(async move { w.publish([p("/t/x")]).await });
+    let w_ = w.clone();
+    let publish = task::spawn(async move { w_.publish([p("/t/x")]).await });
     time::sleep(Duration::from_secs(35)).await;
     publish.abort();
     let made = seen.load(Ordering::SeqCst);
     assert!(made > 1, "35 seconds without an answer and {made} connection made");
+    drop(w);
 }
 
 /// A publisher killed and started again takes the same port.

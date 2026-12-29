@@ -33,6 +33,26 @@ macro_rules! wt {
     }};
 }
 
+macro_rules! wt_con {
+    ($loc:expr, $con:expr, $e:expr) => {{
+        match wt!($loc, $e) {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                $con.abort();
+                return Err(e.into());
+            }
+            Err(e) => {
+                $con.abort();
+                return Err(e.into());
+            }
+        }
+    }};
+}
+
+/// Chunk size for republish and send batches so huge batches never deadlock
+/// full-duplex TCP buffers while still amortizing round-trips.
+const WIRE_CHUNK: usize = 8192;
+
 async fn connect_channel(
     resolver_addr: SocketAddr,
     resolver_auth: &Auth,
@@ -99,17 +119,33 @@ async fn connect_channel(
             match secret {
                 Some(secret) => {
                     debug!("reusing existing session");
-                    wt!("write local reuse", con.send_one(&hello(AuthWrite::Reuse)))??;
-                    wt!("auth challenge", auth_challenge(&mut con, secret))??;
-                    let r = wt!("recv local hello", con.receive::<ServerHelloWrite>())??;
+                    wt_con!(
+                        "write local reuse",
+                        con,
+                        con.send_one(&hello(AuthWrite::Reuse))
+                    );
+                    wt_con!("auth challenge", con, auth_challenge(&mut con, secret));
+                    let r = wt_con!(
+                        "recv local hello",
+                        con,
+                        con.receive::<ServerHelloWrite>()
+                    );
                     (con, r, false)
                 }
                 None => {
                     debug!("starting a new local auth session");
                     let tok = wt!("get local token", AuthClient::token(&*path))??;
-                    wt!("send local hello", con.send_one(&hello(AuthWrite::Local)))??;
-                    wt!("send local token", con.send_one(&tok))??;
-                    let r = wt!("recv local hello", con.receive::<ServerHelloWrite>())??;
+                    wt_con!(
+                        "send local hello",
+                        con,
+                        con.send_one(&hello(AuthWrite::Local))
+                    );
+                    wt_con!("send local token", con, con.send_one(&tok));
+                    let r = wt_con!(
+                        "recv local hello",
+                        con,
+                        con.receive::<ServerHelloWrite>()
+                    );
                     (con, r, true)
                 }
             }
@@ -132,8 +168,9 @@ async fn connect_channel(
                         channel::write_raw(&mut con, &hello(AuthWrite::Reuse))
                     )??;
                     let mut con = Channel::new(Some(ctx), con);
-                    wt!("krb5 auth challenge", auth_challenge(&mut con, secret))??;
-                    let r: ServerHelloWrite = wt!("recv krb5 hello", con.receive())??;
+                    wt_con!("krb5 auth challenge", con, auth_challenge(&mut con, secret));
+                    let r: ServerHelloWrite =
+                        wt_con!("recv krb5 hello", con, con.receive());
                     (con, r, false)
                 }
                 (None | Some(_), _) => {
@@ -151,7 +188,8 @@ async fn connect_channel(
                         .map_err(|e| PublishError::KrbError.err(e))?;
                     let ctx = K5CtxWrap::new(ctx);
                     let mut con = Channel::new(Some(ctx.clone()), con);
-                    let r: ServerHelloWrite = wt!("recv krb5 hello", con.receive())??;
+                    let r: ServerHelloWrite =
+                        wt_con!("recv krb5 hello", con, con.receive());
                     krb5_ctxs.lock().insert(resolver_addr, ctx);
                     (con, r, true)
                 }
@@ -182,16 +220,15 @@ async fn connect_channel(
                         "write tls hello reuse",
                         channel::write_raw(&mut con, &hello(AuthWrite::Reuse))
                     )??;
-                    let tls = ctx
-                        .connect(name, con)
-                        .await
+                    let tls = wt!("tls handshake reuse", ctx.connect(name, con))?
                         .map_err(|e| PublishError::TlsError.err(e))?;
                     let mut con = Channel::new::<
                         ClientCtx,
                         tokio_rustls::client::TlsStream<TcpStream>,
                     >(None, tls);
-                    wt!("tls auth challenge", auth_challenge(&mut con, secret))??;
-                    let r: ServerHelloWrite = wt!("recv tls hello", con.receive())??;
+                    wt_con!("tls auth challenge", con, auth_challenge(&mut con, secret));
+                    let r: ServerHelloWrite =
+                        wt_con!("recv tls hello", con, con.receive());
                     (con, r, false)
                 }
                 None => {
@@ -209,15 +246,14 @@ async fn connect_channel(
                     debug!("starting a new tls session for {}", publisher_name);
                     let h = hello(AuthWrite::Tls { name: publisher_name });
                     wt!("write tls hello", channel::write_raw(&mut con, &h))??;
-                    let tls = ctx
-                        .connect(name, con)
-                        .await
+                    let tls = wt!("tls handshake", ctx.connect(name, con))?
                         .map_err(|e| PublishError::TlsError.err(e))?;
                     let mut con = Channel::new::<
                         ClientCtx,
                         tokio_rustls::client::TlsStream<TcpStream>,
                     >(None, tls);
-                    let r: ServerHelloWrite = wt!("recv tls hello", con.receive())??;
+                    let r: ServerHelloWrite =
+                        wt_con!("recv tls hello", con, con.receive());
                     (con, r, true)
                 }
             }
@@ -227,16 +263,21 @@ async fn connect_channel(
     if let Some(refused) = r.refused {
         let e = PublishError::from(refused);
         warn!("resolver {:?} refused this publisher: {e}", resolver_addr);
+        con.abort();
         return Err(Error::from(e));
     }
     if ownership_check {
-        let secret: Secret = wt!("recv secret", con.receive())??;
+        let secret: Secret = wt_con!("recv secret", con, con.receive());
         {
             let mut secrets = secrets.write();
             secrets.insert(resolver_addr, secret.0);
             secrets.insert(r.resolver_id, secret.0);
         }
-        wt!("send ready for ownership check", con.send_one(&ReadyForOwnershipCheck))??;
+        wt_con!(
+            "send ready for ownership check",
+            con,
+            con.send_one(&ReadyForOwnershipCheck)
+        );
     }
     Ok((con, r))
 }
@@ -250,7 +291,7 @@ pub(super) async fn run_republish(
     (GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
     (Error, GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
 > {
-    // CR claude for claude: [bug/high] Nothing here has a timeout, nor do the two tls
+    // XCR claude for claude: [bug/high] Nothing here has a timeout, nor do the two tls
     // connects in connect() or the send in send_heartbeat. A resolver that accepts
     // and then goes quiet holds this connection for good, and if it is the only
     // member flushed() never returns. Test:
@@ -262,40 +303,109 @@ pub(super) async fn run_republish(
     // rather than one whole-republish deadline) so huge republishes making progress
     // never time out while a quiet resolver times out in 15s (aborting the channel on
     // timeout).
+    // 2026-12-28 gemini: Wrapped both TLS handshakes in connect_channel with HELLO_TO
+    // (15s), bounded run_republish and run_send (including ToWrite::Heartbeat
+    // flushes) with chunked Channel::flush_progress_timeout(HELLO_TO) and per-batch
+    // HELLO_TO reply timeouts, aborted the channel on timeout/error/stop across
+    // write_client/driver.rs and read_client.rs, and kept ResolverWrite alive across
+    // retries in a_resolver_that_stops_answering_is_given_up_on. Regression tests:
+    // test::republish::a_resolver_that_stops_answering_is_given_up_on,
+    // resolver_client::write_client::driver::tests::run_republish_progress_timeout_allows_slow_multi_batch_republish,
+    // resolver_client::write_client::driver::tests::run_republish_times_out_and_aborts_on_silent_resolver,
+    // resolver_client::write_client::driver::tests::run_send_times_out_and_aborts_on_stalled_peer.
+    run_republish_with_timeout(con, resolver_addr, prefix, entries, HELLO_TO).await
+}
+
+async fn run_republish_with_timeout(
+    con: &mut Channel,
+    resolver_addr: SocketAddr,
+    prefix: &[ToWrite],
+    entries: &[(PubKey, u64, ToWrite)],
+    timeout: Duration,
+) -> std::result::Result<
+    (GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
+    (Error, GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
+> {
     let mut prefix_replies = RAWFROMWRITEPOOL.take();
     let mut replies = REPUBLISH_REPLIES.take();
-    for msg in prefix.iter() {
-        if let Err(e) = con.queue_send(msg) {
-            return Err((e, prefix_replies, replies, false));
-        }
-    }
-    for (_, _, msg) in entries.iter() {
-        if let Err(e) = con.queue_send(msg) {
-            return Err((e, prefix_replies, replies, false));
-        }
-    }
-    let len = prefix.len() + entries.len();
-    if len == 0 {
+    let total = prefix.len() + entries.len();
+    if total == 0 {
         info!("connected to resolver {:?} for write", resolver_addr);
         return Ok((prefix_replies, replies, false));
     }
-    info!("write_con republishing: {} to {:?}", len, resolver_addr);
-    if let Err(e) = con.flush().await {
-        return Err((e, prefix_replies, replies, false));
-    }
-    for _ in 0..prefix.len() {
-        match con.receive().await {
-            Ok(r) => prefix_replies.push(r),
-            Err(e) => return Err((e, prefix_replies, replies, false)),
-        }
-    }
+    info!("write_con republishing: {} to {:?}", total, resolver_addr);
     let mut accepted = false;
-    for (key, seq, _) in entries.iter() {
-        match con.receive::<FromWrite>().await {
-            Ok(FromWrite::Published) => accepted = true,
-            Ok(r) => replies.push((key.clone(), *seq, r)),
-            Err(e) => return Err((e, prefix_replies, replies, accepted)),
+    let mut sent = 0usize;
+    let mut received = 0usize;
+    while sent < total {
+        let chunk_end = (sent + WIRE_CHUNK).min(total);
+        for idx in sent..chunk_end {
+            let msg = if idx < prefix.len() {
+                &prefix[idx]
+            } else {
+                &entries[idx - prefix.len()].2
+            };
+            if let Err(e) = con.queue_send(msg) {
+                con.abort();
+                return Err((e, prefix_replies, replies, accepted));
+            }
         }
+        if let Err(e) = con.flush_progress_timeout(timeout).await {
+            con.abort();
+            return Err((e, prefix_replies, replies, accepted));
+        }
+        let mut overflow = false;
+        while received < chunk_end {
+            let res = time::timeout(
+                timeout,
+                con.receive_batch_fn(|r: FromWrite| {
+                    if received < prefix.len() {
+                        prefix_replies.push(r);
+                        received += 1;
+                    } else if received < chunk_end {
+                        let (key, seq, _) = &entries[received - prefix.len()];
+                        match r {
+                            FromWrite::Published => accepted = true,
+                            r => replies.push((key.clone(), *seq, r)),
+                        }
+                        received += 1;
+                    } else {
+                        overflow = true;
+                    }
+                }),
+            )
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    if overflow {
+                        con.abort();
+                        return Err((
+                            anyhow!("unexpected extra replies during republish"),
+                            prefix_replies,
+                            replies,
+                            accepted,
+                        ));
+                    }
+                }
+                Ok(Err(e)) => {
+                    con.abort();
+                    return Err((e, prefix_replies, replies, accepted));
+                }
+                Err(_) => {
+                    warn!(
+                        "timeout while receiving republish replies from {resolver_addr:?}"
+                    );
+                    con.abort();
+                    return Err((
+                        anyhow!("republish timed out"),
+                        prefix_replies,
+                        replies,
+                        accepted,
+                    ));
+                }
+            }
+        }
+        sent = chunk_end;
     }
     Ok((prefix_replies, replies, accepted))
 }
@@ -304,15 +414,48 @@ async fn run_send(
     con: &mut Channel,
     batch: &[(u64, ToWrite)],
 ) -> Result<GPooled<Vec<FromWrite>>> {
-    let timeout = max(HELLO_TO, Duration::from_micros(batch.len() as u64 * 100));
-    for (_, m) in batch.iter() {
-        con.queue_send(m)?;
-    }
-    con.flush_timeout(timeout).await?;
-    let expected = batch.iter().filter(|(_, m)| !matches!(m, ToWrite::Heartbeat)).count();
+    run_send_with_timeout(con, batch, HELLO_TO).await
+}
+
+async fn run_send_with_timeout(
+    con: &mut Channel,
+    batch: &[(u64, ToWrite)],
+    timeout: Duration,
+) -> Result<GPooled<Vec<FromWrite>>> {
     let mut rx_batch = RAWFROMWRITEPOOL.take();
-    while rx_batch.len() < expected {
-        time::timeout(timeout, con.receive_batch(&mut *rx_batch)).await??;
+    for chunk in batch.chunks(WIRE_CHUNK) {
+        let mut chunk_expected = 0usize;
+        for (_, m) in chunk.iter() {
+            if let Err(e) = con.queue_send(m) {
+                con.abort();
+                return Err(e);
+            }
+            if !matches!(m, ToWrite::Heartbeat) {
+                chunk_expected += 1;
+            }
+        }
+        if let Err(e) = con.flush_progress_timeout(timeout).await {
+            con.abort();
+            return Err(e);
+        }
+        let target_len = rx_batch.len() + chunk_expected;
+        while rx_batch.len() < target_len {
+            match time::timeout(timeout, con.receive_batch(&mut *rx_batch)).await {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => {
+                    con.abort();
+                    return Err(e);
+                }
+                Err(_) => {
+                    con.abort();
+                    bail!("write batch timed out");
+                }
+            }
+        }
+        if rx_batch.len() > target_len {
+            con.abort();
+            bail!("unexpected extra replies during write batch");
+        }
     }
     Ok(rx_batch)
 }
@@ -387,74 +530,85 @@ async fn run_connection_task(
             cmd = cmd_rx.next().fuse() => match cmd {
                 None => break,
                 Some(ConCmd::Republish { op, prefix, entries }) => {
-                    let fut = run_republish(&mut channel, addr, &prefix, &entries).fuse();
-                    futures::pin_mut!(fut);
-                    select_biased! {
-                        _ = stop => {
-                            info!("write_con {:?} closed during republish", addr);
-                            break;
+                    let res = {
+                        let fut =
+                            run_republish(&mut channel, addr, &prefix, &entries).fuse();
+                        futures::pin_mut!(fut);
+                        select_biased! {
+                            _ = stop => None,
+                            res = fut => Some(res),
                         }
-                        res = fut => match res {
-                            Ok((prefix_replies, replies, accepted)) => {
+                    };
+                    let Some(res) = res else {
+                        info!("write_con {:?} closed during republish", addr);
+                        channel.abort();
+                        break;
+                    };
+                    match res {
+                        Ok((prefix_replies, replies, accepted)) => {
+                            let _ = in_tx.unbounded_send(Input::RepublishReplies {
+                                con: id,
+                                op,
+                                prefix_replies,
+                                replies,
+                                accepted,
+                                complete: true,
+                            });
+                        }
+                        Err((e, prefix_replies, replies, accepted)) => {
+                            if !prefix_replies.is_empty()
+                                || !replies.is_empty()
+                                || accepted
+                            {
                                 let _ = in_tx.unbounded_send(Input::RepublishReplies {
                                     con: id,
                                     op,
                                     prefix_replies,
                                     replies,
                                     accepted,
-                                    complete: true,
+                                    complete: false,
                                 });
                             }
-                            Err((e, prefix_replies, replies, accepted)) => {
-                                if !prefix_replies.is_empty()
-                                    || !replies.is_empty()
-                                    || accepted
-                                {
-                                    let _ = in_tx.unbounded_send(Input::RepublishReplies {
-                                        con: id,
-                                        op,
-                                        prefix_replies,
-                                        replies,
-                                        accepted,
-                                        complete: false,
-                                    });
-                                }
-                                krb5_ctxs.lock().remove(&addr);
-                                secrets.write().remove(&addr);
-                                warn!("write connection {:?} republish failed {}", addr, e);
-                                let _ = in_tx.unbounded_send(Input::Lost {
-                                    con: id,
-                                    reason: PublishError::ResolverUnreachable,
-                                });
-                                break;
-                            }
+                            krb5_ctxs.lock().remove(&addr);
+                            secrets.write().remove(&addr);
+                            warn!("write connection {:?} republish failed {}", addr, e);
+                            let _ = in_tx.unbounded_send(Input::Lost {
+                                con: id,
+                                reason: PublishError::ResolverUnreachable,
+                            });
+                            break;
                         }
                     }
                 }
                 Some(ConCmd::Send { op, batch }) => {
-                    let fut = run_send(&mut channel, &batch).fuse();
-                    futures::pin_mut!(fut);
-                    select_biased! {
-                        _ = stop => {
-                            info!("write_con {:?} closed during send", addr);
-                            break;
+                    let res = {
+                        let fut = run_send(&mut channel, &batch).fuse();
+                        futures::pin_mut!(fut);
+                        select_biased! {
+                            _ = stop => None,
+                            res = fut => Some(res),
                         }
-                        res = fut => match res {
-                            Ok(replies) => {
-                                let _ = in_tx.unbounded_send(Input::Replies {
-                                    con: id,
-                                    op,
-                                    replies,
-                                });
-                            }
-                            Err(e) => {
-                                warn!("write batch failed {}", e);
-                                let _ = in_tx.unbounded_send(Input::Lost {
-                                    con: id,
-                                    reason: PublishError::ResolverUnreachable,
-                                });
-                                break;
-                            }
+                    };
+                    let Some(res) = res else {
+                        info!("write_con {:?} closed during send", addr);
+                        channel.abort();
+                        break;
+                    };
+                    match res {
+                        Ok(replies) => {
+                            let _ = in_tx.unbounded_send(Input::Replies {
+                                con: id,
+                                op,
+                                replies,
+                            });
+                        }
+                        Err(e) => {
+                            warn!("write batch failed {}", e);
+                            let _ = in_tx.unbounded_send(Input::Lost {
+                                con: id,
+                                reason: PublishError::ResolverUnreachable,
+                            });
+                            break;
                         }
                     }
                 }
@@ -698,5 +852,202 @@ impl WriteClient {
 
     pub(crate) fn secrets(&self) -> Arc<RwLock<AHashMap<SocketAddr, u128>>> {
         Arc::clone(&self.secrets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::{self, AsyncReadExt};
+
+    fn test_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999)
+    }
+
+    #[tokio::test]
+    async fn run_republish_progress_timeout_allows_slow_multi_batch_republish() {
+        let timeout = Duration::from_millis(200);
+
+        // Case 1: Slow multi-batch replies exceed single timeout in total, but each
+        // batch arrives within `timeout`, resetting the progress timer.
+        {
+            let (client_io, server_io) = io::duplex(64 * 1024);
+            let mut client = Channel::new::<ClientCtx, _>(None, client_io);
+            let mut server = Channel::new::<ClientCtx, _>(None, server_io);
+            let prefix = vec![ToWrite::Clear];
+            let entries: Vec<(PubKey, u64, ToWrite)> = (0..60u64)
+                .map(|i| {
+                    let path =
+                        Path::from(ArcStr::from(format_compact!("/app/p/{i}").as_str()));
+                    let key = PubKey { path: path.clone(), kind: PubKind::Val };
+                    (key, i + 1, ToWrite::Publish(path))
+                })
+                .collect();
+
+            let srv = task::spawn(async move {
+                let mut got: Vec<ToWrite> = Vec::new();
+                while got.len() < 61 {
+                    server.receive_batch(&mut got).await.unwrap();
+                }
+                // Reply in 6 batches spaced 80ms apart (~480ms total > 200ms timeout).
+                time::sleep(Duration::from_millis(80)).await;
+                server.queue_send(&FromWrite::Unpublished).unwrap();
+                for _ in 0..10 {
+                    server.queue_send(&FromWrite::Published).unwrap();
+                }
+                server.flush().await.unwrap();
+                for _ in 0..5 {
+                    time::sleep(Duration::from_millis(80)).await;
+                    for _ in 0..10 {
+                        server.queue_send(&FromWrite::Published).unwrap();
+                    }
+                    server.flush().await.unwrap();
+                }
+            });
+
+            let (prefix_replies, replies, accepted) = run_republish_with_timeout(
+                &mut client,
+                test_addr(),
+                &prefix,
+                &entries,
+                timeout,
+            )
+            .await
+            .expect("slow but progressing multi-batch republish must succeed");
+            assert_eq!(&*prefix_replies, &[FromWrite::Unpublished]);
+            assert!(replies.is_empty());
+            assert!(accepted);
+            srv.await.unwrap();
+        }
+
+        // Case 2: Multi-chunk (> 1 MiB) flush through a tight buffer with a slow reader
+        // exceeds `timeout` overall but makes steady progress on every chunk.
+        {
+            let (client_io, server_io) = io::duplex(16 * 1024);
+            let mut client = Channel::new::<ClientCtx, _>(None, client_io);
+            let mut server = Channel::new::<ClientCtx, _>(None, server_io);
+            let pad = "a".repeat(320);
+            let entries: Vec<(PubKey, u64, ToWrite)> = (0..4500u64)
+                .map(|i| {
+                    let path = Path::from(ArcStr::from(
+                        format_compact!("/big/{pad}/{i}").as_str(),
+                    ));
+                    let key = PubKey { path: path.clone(), kind: PubKind::Val };
+                    (key, i + 1, ToWrite::Publish(path))
+                })
+                .collect();
+            let total = entries.len();
+
+            let srv = task::spawn(async move {
+                let mut buf: Vec<ToWrite> = Vec::new();
+                let mut seen = 0usize;
+                while seen < total {
+                    time::sleep(Duration::from_millis(80)).await;
+                    buf.clear();
+                    server.receive_batch(&mut buf).await.unwrap();
+                    seen += buf.len();
+                }
+                for _ in 0..total {
+                    server.queue_send(&FromWrite::Published).unwrap();
+                }
+                server.flush().await.unwrap();
+            });
+
+            let (_, replies, accepted) = run_republish_with_timeout(
+                &mut client,
+                test_addr(),
+                &[],
+                &entries,
+                timeout,
+            )
+            .await
+            .expect("slow but progressing multi-chunk flush must succeed");
+            assert!(replies.is_empty());
+            assert!(accepted);
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn run_republish_times_out_and_aborts_on_silent_resolver() {
+        let timeout = Duration::from_millis(150);
+        let (client_io, server_io) = io::duplex(64 * 1024);
+        let mut client = Channel::new::<ClientCtx, _>(None, client_io);
+        let mut server = Channel::new::<ClientCtx, _>(None, server_io);
+        let prefix = vec![ToWrite::Clear];
+        let entries: Vec<(PubKey, u64, ToWrite)> = (0..4u64)
+            .map(|i| {
+                let path =
+                    Path::from(ArcStr::from(format_compact!("/silent/{i}").as_str()));
+                let key = PubKey { path: path.clone(), kind: PubKind::Val };
+                (key, i + 1, ToWrite::Publish(path))
+            })
+            .collect();
+
+        let srv = task::spawn(async move {
+            let mut got: Vec<ToWrite> = Vec::new();
+            while got.len() < 5 {
+                server.receive_batch(&mut got).await.unwrap();
+            }
+            // Answer Clear and first publish, then go quiet until client aborts.
+            server.queue_send(&FromWrite::Unpublished).unwrap();
+            server.queue_send(&FromWrite::Published).unwrap();
+            server.flush().await.unwrap();
+            // Client must abort the channel immediately on timeout, causing EOF here.
+            time::timeout(Duration::from_secs(2), server.receive::<ToWrite>())
+                .await
+                .expect("client must abort channel promptly on republish timeout")
+                .expect_err("peer must see EOF after abort");
+        });
+
+        let start = Instant::now();
+        let err = run_republish_with_timeout(
+            &mut client,
+            test_addr(),
+            &prefix,
+            &entries,
+            timeout,
+        )
+        .await
+        .expect_err("silent resolver must time out");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let (_e, prefix_replies, replies, accepted) = err;
+        assert_eq!(&*prefix_replies, &[FromWrite::Unpublished]);
+        assert!(replies.is_empty());
+        assert!(accepted);
+        drop(client);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_send_times_out_and_aborts_on_stalled_peer() {
+        let timeout = Duration::from_millis(150);
+        let (client_io, mut server_io) = io::duplex(4 * 1024);
+        let mut client = Channel::new::<ClientCtx, _>(None, client_io);
+        // Exceed MAX_BATCH * 4 so flush_progress_timeout blocks on the unread 4 KiB pipe.
+        let pad = "x".repeat(1024);
+        let mut batch: Vec<(u64, ToWrite)> = (0..5000u64)
+            .map(|i| {
+                let path =
+                    Path::from(ArcStr::from(format_compact!("/s/{pad}/{i}").as_str()));
+                (i, ToWrite::Publish(path))
+            })
+            .collect();
+        batch.push((5000, ToWrite::Heartbeat));
+
+        let start = Instant::now();
+        let res = run_send_with_timeout(&mut client, &batch, timeout).await;
+        assert!(res.is_err(), "stalled peer must time out during flush");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(client);
+
+        // Drain whatever fit in the pipe; because the channel was aborted, EOF must
+        // arrive immediately rather than waiting for DRAIN_GRACE.
+        let mut sink = Vec::new();
+        time::timeout(Duration::from_secs(2), server_io.read_to_end(&mut sink))
+            .await
+            .expect("aborted channel must close socket immediately")
+            .unwrap();
     }
 }

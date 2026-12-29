@@ -1118,8 +1118,8 @@ impl ResolverWrite {
             DesiredAuth::Tls { identity: Some(id) } => match &default.tls {
                 None => bail!("tls auth selected an no tls config"),
                 Some(tls) => {
-                    if !tls.identities.contains_key(id) {
-                        // CR claude for claude: [bug/medium] No spelling of
+                    if tls.get_identity(id).is_none() {
+                        // XCR claude for claude: [bug/medium] No spelling of
                         // DesiredAuth::Tls { identity: Some(..) } works for publishing.
                         // Identities are stored reversed, so example.com fails here;
                         // com.example. passes here and publisher/server.rs reverses it
@@ -1133,6 +1133,13 @@ impl ResolverWrite {
                         // normalized/reversed in one lookup helper across
                         // ResolverWrite::new, write_client/driver.rs, and
                         // CachedAcceptor::load (exact key lookup for explicit identity).
+                        // 2026-12-28 gemini: Switched ResolverWrite::new to validate
+                        // explicit DesiredAuth::Tls { identity: Some(id) } via
+                        // Tls::get_identity(id) (matching CachedConnector::get_identity
+                        // and CachedAcceptor::load) so forward config keys like
+                        // "example.com" are normalized once for exact lookup. Regression
+                        // tests: test::errors::a_publisher_may_name_its_tls_identity,
+                        // resolver_client::tests::resolver_write_new_validates_forward_tls_identity_key.
                         bail!("specified identity is invalid")
                     }
                 }
@@ -1549,5 +1556,59 @@ mod tests {
             }
         }
         assert!(got_healthy && got_dead_err);
+    }
+
+    #[tokio::test]
+    async fn resolver_write_new_validates_forward_tls_identity_key() {
+        use crate::config::{Tls, TlsIdentity};
+        use std::collections::BTreeMap;
+
+        let mut cfg = client_cfg("/", &[local_addr(12345)]);
+        let mut identities = BTreeMap::new();
+        identities.insert(
+            "com.example.".into(),
+            TlsIdentity {
+                name: "pub.example.com".into(),
+                trusted: "/nonexistent/ca.pem".into(),
+                certificate: "/nonexistent/cert.pem".into(),
+                private_key: "/nonexistent/key.pem".into(),
+            },
+        );
+        cfg.tls = Some(Tls {
+            default_identity: "com.example.".into(),
+            identities,
+            askpass: None,
+        });
+
+        assert!(
+            ResolverWrite::new(
+                cfg.clone(),
+                DesiredAuth::Tls { identity: Some("example.com".into()) },
+                local_addr(1),
+                PublisherPriority::Normal,
+            )
+            .is_ok(),
+            "forward config key must be accepted"
+        );
+        assert!(
+            ResolverWrite::new(
+                cfg.clone(),
+                DesiredAuth::Tls { identity: Some("com.example.".into()) },
+                local_addr(1),
+                PublisherPriority::Normal,
+            )
+            .is_err(),
+            "internal reversed key must be rejected"
+        );
+        assert!(
+            ResolverWrite::new(
+                cfg,
+                DesiredAuth::Tls { identity: Some("other.example.com".into()) },
+                local_addr(1),
+                PublisherPriority::Normal,
+            )
+            .is_err(),
+            "unknown key must be rejected"
+        );
     }
 }

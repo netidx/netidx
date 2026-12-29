@@ -459,6 +459,7 @@ async fn connection(
                     match c.flush_timeout(timeout).await {
                         Err(e) => {
                             warn!("read connection send error: {}", e);
+                            c.abort();
                             con = None;
                         }
                         Ok(()) => {
@@ -479,11 +480,13 @@ async fn connection(
                                     Ok(Ok(())) => (),
                                     Ok(Err(e)) => {
                                         warn!("read connection failed {}", e);
+                                        c.abort();
                                         con = None;
                                         continue 'batch;
                                     }
                                     Err(e) => {
                                         warn!("read connection timeout: {}", e);
+                                        c.abort();
                                         con = None;
                                         continue 'batch;
                                     }
