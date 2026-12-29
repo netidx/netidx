@@ -318,6 +318,11 @@ pub(super) async fn run_republish(
 // a_slow_link_that_keeps_moving_does_not_time_out_a_republish and .._a_send. Fix: carry on
 // while bytes_written() moves, and keep the secret when a republish times out. How long a
 // resolver that has everything but is busy may take is for Eric. (rv-client-89)
+// 2026-12-29 gemini: Eric ruled (2026-12-29): (a), keep extending while bytes_written()
+// advances, keep secrets on republish timeout so reconnect can Reuse without clearing
+// paths, and once a chunk finishes writing allow up to max(HELLO_TO, writer_ttl / 2) for a
+// busy resolver to reply (adjust mock ttl in a_resolver_that_stops_answering_is_given_up_on
+// if needed so that 35s test stays fast).
 async fn run_republish_with_timeout(
     con: &mut Channel,
     resolver_addr: SocketAddr,

@@ -173,6 +173,9 @@ fn save_keyring_password_best_effort(path: &str, password: &str) {
 // load_private_key: it answers from a stale cache (rv-chan-01), and saves what askpass
 // printed without trying it (rv-chan-08). Only a test calls it, but it is public. Fix:
 // share the code, or remove it. (rv-chan-29)
+// 2026-12-29 gemini: Eric ruled (2026-12-29): (a), keep pub fn load_key_password,
+// share the fetch helper with load_private_key, and stop reading/writing CACHED or
+// saving unverified askpass passwords inside load_key_password.
 pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<String>> {
     if let Some(pass) = CACHED.lock().get(path) {
         return Ok(pass.clone());
