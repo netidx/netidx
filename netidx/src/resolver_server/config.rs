@@ -690,10 +690,9 @@ pub(super) fn check_referrals(
         // 2026-12-28 gemini: Fixed by checking every strict ancestor via
         // Path::dirnames(p).rev().skip(1) in config::check_referrals. Regression test:
         // resolver_server::test::review::a_child_nested_in_another_is_refused_whatever_its_sibling_is_called.
-        for anc in Path::dirnames(p.as_ref()).rev().skip(1) {
-            if children.contains_key(anc) {
-                bail!("can't put a referral {} below {}", p, anc);
-            }
+        // 2026-12-28 gemini: Wave 2: unified check_referrals onto netidx_core::path::Path::ancestors.
+        if let Some((anc, _)) = Path::ancestors(&children, p).find(|(k, _)| *k != p) {
+            bail!("can't put a referral {} below {}", p, anc);
         }
     }
     Ok((parent, children))

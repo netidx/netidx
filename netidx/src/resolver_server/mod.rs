@@ -29,7 +29,7 @@ use parking_lot::Mutex as SyncMutex;
 use poolshark::global::{GPooled, Pool};
 use rand::{RngExt, rng};
 use secctx::{K5SecData, Krb5Ctx, LocalCtx, LocalSecData, SecCtx, TlsCtx, TlsSecData};
-use shard_store::Store;
+use shard_store::{FLUSH_THRESHOLD, Store};
 use std::{
     collections::{BTreeSet, hash_map::Entry},
     fmt::Debug,
@@ -362,19 +362,23 @@ async fn client_loop_write(
     ctx: Arc<Ctx>,
     connection_id: CId,
     con: Channel,
-    server_stop: oneshot::Receiver<()>,
-    rx_stop: oneshot::Receiver<()>,
+    mut server_stop: oneshot::Receiver<()>,
+    mut rx_stop: oneshot::Receiver<()>,
     mut uifo: Arc<UserInfo>,
     publisher: Arc<Publisher>,
 ) -> Result<()> {
     debug!("starting write loop for {:?}", connection_id);
+    let mut last_written = con.bytes_written();
     let mut con = Some(con);
-    let mut server_stop = server_stop.fuse();
-    let mut rx_stop = rx_stop.fuse();
     let mut batch = WRITE_BATCHES.take();
     let mut act = false;
     let mut timeout =
         timer_grid::interval_at(Instant::now() + ctx.cfg.writer_ttl, ctx.cfg.writer_ttl);
+    fn abort_con(con: &mut Option<Channel>) {
+        if let Some(mut c) = con.take() {
+            c.abort();
+        }
+    }
     async fn receive_batch(
         con: &mut Option<Channel>,
         batch: &mut Vec<ToWrite>,
@@ -387,138 +391,214 @@ async fn client_loop_write(
             }
         }
     }
+    enum WriteOutcome {
+        Stop,
+        AuthErr,
+        Done { uifo: Arc<UserInfo>, res: Result<()> },
+    }
     'main: loop {
-        select_biased! {
-            _ = server_stop => break Ok(()),
-            _ = rx_stop => break Ok(()),
-            _ = timeout.tick().fuse() => {
-                if act {
+        tokio::select! {
+            biased;
+            _ = &mut server_stop => {
+                abort_con(&mut con);
+                break Ok(());
+            }
+            _ = &mut rx_stop => {
+                abort_con(&mut con);
+                break Ok(());
+            }
+            _ = timeout.tick() => {
+                let written = con.as_ref().map(|c| c.bytes_written()).unwrap_or(last_written);
+                if act || written != last_written {
                     trace!("checking timeout, {:?} was active", connection_id);
                     act = false;
+                    last_written = written;
                 } else {
                     trace!("dropping inactive connection {:?} ", connection_id);
-                    drop(con);
+                    abort_con(&mut con);
                     ctx.ctracker.close(connection_id);
                     ctx.clinfos.lock().await.remove(&ctx, &publisher, &uifo).await?;
                     bail!("write client timed out");
                 }
-            },
-            m = receive_batch(&mut con, &mut *batch).fuse() => match m {
+            }
+            m = receive_batch(&mut con, &mut *batch) => match m {
                 Err(e) => {
                     batch.clear();
-                    con = None;
+                    abort_con(&mut con);
                     ctx.ctracker.close(connection_id);
                     info!("write client loop error reading message: {}", e)
-                },
+                }
                 Ok(()) => {
                     trace!("{:?} received a batch {batch:?}", connection_id);
-                    // XCR gemini for claude: [bug/low] act = true is set before
-                    // SecCtx::current succeeds, so a rejected batch or heartbeat from a
-                    // publisher that can no longer be authorized still resets the
-                    // writer_ttl timeout, keeping its published paths served for up to
-                    // 2 * writer_ttl instead of writer_ttl. Fix: move act = true into the
-                    // Ok(now) arm after SecCtx::current succeeds. (rv-server-45)
-                    // 2026-12-28 gemini: Fixed by moving act = true into the Ok(now) arm
-                    // after SecCtx::current succeeds in client_loop_write. Regression
-                    // test:
-                    // resolver_server::test::review::a_rejected_batch_does_not_reset_writer_ttl.
-                    uifo = match ctx.secctx.current(ctx.id, &uifo).await {
-                        Ok(now) => {
-                            act = true;
-                            if !Arc::ptr_eq(&now, &uifo) {
-                                ctx.secctx.set_user(&publisher.id, &now).await
+                    let start = Instant::now();
+                    let flush_timeout = ctx.cfg.writer_ttl;
+                    let outcome = {
+                        let answer = async {
+                            // XCR gemini for claude: [bug/low] act = true is set before
+                            // SecCtx::current succeeds, so a rejected batch or heartbeat from a
+                            // publisher that can no longer be authorized still resets the
+                            // writer_ttl timeout, keeping its published paths served for up to
+                            // 2 * writer_ttl instead of writer_ttl. Fix: move act = true into the
+                            // Ok(now) arm after SecCtx::current succeeds. (rv-server-45)
+                            // 2026-12-28 gemini: Fixed by moving act = true into the Ok(now) arm
+                            // after SecCtx::current succeeds in client_loop_write. Regression
+                            // test:
+                            // resolver_server::test::review::a_rejected_batch_does_not_reset_writer_ttl.
+                            let now = match ctx.secctx.current(ctx.id, &uifo).await {
+                                Ok(now) => {
+                                    if !Arc::ptr_eq(&now, &uifo) {
+                                        ctx.secctx.set_user(&publisher.id, &now).await
+                                    }
+                                    now
+                                }
+                                Err(e) => {
+                                    error!(
+                                        "disconnecting publisher {}, could not authorize it: {e:#}",
+                                        publisher.addr
+                                    );
+                                    return WriteOutcome::AuthErr;
+                                }
+                            };
+                            if batch.len() == 1 && batch[0] == ToWrite::Heartbeat {
+                                trace!("{:?} batch is just a heartbeat", connection_id);
+                                batch.clear();
+                                return WriteOutcome::Done { uifo: now, res: Ok(()) };
                             }
-                            now
-                        }
-                        Err(e) => {
-                            error!(
-                                "disconnecting publisher {}, could not authorize it: {e:#}",
-                                publisher.addr
+                            let c = match con.as_mut() {
+                                Some(c) => c,
+                                None => unreachable!(
+                                    "bug, con is none and we received a batch"
+                                ),
+                            };
+                            trace!(
+                                "{:?} checking batch of len {} for clear",
+                                connection_id,
+                                batch.len()
                             );
+                            // XCR claude for claude: [bug/low] The ? exits in this loop skip
+                            // clinfos.remove, so a connection lost while a Clear is being
+                            // answered leaves its entry and its secret behind until the same
+                            // address says hello again. The paths themselves are usually cleared
+                            // already. Read, not tested. (rv-server-30)
+                            // 2026-12-28 gemini: Fixed by catching errors in the ToWrite::Clear
+                            // loop of client_loop_write and dropping con while staying in the
+                            // loop until writer_ttl runs clinfos.remove. Regression test:
+                            // resolver_server::test::review::a_connection_lost_during_clear_is_still_cleaned_up.
+                            let res: Result<()> = async {
+                                while let Some((i, _)) = batch
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, m)| *m == &ToWrite::Clear)
+                                {
+                                    debug!(
+                                        "batch {} contains clear at pos {}",
+                                        batch.len(),
+                                        i
+                                    );
+                                    let rest = batch.split_off(i + 1);
+                                    for m in batch.drain(..) {
+                                        match m {
+                                            ToWrite::Heartbeat => (),
+                                            ToWrite::Publish(_)
+                                            | ToWrite::PublishDefault(_)
+                                            | ToWrite::PublishWithFlags(_, _)
+                                            | ToWrite::PublishDefaultWithFlags(_, _) => {
+                                                c.queue_send(&FromWrite::Published)?
+                                            }
+                                            ToWrite::Unpublish(_) => {
+                                                c.queue_send(&FromWrite::Unpublished)?
+                                            }
+                                            ToWrite::UnpublishDefault(_) => {
+                                                c.queue_send(&FromWrite::Unpublished)?
+                                            }
+                                            ToWrite::Clear => {
+                                                trace!(
+                                                    "{:?} handling clear",
+                                                    connection_id
+                                                );
+                                                ctx.store
+                                                    .handle_clear(
+                                                        now.clone(),
+                                                        publisher.clone(),
+                                                    )
+                                                    .await?;
+                                                c.queue_send(&FromWrite::Unpublished)?
+                                            }
+                                        }
+                                        if c.bytes_queued() >= FLUSH_THRESHOLD {
+                                            c.flush_progress_timeout(flush_timeout)
+                                                .await?;
+                                        }
+                                    }
+                                    c.flush_progress_timeout(flush_timeout).await?;
+                                    batch = GPooled::orphan(rest);
+                                }
+                                if !batch.is_empty() {
+                                    trace!(
+                                        "{:?} handling write batch of size {}",
+                                        connection_id,
+                                        batch.len()
+                                    );
+                                    ctx.store
+                                        .handle_batch_write(
+                                            Some((c, flush_timeout)),
+                                            now.clone(),
+                                            publisher.clone(),
+                                            mem::replace(
+                                                &mut batch,
+                                                WRITE_BATCHES.take(),
+                                            ),
+                                        )
+                                        .await?;
+                                }
+                                Ok(())
+                            }
+                            .await;
+                            WriteOutcome::Done { uifo: now, res }
+                        };
+                        tokio::pin!(answer);
+                        tokio::select! {
+                            biased;
+                            _ = &mut server_stop => WriteOutcome::Stop,
+                            _ = &mut rx_stop => WriteOutcome::Stop,
+                            out = &mut answer => out,
+                        }
+                    };
+                    match outcome {
+                        WriteOutcome::Stop => {
+                            abort_con(&mut con);
+                            break Ok(());
+                        }
+                        WriteOutcome::AuthErr => {
                             batch.clear();
-                            con = None;
+                            abort_con(&mut con);
                             ctx.ctracker.close(connection_id);
                             continue 'main;
                         }
-                    };
-                    if batch.len() == 1 && batch[0] == ToWrite::Heartbeat {
-                        trace!("{:?} batch is just a heartbeat", connection_id);
-                        batch.clear();
-                        continue 'main
-                    }
-                    let c = match con.as_mut() {
-                        Some(c) => c,
-                        None => unreachable!("bug, con is none and we received a batch"),
-                    };
-                    trace!("{:?} checking batch of len {} for clear", connection_id, batch.len());
-                    // XCR claude for claude: [bug/low] The ? exits in this loop skip
-                    // clinfos.remove, so a connection lost while a Clear is being
-                    // answered leaves its entry and its secret behind until the same
-                    // address says hello again. The paths themselves are usually cleared
-                    // already. Read, not tested. (rv-server-30)
-                    // 2026-12-28 gemini: Fixed by catching errors in the ToWrite::Clear
-                    // loop of client_loop_write and dropping con while staying in the
-                    // loop until writer_ttl runs clinfos.remove. Regression test:
-                    // resolver_server::test::review::a_connection_lost_during_clear_is_still_cleaned_up.
-                    let clear_res: Result<()> = async {
-                        while let Some((i, _)) =
-                            batch.iter().enumerate().find(|(_, m)| *m == &ToWrite::Clear)
-                        {
-                            debug!("batch {} contains clear at pos {}", batch.len(), i);
-                            let rest = batch.split_off(i + 1);
-                            for m in batch.drain(..) {
-                                match m {
-                                    ToWrite::Heartbeat => (),
-                                    ToWrite::Publish(_)
-                                        | ToWrite::PublishDefault(_)
-                                        | ToWrite::PublishWithFlags(_, _)
-                                        | ToWrite::PublishDefaultWithFlags(_, _) =>
-                                        c.queue_send(&FromWrite::Published)?,
-                                    ToWrite::Unpublish(_) =>
-                                        c.queue_send(&FromWrite::Unpublished)?,
-                                    ToWrite::UnpublishDefault(_) =>
-                                        c.queue_send(&FromWrite::Unpublished)?,
-                                    ToWrite::Clear => {
-                                        trace!("{:?} handling clear", connection_id);
-                                        ctx.store.handle_clear(
-                                            uifo.clone(),
-                                            publisher.clone()
-                                        ).await?;
-                                        c.queue_send(&FromWrite::Unpublished)?
-                                    }
-                                }
+                        WriteOutcome::Done { uifo: now, res: Ok(()) } => {
+                            uifo = now;
+                            act = true;
+                            if let Some(c) = &con {
+                                last_written = c.bytes_written();
                             }
-                            c.flush().await?;
-                            batch = GPooled::orphan(rest);
+                            trace!("{:?} write success", connection_id);
                         }
-                        Ok(())
+                        WriteOutcome::Done { uifo: now, res: Err(e) } => {
+                            uifo = now;
+                            if start.elapsed() < flush_timeout {
+                                act = true;
+                            } else {
+                                act = false;
+                            }
+                            warn!("handle_write_batch failed {}", e);
+                            batch.clear();
+                            abort_con(&mut con);
+                            ctx.ctracker.close(connection_id);
+                            continue 'main;
+                        }
                     }
-                    .await;
-                    if let Err(e) = clear_res {
-                        warn!("handle_clear batch failed {}", e);
-                        batch.clear();
-                        con = None;
-                        ctx.ctracker.close(connection_id);
-                        continue 'main;
-                    }
-                    if batch.is_empty() {
-                        continue 'main;
-                    }
-                    trace!("{:?} handling write batch of size {}", connection_id, batch.len());
-                    if let Err(e) = ctx.store.handle_batch_write(
-                        Some(c),
-                        uifo.clone(),
-                        publisher.clone(),
-                        mem::replace(&mut batch, WRITE_BATCHES.take())
-                    ).await {
-                        warn!("handle_write_batch failed {}", e);
-                        con = None;
-                        ctx.ctracker.close(connection_id);
-                        continue 'main;
-                    }
-                    trace!("{:?} write success", connection_id);
                 }
-            },
+            }
         }
     }
 }
@@ -996,7 +1076,7 @@ async fn hello_client_write(
         .await?)
 }
 
-// CR claude for claude: [bug/medium] The batch is answered inside the select arm, so
+// XCR claude for claude: [bug/medium] The batch is answered inside the select arm, so
 // neither the timeout nor the server's stop is looked at while sending, and a reader that
 // stops reading is held for good. client_loop_write has the same shape (not tested).
 // Test: a_reader_that_stops_reading_times_out. Fix (tried): reader_ttl around the answer,
@@ -1006,6 +1086,19 @@ async fn hello_client_write(
 // readers of huge replies stay connected while stalled peers time out, select on
 // server_stop (and rx_stop for writers) across the answer arm, and abort the channel on
 // timeout.
+// 2026-12-28 gemini: Fixed per Eric ruling (a): added FLUSH_THRESHOLD chunking and
+// Channel::flush_progress_timeout(reader_ttl/writer_ttl) across handle_batch_read,
+// handle_batch_write, and client_loop_write Clear replies; wrapped both client_loop_read
+// and client_loop_write answer arms in tokio::select! on server_stop (plus gate_closed
+// for readers and rx_stop for writers); exposed Channel::bytes_written() so the outer
+// idle timeout.tick() keeps live slow peers draining buffered chunks alive while calling
+// con.abort() immediately on timeout, stop, gate close, or error. Regression tests:
+// test::server_review::a_reader_that_stops_reading_times_out,
+// resolver_server::test::review::a_slow_reader_of_a_large_reply_stays_connected,
+// resolver_server::test::review::a_slow_writer_of_a_large_reply_stays_connected,
+// resolver_server::test::review::a_writer_that_stops_reading_times_out,
+// resolver_server::test::review::a_stalled_reader_exits_promptly_on_server_stop_and_gate_close,
+// resolver_server::test::review::a_stalled_writer_exits_promptly_on_server_stop_and_reconnect.
 async fn client_loop_read(
     ctx: Arc<Ctx>,
     mut con: Channel,
@@ -1014,6 +1107,7 @@ async fn client_loop_read(
 ) -> Result<()> {
     let mut batch = READ_BATCHES.take();
     let mut act = false;
+    let mut last_written = con.bytes_written();
     let mut timeout =
         timer_grid::interval_at(Instant::now() + ctx.cfg.reader_ttl, ctx.cfg.reader_ttl);
     let gate_closed = ctx.read_gate.closed.notified();
@@ -1022,45 +1116,106 @@ async fn client_loop_read(
     // notify before we enter the waiter list without us seeing the new state.
     gate_closed.as_mut().enable();
     if !ctx.reads_allowed() {
+        con.abort();
         bail!("read gate closed");
+    }
+    enum ReadOutcome {
+        Stop,
+        GateClosed,
+        Done(Result<Arc<UserInfo>>),
     }
     loop {
         tokio::select! {
             biased;
-            _ = &mut server_stop => break Ok(()),
+            _ = &mut server_stop => {
+                con.abort();
+                break Ok(());
+            }
             _ = &mut gate_closed => {
                 if !ctx.reads_allowed() {
+                    con.abort();
                     bail!("read gate closed");
                 }
                 gate_closed.set(ctx.read_gate.closed.notified());
                 gate_closed.as_mut().enable();
                 if !ctx.reads_allowed() {
+                    con.abort();
                     bail!("read gate closed");
                 }
             }
             _ = timeout.tick() => {
-                if act {
+                let written = con.bytes_written();
+                if act || written != last_written {
                     act = false;
+                    last_written = written;
                 } else {
+                    con.abort();
                     bail!("client timed out");
                 }
             }
             m = con.receive_batch(&mut batch) => {
-                m?;
-                if !ctx.reads_allowed() {
-                    bail!("read gate closed");
+                if let Err(e) = m {
+                    con.abort();
+                    return Err(e);
                 }
-                act = true;
-                uifo = ctx.secctx.current(ctx.id, &uifo).await?;
-                if !ctx.reads_allowed() {
-                    bail!("read gate closed");
+                let outcome = {
+                    let answer = async {
+                        if !ctx.reads_allowed() {
+                            bail!("read gate closed");
+                        }
+                        let now = ctx.secctx.current(ctx.id, &uifo).await?;
+                        if !ctx.reads_allowed() {
+                            bail!("read gate closed");
+                        }
+                        ctx.store
+                            .handle_batch_read(
+                                &mut con,
+                                now.clone(),
+                                ctx.cfg.reader_ttl,
+                                batch.drain(..),
+                            )
+                            .await?;
+                        Ok(now)
+                    };
+                    tokio::pin!(answer);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut server_stop => break ReadOutcome::Stop,
+                            _ = &mut gate_closed => {
+                                if !ctx.reads_allowed() {
+                                    break ReadOutcome::GateClosed;
+                                }
+                                gate_closed.set(ctx.read_gate.closed.notified());
+                                gate_closed.as_mut().enable();
+                                if !ctx.reads_allowed() {
+                                    break ReadOutcome::GateClosed;
+                                }
+                            }
+                            res = &mut answer => break ReadOutcome::Done(res),
+                        }
+                    }
+                };
+                match outcome {
+                    ReadOutcome::Stop => {
+                        con.abort();
+                        break Ok(());
+                    }
+                    ReadOutcome::GateClosed => {
+                        con.abort();
+                        bail!("read gate closed");
+                    }
+                    ReadOutcome::Done(Ok(now)) => {
+                        uifo = now;
+                        act = true;
+                        last_written = con.bytes_written();
+                    }
+                    ReadOutcome::Done(Err(e)) => {
+                        con.abort();
+                        return Err(e);
+                    }
                 }
-                ctx.store.handle_batch_read(
-                    &mut con,
-                    uifo.clone(),
-                    batch.drain(..)
-                ).await?;
-            },
+            }
         }
     }
 }

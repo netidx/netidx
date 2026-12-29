@@ -283,6 +283,13 @@ fn warn_members_changed(orig: &file::Config, new: &file::Config) {
 }
 
 fn warn_not_applied(not_applied: &NotApplied) {
+    if not_applied.parent_changed {
+        warn!(
+            "parent referral path changed in the config; where this cluster \
+             mounts below its parent is fixed when the server starts, so \
+             restart to apply it"
+        );
+    }
     for path in not_applied.children_added.iter() {
         warn!(
             "child cluster {path} was added to the config; where a child \

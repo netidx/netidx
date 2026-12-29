@@ -1477,6 +1477,7 @@ mod review {
                         .handle_batch_read(
                             &mut server,
                             anon.clone(),
+                            Duration::from_secs(10),
                             [ToRead::List(p("/")), ToRead::Table(p("/"))].into_iter(),
                         )
                         .await?;
@@ -1789,6 +1790,485 @@ mod review {
         })
         .await
         .expect("listener stayed open after shard death");
+        Ok(())
+    }
+
+    async fn test_ctx_with(
+        children: BTreeMap<Path, Referral>,
+        reader_ttl: Duration,
+        writer_ttl: Duration,
+    ) -> Result<Arc<Ctx>> {
+        let member = sfile::MemberServerBuilder::default()
+            .addr("127.0.0.1:9".parse().unwrap())
+            .bind_addr("127.0.0.1".parse().unwrap())
+            .auth(sfile::Auth::Anonymous)
+            .build()
+            .unwrap();
+        let cfg =
+            sfile::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
+        let mut cfg = config::Config::from_file(cfg)?;
+        cfg.member_servers[0].reader_ttl = reader_ttl;
+        cfg.member_servers[0].writer_ttl = writer_ttl;
+        let member = cfg.member_servers[0].clone();
+        let secctx = SecCtx::new(&cfg, &member).await?;
+        let id = member.addr;
+        let (store, _handles) =
+            shard_store::Store::new(None, children, secctx.clone(), id);
+        Ok(Arc::new(Ctx {
+            clinfos: Clinfos::new(),
+            ctracker: CTracker::new(),
+            store,
+            secctx,
+            cfg: member,
+            id,
+            mount: Path::from("/"),
+            delay_reads: None,
+            read_gate: Arc::new(Gate::new(ReadGate::No)),
+        }))
+    }
+
+    fn big_referral_children() -> BTreeMap<Path, Referral> {
+        let addrs = (0..16u16)
+            .map(|i| {
+                (
+                    SocketAddr::from(([127, 0, 0, 1], 20_000 + i)),
+                    crate::protocol::resolver::Auth::Anonymous,
+                )
+            })
+            .collect();
+        let mut m = BTreeMap::new();
+        m.insert(
+            p("/r"),
+            Referral { path: p("/r"), ttl: None, addrs: GPooled::orphan(addrs) },
+        );
+        m
+    }
+
+    /// Wraps an `AsyncRead + AsyncWrite` stream, pausing `delay` after each
+    /// non-empty read so tests can pace wire transfer deterministically across
+    /// `flush_progress_timeout` and `timeout.tick()`.
+    struct SlowRead<S> {
+        inner: S,
+        delay: Duration,
+        sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl<S> SlowRead<S> {
+        fn new(inner: S, delay: Duration) -> Self {
+            Self { inner, delay, sleep: None }
+        }
+    }
+
+    impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for SlowRead<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::task::Poll;
+            if let Some(sleep) = self.sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => self.sleep = None,
+                }
+            }
+            let before = buf.filled().len();
+            let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+            if buf.filled().len() > before {
+                self.sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
+            }
+            res
+        }
+    }
+
+    impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SlowRead<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_reader_of_a_large_reply_stays_connected() -> Result<()> {
+        use super::super::client_loop_read;
+        use crate::{
+            channel::Channel,
+            protocol::resolver::{FromRead, ToRead},
+        };
+        use cross_krb5::{ClientCtx, ServerCtx};
+        use futures::channel::oneshot;
+        use tokio::{io, task, time};
+
+        let ttl = Duration::from_millis(250);
+        let ctx = test_ctx_with(BTreeMap::new(), ttl, Duration::from_secs(60)).await?;
+        let anon = super::super::auth::ANONYMOUS.clone();
+        let pb = publisher(1);
+        let paths: Vec<ToWrite> = (0..5_000)
+            .map(|i| ToWrite::Publish(p(&format!("/t/{i}-{}", "x".repeat(100)))))
+            .collect();
+        ctx.store
+            .handle_batch_write(None, anon.clone(), pb, GPooled::orphan(paths))
+            .await?;
+
+        // 64 KB pipe paced at 18 ms/read: 10 x ~550 KB (~5.5 MB) takes ~1.6 s (> 6x ttl)
+        // of continuous wire transfer, exercising both flush_progress_timeout and
+        // the outer timeout.tick() bytes_written progress check.
+        let (c_io, s_io) = io::duplex(64 * 1024);
+        let mut client = Channel::new::<ClientCtx, _>(
+            None,
+            SlowRead::new(c_io, Duration::from_millis(18)),
+        );
+        let server = Channel::new::<ServerCtx, _>(None, s_io);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let loop_task = task::spawn(client_loop_read(ctx, server, stop_rx, anon));
+
+        for _ in 0..10 {
+            client.queue_send(&ToRead::List(p("/t")))?;
+        }
+        client.flush().await?;
+        let start = time::Instant::now();
+        for i in 0..10 {
+            match client.receive::<FromRead>().await? {
+                FromRead::List(l) => assert_eq!(l.len(), 5_000, "reply {i}"),
+                other => panic!("expected List, got {other:?}"),
+            }
+        }
+        assert!(
+            start.elapsed() > ttl * 3,
+            "transfer finished too fast: {:?}",
+            start.elapsed()
+        );
+        // Connection must still be alive after the slow multi-chunk reply.
+        client.send_one(&ToRead::List(p("/"))).await?;
+        match client.receive::<FromRead>().await? {
+            FromRead::List(l) => assert_eq!(&*l, &[p("/t")]),
+            other => panic!("expected List, got {other:?}"),
+        }
+        let _ = stop_tx.send(());
+        loop_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_writer_of_a_large_reply_stays_connected() -> Result<()> {
+        use super::super::client_loop_write;
+        use crate::{channel::Channel, protocol::resolver::FromWrite};
+        use cross_krb5::{ClientCtx, ServerCtx};
+        use futures::channel::oneshot;
+        use tokio::{io, task, time};
+
+        let ttl = Duration::from_millis(250);
+        let ctx =
+            test_ctx_with(big_referral_children(), Duration::from_secs(60), ttl).await?;
+        let anon = super::super::auth::ANONYMOUS.clone();
+        let hello = ClientHelloWrite {
+            write_addr: "127.0.0.1:51".parse()?,
+            auth: AuthWrite::Anonymous,
+            priority: PublisherPriority::Normal,
+        };
+        let (pub_entry, _, rx_stop) =
+            ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+
+        // 64 KB pipe paced at 18 ms/read: 20,000 referrals (~6 MB) takes ~1.7 s (> 6x ttl)
+        // of continuous wire transfer.
+        let (c_io, s_io) = io::duplex(64 * 1024);
+        let client = Channel::new::<ClientCtx, _>(
+            None,
+            SlowRead::new(c_io, Duration::from_millis(18)),
+        );
+        let server = Channel::new::<ServerCtx, _>(None, s_io);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let guard = ctx.ctracker.open();
+        let loop_task = task::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let r = client_loop_write(
+                    ctx,
+                    guard.id(),
+                    server,
+                    stop_rx,
+                    rx_stop,
+                    anon,
+                    pub_entry,
+                )
+                .await;
+                drop(guard);
+                r
+            }
+        });
+
+        const COUNT: usize = 20_000;
+        let (mut cread, mut cwrite) = client.split();
+        let sender = task::spawn(async move {
+            for _ in 0..COUNT {
+                cwrite.queue_send(&ToWrite::Publish(p("/r/x")))?;
+            }
+            cwrite.flush().await?;
+            Ok::<_, anyhow::Error>(cwrite)
+        });
+        let start = time::Instant::now();
+        for i in 0..COUNT {
+            assert!(
+                matches!(cread.receive::<FromWrite>().await?, FromWrite::Referral(_)),
+                "reply {i}"
+            );
+        }
+        let mut cwrite = sender.await??;
+        assert!(
+            start.elapsed() > ttl * 3,
+            "transfer finished too fast: {:?}",
+            start.elapsed()
+        );
+        // Connection must still be alive after the slow multi-chunk reply.
+        cwrite.send_one(&ToWrite::Publish(p("/ok"))).await?;
+        assert!(matches!(cread.receive::<FromWrite>().await?, FromWrite::Published));
+        let _ = stop_tx.send(());
+        loop_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_writer_that_stops_reading_times_out() -> Result<()> {
+        use super::super::Server;
+        use crate::{
+            channel,
+            protocol::resolver::{ClientHello, ServerHelloWrite},
+            testing::free_port,
+        };
+        use tokio::{net::TcpStream, time};
+
+        let port = free_port();
+        let mut cfg = anon_server_cfg(port, None, ReadGate::No, 1).await;
+        cfg.member_servers[0].max_connections = 1;
+        cfg.children.push(sfile::Referral {
+            path: arcstr::literal!("/r"),
+            ttl: None,
+            addrs: (0..16u16)
+                .map(|i| {
+                    (
+                        SocketAddr::from(([127, 0, 0, 1], 21_000 + i)),
+                        sfile::RefAuth::Anonymous,
+                    )
+                })
+                .collect(),
+        });
+        let server = Server::new(config::Config::from_file(cfg)?, false, 0).await?;
+        let mut held = Vec::new();
+        for i in 0..2u16 {
+            let mut s = TcpStream::connect(*server.local_addr()).await?;
+            channel::write_raw(&mut s, &3u64).await?;
+            assert_eq!(channel::read_raw::<u64, _, 1024>(&mut s).await?, 3);
+            let hello = ClientHello::WriteOnly(ClientHelloWrite {
+                write_addr: SocketAddr::from(([127, 0, 0, 1], 30_000 + i)),
+                auth: AuthWrite::Anonymous,
+                priority: PublisherPriority::Normal,
+            });
+            channel::write_raw(&mut s, &hello).await?;
+            let _ = channel::read_raw::<ServerHelloWrite, _, 1024>(&mut s).await?;
+            // Each Publish(/r/x) produces a ~300-byte Referral reply; 50,000
+            // replies (~15 MB) overflow to_flush + TCP send buffers.
+            let mut c = crate::channel::Channel::new::<cross_krb5::ClientCtx, _>(None, s);
+            for _ in 0..50_000 {
+                c.queue_send(&ToWrite::Publish(p("/r/x")))?;
+            }
+            c.flush().await?;
+            held.push(c);
+        }
+        time::sleep(Duration::from_secs(3)).await;
+        time::timeout(Duration::from_secs(2), raw_connect_read(*server.local_addr()))
+            .await
+            .expect(
+                "stalled writers still held all connection slots after 3 writer_ttls",
+            )?;
+        drop(held);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_reader_exits_promptly_on_server_stop_and_gate_close() -> Result<()>
+    {
+        use super::super::client_loop_read;
+        use crate::{channel::Channel, protocol::resolver::ToRead};
+        use cross_krb5::{ClientCtx, ServerCtx};
+        use futures::channel::oneshot;
+        use tokio::{io, task, time};
+
+        for via_gate in [false, true] {
+            let ctx = test_ctx_with(
+                BTreeMap::new(),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .await?;
+            let anon = super::super::auth::ANONYMOUS.clone();
+            let pb = publisher(1);
+            let paths: Vec<ToWrite> = (0..10_000)
+                .map(|i| ToWrite::Publish(p(&format!("/t/{i}-{}", "x".repeat(100)))))
+                .collect();
+            ctx.store
+                .handle_batch_write(None, anon.clone(), pb, GPooled::orphan(paths))
+                .await?;
+
+            let (c_io, s_io) = io::duplex(4 * 1024);
+            let mut client = Channel::new::<ClientCtx, _>(None, c_io);
+            let server = Channel::new::<ServerCtx, _>(None, s_io);
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let loop_task =
+                task::spawn(client_loop_read(ctx.clone(), server, stop_rx, anon));
+
+            // Flood ~8.8 MB of replies into a 4 KB duplex without reading so
+            // handle_batch_read stalls inside flush_progress_timeout(60s).
+            for _ in 0..8 {
+                client.queue_send(&ToRead::List(p("/t")))?;
+            }
+            client.flush().await?;
+            time::sleep(Duration::from_millis(100)).await;
+            assert!(!loop_task.is_finished(), "via_gate={via_gate}: should be stalled");
+
+            if via_gate {
+                ctx.read_gate.set(ReadGate::Yes);
+            } else {
+                let _ = stop_tx.send(());
+            }
+            let res = time::timeout(Duration::from_secs(2), loop_task)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("via_gate={via_gate}: stalled reader did not exit promptly")
+                })?;
+            if via_gate {
+                assert!(res.is_err());
+            } else {
+                assert!(res.is_ok());
+            }
+            // Channel must have been aborted immediately (peer sees closed pipe).
+            time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if client.send_one(&ToRead::List(p("/"))).await.is_err() {
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("via_gate={via_gate}: aborted channel still accepted writes")
+            });
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_writer_exits_promptly_on_server_stop_and_reconnect() -> Result<()>
+    {
+        use super::super::client_loop_write;
+        use crate::channel::Channel;
+        use cross_krb5::{ClientCtx, ServerCtx};
+        use futures::channel::oneshot;
+        use tokio::{io, task, time};
+
+        for via_reconnect in [false, true] {
+            let ctx = test_ctx_with(
+                big_referral_children(),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .await?;
+            let anon = super::super::auth::ANONYMOUS.clone();
+            let hello = ClientHelloWrite {
+                write_addr: "127.0.0.1:52".parse()?,
+                auth: AuthWrite::Anonymous,
+                priority: PublisherPriority::Normal,
+            };
+            let (pub_entry, _, rx_stop) =
+                ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+
+            let (c_io, s_io) = io::duplex(4 * 1024);
+            let mut client = Channel::new::<ClientCtx, _>(None, c_io);
+            let server = Channel::new::<ServerCtx, _>(None, s_io);
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let guard = ctx.ctracker.open();
+            let loop_task = task::spawn({
+                let ctx = ctx.clone();
+                let anon = anon.clone();
+                async move {
+                    let r = client_loop_write(
+                        ctx,
+                        guard.id(),
+                        server,
+                        stop_rx,
+                        rx_stop,
+                        anon,
+                        pub_entry,
+                    )
+                    .await;
+                    drop(guard);
+                    r
+                }
+            });
+
+            // Flood ~6 MB of referral replies into a 4 KB duplex without reading.
+            let sender = task::spawn(async move {
+                for _ in 0..20_000 {
+                    client.queue_send(&ToWrite::Publish(p("/r/x")))?;
+                }
+                let _ = client.flush().await;
+                Ok::<_, anyhow::Error>(client)
+            });
+            time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                !loop_task.is_finished(),
+                "via_reconnect={via_reconnect}: should be stalled"
+            );
+
+            if via_reconnect {
+                // Reconnecting from the same write_addr replaces the stop sender,
+                // triggering rx_stop on the stalled old connection.
+                let _ = ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+            } else {
+                let _ = stop_tx.send(());
+            }
+            let res = time::timeout(Duration::from_secs(2), loop_task)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "via_reconnect={via_reconnect}: stalled writer did not exit promptly"
+                    )
+                })?;
+            assert!(res.is_ok());
+            assert_eq!(ctx.ctracker.num_open(), 0);
+            let mut client = time::timeout(Duration::from_secs(2), sender).await???;
+            time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if client.send_one(&ToWrite::Heartbeat).await.is_err() {
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "via_reconnect={via_reconnect}: aborted channel still accepted writes"
+                )
+            });
+        }
         Ok(())
     }
 }

@@ -416,6 +416,11 @@ impl WriteChannel {
         self.full.iter().chain([&self.buf]).map(|b| b.0.len()).sum()
     }
 
+    /// Total payload bytes written to the underlying socket by `flush_task`.
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+    }
+
     /// Initiate sending all outgoing messages. The actual send will
     /// be done on a background task. If there is sufficient room in
     /// the buffer flush will complete immediately.
@@ -830,6 +835,10 @@ impl Channel {
     #[allow(dead_code)]
     pub(crate) fn bytes_queued(&self) -> usize {
         self.write.bytes_queued()
+    }
+
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.write.bytes_written()
     }
 
     pub(crate) async fn flush(&mut self) -> Result<(), Error> {

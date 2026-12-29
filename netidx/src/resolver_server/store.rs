@@ -161,14 +161,9 @@ pub(crate) fn check_referral(
     // resolver_server::test::review::a_path_under_a_child_is_referred_whatever_its_sibling_is_called,
     // test::server_review::a_publisher_at_the_root_reaches_both_similar_children,
     // test::republish::a_child_beside_a_longer_name_is_still_referred.
-    if !children.is_empty() {
-        for base in Path::dirnames(path).rev() {
-            if let Some(r) = children.get(base) {
-                return Some(r.clone());
-            }
-        }
-    }
-    None
+    // 2026-12-28 gemini: Wave 2: unified check_referral onto netidx_core::path::Path::find_ancestor
+    // and Store::find_publishers onto Path::ancestors.
+    Path::find_ancestor(children, path).map(|(_, r)| r.clone())
 }
 
 #[derive(Debug, Clone)]
@@ -604,17 +599,14 @@ impl Store {
     ) -> (u32, GPooled<Vec<PublisherRef>>) {
         let mut pubs = SIGNED_PUBS_POOL.take();
         let mut flags = 0;
-        if !self.defaults.is_empty() {
-            for base in Path::dirnames(path).rev() {
-                if let Some(ids) = self.defaults.get(base) {
-                    pubs.extend(ids.into_iter().filter_map(|id| {
-                        publisher(*id, base, Permissions::PUBLISH_DEFAULT)
-                    }));
-                    if !pubs.is_empty() {
-                        flags = self.get_flags(base);
-                        break;
-                    }
-                }
+        for (base, ids) in Path::ancestors(&self.defaults, path) {
+            pubs.extend(
+                ids.into_iter()
+                    .filter_map(|id| publisher(*id, base, Permissions::PUBLISH_DEFAULT)),
+            );
+            if !pubs.is_empty() {
+                flags = self.get_flags(base);
+                break;
             }
         }
         if let Some(ids) = self.published_by_path.get(path) {

@@ -42,10 +42,14 @@ use std::{
     ops::Deref,
     result,
     sync::{Arc, LazyLock},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 use tokio::task::{self, JoinHandle};
 use triomphe::Arc as TArc;
+
+/// Flush outgoing replies once this many bytes are queued so large responses
+/// stream in bounded chunks under `flush_progress_timeout`.
+pub(super) const FLUSH_THRESHOLD: usize = 1024 * 1024;
 
 type ReadB = Vec<(u64, ToRead)>;
 type ReadR = VecDeque<(u64, FromRead)>;
@@ -664,6 +668,7 @@ impl Store {
         &self,
         con: &mut Channel,
         uifo: Arc<UserInfo>,
+        flush_timeout: Duration,
         mut msgs: impl Iterator<Item = ToRead>,
     ) -> Result<()> {
         let mut finished = false;
@@ -736,6 +741,9 @@ impl Store {
             }
             for (_, p) in publishers.drain() {
                 con.queue_send(&FromRead::Publisher(p))?;
+                if con.bytes_queued() >= FLUSH_THRESHOLD {
+                    con.flush_progress_timeout(flush_timeout).await?;
+                }
             }
             let mut replies = {
                 let mut r = REPLIES.take();
@@ -863,8 +871,11 @@ impl Store {
                         }
                     }
                 }
+                if con.bytes_queued() >= FLUSH_THRESHOLD {
+                    con.flush_progress_timeout(flush_timeout).await?;
+                }
             }
-            con.flush().await?;
+            con.flush_progress_timeout(flush_timeout).await?;
             if finished {
                 break Ok(());
             }
@@ -873,7 +884,7 @@ impl Store {
 
     pub(super) async fn handle_batch_write(
         &self,
-        mut con: Option<&mut Channel>,
+        mut con: Option<(&mut Channel, Duration)>,
         uifo: Arc<UserInfo>,
         publisher: Arc<Publisher>,
         msgs: GPooled<Vec<ToWrite>>,
@@ -888,7 +899,8 @@ impl Store {
         let mut replies = rx.await??;
         replies.sort_unstable_by_key(|(n, _)| *n);
         trace!("handle_write_batch {} replies", replies.len());
-        if let Some(c) = con.as_mut() {
+        if let Some((c, flush_timeout)) = con.as_mut() {
+            let flush_timeout = *flush_timeout;
             let mut iter = replies.drain(..).peekable();
             while let Some((n, m)) = iter.next() {
                 while let Some((i, m2)) = iter.peek() {
@@ -901,8 +913,11 @@ impl Store {
                     iter.next();
                 }
                 c.queue_send(&m)?;
+                if c.bytes_queued() >= FLUSH_THRESHOLD {
+                    c.flush_progress_timeout(flush_timeout).await?;
+                }
             }
-            c.flush().await?;
+            c.flush_progress_timeout(flush_timeout).await?;
         }
         trace!("handle_write_batch processed replies");
         Ok(())
