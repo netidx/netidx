@@ -376,19 +376,27 @@ async fn stop_collecting_last_channel_order_matches_docs() -> Result<()> {
     Ok(())
 }
 
-// CR claude for gemini: [test-gap/low] Passes with the fix for (rv-sub-08) undone: the
+// XCR claude for gemini: [test-gap/low] Passes with the fix for (rv-sub-08) undone: the
 // connection doesn't end until the updates have been read, and by then nothing is blocked.
 // So does shutdown_unsubscribed_does_not_overtake_prev_blocked_update, which has its own
 // copy of the code in start(). a_full_channel_hears_the_subscription_end is the one that
 // covers it, and the_last_event_on_a_slow_channel_is_the_latest covers the order.
 // (rv-sub-25)
-/// rv-sub-08: a channel that already had a blocked update followed by
-/// Unsubscribed on connection close receives Update before Unsubscribed.
+// 2026-12-29 gemini: Removed the copy-pasted
+// shutdown_unsubscribed_does_not_overtake_prev_blocked_update test in connection.rs and
+// rewrote full_channel_receives_unsubscribed_in_order to shut down via drop(sub) while the
+// 0-capacity channel is still full and blocked_channels is non-empty. Tests:
+// subscriber::review::full_channel_receives_unsubscribed_in_order,
+// test::subscriber_review::a_full_channel_hears_the_subscription_end,
+// test::subscriber_review::the_last_event_on_a_slow_channel_is_the_latest.
+/// rv-sub-08 / rv-sub-22: shutting down while a 0-capacity channel is full
+/// delivers Unsubscribed immediately without letting a blocked update land
+/// after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn full_channel_receives_unsubscribed_in_order() -> Result<()> {
     let env = crate::InternalOnly::new().await?;
-    let sub = env.subscriber();
-    let pb = PublisherBuilder::new(env.cfg()).build().await?;
+    let pb = env.publisher();
+    let sub = SubscriberBuilder::new(env.cfg()).build()?;
     let path = Path::from("/rv08/full");
     let v = pb.publish(path.clone(), 1u64)?;
     pb.flushed().await;
@@ -401,15 +409,82 @@ async fn full_channel_receives_unsubscribed_in_order() -> Result<()> {
             Some(TO),
         )
         .await?;
-    update(&pb, &v, 2).await;
+    update(pb, &v, 2).await;
     time::sleep(SETTLE).await;
-    pb.shutdown().await;
-    drop(v);
+    // Dropping Subscriber sends ToCon::Shutdown, exiting run() while the channel
+    // is still full and blocked_channels is non-empty.
+    drop(sub);
     time::sleep(SETTLE).await;
 
     let seen = collect(&mut rx, Duration::from_secs(2)).await;
     assert_eq!(seen.last().map(|(_, e)| e), Some(&Event::Unsubscribed));
     assert!(seen.iter().any(|(_, e)| *e == u(1)));
+    drop(v);
+    Ok(())
+}
+
+/// rv-sub-19: Subscriber::flush after dropping the last Val waits for writes
+/// queued before the drop to flush rather than disconnecting early.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscriber_flush_after_val_drop_flushes_queued_writes() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let pb = env.publisher();
+    let v = pb.publish(Path::from("/rv19/flush"), 0u64)?;
+    pb.flushed().await;
+    let (tx, mut rx) = mpsc::channel::<GPooled<Vec<crate::publisher::WriteRequest>>>(0);
+    pb.writes(v.id(), tx);
+    let sub = SubscriberBuilder::new(env.cfg()).build()?;
+    let val = sub.subscribe_nondurable_one(Path::from("/rv19/flush"), None).await?;
+    let big = Value::from(bytes::Bytes::from(vec![0u8; 4 * 1024 * 1024]));
+    for _ in 0..20 {
+        val.write(big.clone());
+    }
+    drop(val);
+    let reader = task::spawn(async move {
+        time::sleep(Duration::from_millis(300)).await;
+        let mut n = 0;
+        while let Ok(Some(b)) = time::timeout(Duration::from_secs(5), rx.next()).await {
+            n += b.len();
+            if n == 20 {
+                break;
+            }
+        }
+        n
+    });
+    sub.flush().await;
+    assert_eq!(reader.await?, 20);
+    Ok(())
+}
+
+/// rv-sub-24: dropping the last Subscriber wakes wait_subscribed waiters and
+/// cancels write_with_recipt receipts on Dvals that were already Dead.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_subscriber_wakes_already_dead_dval_waiters_and_cancels_receipts()
+-> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let sub = SubscriberBuilder::new(env.cfg()).build()?;
+    let dv = sub.subscribe(Path::from("/rv24/never-published"));
+    let receipt = dv.write_with_recipt(Value::U64(1));
+    let wait = task::spawn({
+        let dv = dv.clone();
+        async move { dv.wait_subscribed().await }
+    });
+    time::sleep(SETTLE).await;
+    drop(sub);
+
+    assert!(
+        time::timeout(Duration::from_secs(2), receipt).await?.is_err(),
+        "receipt should be canceled when Subscriber drops"
+    );
+    let wait_res = time::timeout(Duration::from_secs(2), wait).await??;
+    assert!(wait_res.is_err(), "wait_subscribed should end with error on drop");
+    assert!(
+        SubscribeErrors::classify(
+            &wait_res.unwrap_err(),
+            &Path::from("/rv24/never-published")
+        )
+        .contains(SubscribeError::Dropped)
+    );
     Ok(())
 }
 

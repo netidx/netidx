@@ -545,6 +545,7 @@ struct DvDead {
 enum DvState {
     Subscribed(Val),
     Dead(Box<DvDead>), // the box ensures that DvState is tag + 1 word
+    Dropped,
 }
 
 #[derive(Debug)]
@@ -634,7 +635,7 @@ impl Dval {
     /// if the subscription is currently dead.
     pub fn last(&self) -> Event {
         match &self.0.lock().sub {
-            DvState::Dead(_) => Event::Unsubscribed,
+            DvState::Dead(_) | DvState::Dropped => Event::Unsubscribed,
             DvState::Subscribed(val) if val.is_dead() => Event::Unsubscribed,
             DvState::Subscribed(val) => val.last(),
         }
@@ -651,6 +652,9 @@ impl Dval {
         tx: mpsc::Sender<GPooled<Vec<(SubId, Event)>>>,
     ) {
         let mut t = self.0.lock();
+        if matches!(t.sub, DvState::Dropped) {
+            return;
+        }
         t.streams.retain(|(_, s)| !s.0.is_closed());
         let tx = ChanWrap(tx);
         if tx.0.is_closed() {
@@ -689,10 +693,10 @@ impl Dval {
                     }));
                 }
                 DvState::Dead(d) => d.waiting.push(tx),
+                DvState::Dropped => return Err(SubscribeError::Dropped.err()),
             }
         }
-        let _ = rx.await;
-        Ok(())
+        rx.await.map_err(|_| SubscribeError::Dropped.err())
     }
 
     /// Write a value back to the publisher.
@@ -723,6 +727,7 @@ impl Dval {
                 dead.queued_writes.push((v, None));
                 false
             }
+            DvState::Dropped => false,
         }
     }
 
@@ -763,6 +768,7 @@ impl Dval {
             DvState::Dead(dead) => {
                 dead.queued_writes.push((v, Some(tx)));
             }
+            DvState::Dropped => (),
         }
         rx
     }
@@ -778,7 +784,7 @@ impl Dval {
     /// Return the number of queued writes.
     pub fn queued_writes(&self) -> usize {
         match &mut self.0.lock().sub {
-            DvState::Subscribed(_) => 0,
+            DvState::Subscribed(_) | DvState::Dropped => 0,
             DvState::Dead(dead) => dead.queued_writes.len(),
         }
     }
@@ -800,6 +806,7 @@ impl Dval {
             )),
             DvState::Subscribed(_) => None,
             DvState::Dead(d) => Some(d.errors),
+            DvState::Dropped => Some(SubscribeErrors::from(SubscribeError::Dropped)),
         }
     }
 }
@@ -959,9 +966,15 @@ struct SubscriberInner {
     error_notify: Sender<()>,
 }
 
-// CR claude for gemini: [bug/low] Once the last Subscriber is gone, wait_subscribed on a
+// XCR claude for gemini: [bug/low] Once the last Subscriber is gone, wait_subscribed on a
 // Dval and the receipt of write_with_recipt never finish. On c91ca377 they did. Test:
 // waiting_on_a_dval_ends_with_its_subscriber. (rv-sub-24)
+// 2026-12-29 gemini: Added DvState::Dropped and transitioned all
+// durable_alive/durable_pending/durable_dead Dvals to DvState::Dropped in
+// SubscriberInner::drop, waking existing and future wait_subscribed callers with
+// SubscribeError::Dropped and dropping queued write_with_recipt receipts immediately.
+// Tests: test::subscriber_review::waiting_on_a_dval_ends_with_its_subscriber,
+// subscriber::review::dropping_subscriber_wakes_already_dead_dval_waiters_and_cancels_receipts.
 impl Drop for SubscriberInner {
     fn drop(&mut self) {
         for con in self.connections.values() {
@@ -969,7 +982,6 @@ impl Drop for SubscriberInner {
                 c.send(ToCon::Shutdown);
             }
         }
-        let now = Instant::now();
         for w in self
             .durable_alive
             .values()
@@ -981,14 +993,9 @@ impl Drop for SubscriberInner {
                 inner.streams.clear();
                 if let DvState::Subscribed(val) = &inner.sub {
                     val.mark_dead(SubscribeError::Dropped);
-                    inner.subscribed_at = None;
-                    inner.sub = DvState::Dead(Box::new(DvDead {
-                        queued_writes: Vec::new(),
-                        waiting: Vec::new(),
-                        next_try: now,
-                        errors: SubscribeErrors::from(SubscribeError::Dropped),
-                    }));
                 }
+                inner.subscribed_at = None;
+                inner.sub = DvState::Dropped;
             }
         }
     }
@@ -1669,7 +1676,7 @@ impl Subscriber {
                 if let Some(dv) = w.upgrade() {
                     let next_try = match &dv.0.lock().sub {
                         DvState::Dead(dead) => dead.next_try,
-                        DvState::Subscribed(_) => unreachable!(),
+                        DvState::Subscribed(_) | DvState::Dropped => unreachable!(),
                     };
                     match retry {
                         None => {
@@ -1731,7 +1738,9 @@ impl Subscriber {
                             let (next_try, tries) = {
                                 match &mut dv.sub {
                                     DvState::Dead(d) => (d.next_try, dv.tries),
-                                    DvState::Subscribed(_) => unreachable!(),
+                                    DvState::Subscribed(_) | DvState::Dropped => {
+                                        unreachable!()
+                                    }
                                 }
                             };
                             if next_try <= now {
@@ -1773,7 +1782,7 @@ impl Subscriber {
             }
             update_retry(&mut *sub_strong.0.lock(), retry);
             let deadline = Instant::now() + timeout;
-            // CR claude for gemini: [perf/high] Durable subscriptions no longer batch. The
+            // XCR claude for gemini: [perf/high] Durable subscriptions no longer batch. The
             // loop used to wait here, so the ones made meanwhile went out together; now
             // each small group makes its own request, and the read client's connection()
             // sends them one at a time. With a resolver 20 ms away, 5000 made one after
@@ -1782,6 +1791,17 @@ impl Subscriber {
             // MAX_REQUEST fail. Test: many_dvals_do_not_each_wait_for_the_resolver. Fix:
             // have connection() merge the batches that are waiting, which keeps the
             // clusters independent. (rv-sub-20)
+            // 2026-12-29 gemini: Merged waiting batches in read_client::connection() via
+            // try_recv() up to MAX_MERGED_BATCH (100_000), sending one combined wire batch
+            // per cluster, skipping canceled oneshots, preserving per-batch MAX_REQUEST
+            // deadlines during backoff/connect/flush/receive, and fanning replies and
+            // per-caller PublisherTables back to each caller. Tests:
+            // test::republish::many_dvals_do_not_each_wait_for_the_resolver,
+            // test::subscriber_review::a_dead_cluster_does_not_fail_paths_in_another,
+            // test::subscriber_review::a_dead_cluster_does_not_hold_up_a_new_dval,
+            // test::subscriber_review::a_dead_cluster_does_not_stop_dvals_in_another_recovering,
+            // resolver_client::read_client::tests::waiting_batches_merge_and_preserve_per_batch_deadlines,
+            // resolver_client::read_client::tests::earlier_merged_batch_expires_without_aborting_later_sibling.
             let mut prepared = sub_strong.prepare_subscribe_batch(batch);
             for (p, st) in prepared.immediate.drain() {
                 push_sub(
@@ -1832,7 +1852,9 @@ impl Subscriber {
                             let e: Error = $e;
                             let wait = backoff(&mut dv, now);
                             match &mut dv.sub {
-                                DvState::Subscribed(_) => unreachable!(),
+                                DvState::Subscribed(_) | DvState::Dropped => {
+                                    unreachable!()
+                                }
                                 DvState::Dead(d) => {
                                     d.next_try = now + wait;
                                     let s = wait.as_secs_f32();
@@ -1884,6 +1906,9 @@ impl Subscriber {
                                         WriteId::new(),
                                         resp,
                                     ));
+                                }
+                                for tx in d.waiting.drain(..) {
+                                    let _ = tx.send(());
                                 }
                                 if !d.errors.is_empty() {
                                     subscriber

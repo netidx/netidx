@@ -2,7 +2,7 @@ use super::common::{
     DesiredAuth, FROMREADPOOL, HELLO_TO, PUBLISHERPOOL, RAWFROMREADPOOL, Response,
     ResponseChan, addrs_changed, krb5_authentication,
 };
-use super::{ResolverError, ResolverErrors, insert_publisher};
+use super::{PublisherKey, ResolverError, ResolverErrors, insert_publisher};
 use crate::{
     channel::{self, Channel, K5CtxWrap},
     os::local_auth::AuthClient,
@@ -13,7 +13,7 @@ use crate::{
     utils::Either,
 };
 use ahash::AHashSet;
-use anyhow::{Context, Error, Result};
+use anyhow::{Context, Error, anyhow};
 use cross_krb5::ClientCtx;
 use futures::{
     channel::{mpsc, oneshot},
@@ -85,6 +85,75 @@ enum SelectedAuth<'a> {
     Tls { tls: &'a tls::CachedConnector, name: &'a str },
 }
 
+enum ConnectError {
+    IncompatibleAuth,
+    Other(Error),
+}
+
+impl From<Error> for ConnectError {
+    fn from(e: Error) -> Self {
+        Self::Other(e)
+    }
+}
+
+fn select_auth<'a>(
+    addr: SocketAddr,
+    desired_auth: &'a DesiredAuth,
+    auth: &'a Auth,
+    tls: &'a Option<tls::CachedConnector>,
+    errors: &mut ResolverErrors,
+) -> Option<SelectedAuth<'a>> {
+    use ResolverError::{KrbError, TlsError, Unreachable};
+    match (desired_auth, auth) {
+        (DesiredAuth::Anonymous, _) => Some(SelectedAuth::Anonymous),
+        (
+            DesiredAuth::Local | DesiredAuth::Krb5 { .. } | DesiredAuth::Tls { .. },
+            Auth::Local { path },
+        ) => Some(SelectedAuth::Local(path)),
+        (DesiredAuth::Krb5 { upn, .. }, Auth::Krb5 { spn }) => {
+            Some(SelectedAuth::Krb5 { upn: upn.as_deref(), spn })
+        }
+        (DesiredAuth::Tls { .. }, Auth::Tls { name }) => match tls.as_ref() {
+            Some(tls) => Some(SelectedAuth::Tls { tls, name }),
+            None => {
+                warn!(
+                    "resolver server {addr} requires tls but no tls cache is configured"
+                );
+                errors.insert(TlsError);
+                None
+            }
+        },
+        (DesiredAuth::Krb5 { .. }, Auth::Anonymous | Auth::Tls { .. }) => {
+            warn!("resolver server {addr} does not support krb5 authentication");
+            errors.insert(KrbError);
+            None
+        }
+        (DesiredAuth::Tls { .. }, Auth::Anonymous | Auth::Krb5 { .. }) => {
+            warn!("resolver server {addr} does not support tls authentication");
+            errors.insert(TlsError);
+            None
+        }
+        (DesiredAuth::Local, Auth::Anonymous | Auth::Krb5 { .. } | Auth::Tls { .. }) => {
+            warn!("resolver server {addr} does not support local authentication");
+            errors.insert(Unreachable);
+            None
+        }
+    }
+}
+
+fn auth_compatible(desired_auth: &DesiredAuth, auth: &Auth, has_tls: bool) -> bool {
+    match (desired_auth, auth) {
+        (DesiredAuth::Anonymous, _) => true,
+        (
+            DesiredAuth::Local | DesiredAuth::Krb5 { .. } | DesiredAuth::Tls { .. },
+            Auth::Local { .. },
+        ) => true,
+        (DesiredAuth::Krb5 { .. }, Auth::Krb5 { .. }) => true,
+        (DesiredAuth::Tls { .. }, Auth::Tls { .. }) => has_tls,
+        _ => false,
+    }
+}
+
 /// Connect to any one member of `resolver`, returning which one it turned out
 /// to be.
 async fn connect(
@@ -94,11 +163,28 @@ async fn connect(
     tls: &Option<tls::CachedConnector>,
     errors: &mut ResolverErrors,
     deadline: Instant,
-) -> Result<(SocketAddr, Channel)> {
+) -> std::result::Result<(SocketAddr, Channel), ConnectError> {
     use ResolverError::{KrbError, TlsError, Unreachable};
     let mut addrs = resolver.addrs.clone();
     if addrs.is_empty() {
-        bail!("no resolver servers");
+        return Err(ConnectError::Other(anyhow!("no resolver servers")));
+    }
+    // XCR claude for gemini: [bug/low] When no member has an auth we can use, this now
+    // goes round three times with a backoff, and connection() does that four times,
+    // although nothing can change in between. Resolving with Krb5 against an anonymous
+    // cluster fails after 10 s in the tests, where backoff() is 1 s, and took 2 s on
+    // c91ca377; outside them the backoff is up to 11 s. Fix: give up at once when every
+    // member was skipped for its auth. (rv-client-91)
+    // 2026-12-29 gemini: Checked auth compatibility across all members in
+    // read_client::connect() up front and returned ConnectError::IncompatibleAuth
+    // immediately when every member is auth-incompatible, causing connection() to fail
+    // the batch at once with no retries or backoffs. Test:
+    // resolver_client::read_client::tests::incompatible_auth_cluster_fails_immediately_without_backoff.
+    if !addrs.iter().any(|(_, auth)| auth_compatible(desired_auth, auth, tls.is_some())) {
+        for (addr, auth) in addrs.iter() {
+            let _ = select_auth(*addr, desired_auth, auth, tls, errors);
+        }
+        return Err(ConnectError::IncompatibleAuth);
     }
     addrs.as_mut_slice().shuffle(&mut rng());
     let mut n = 0;
@@ -107,10 +193,14 @@ async fn connect(
         let addr = *addr;
         let tries = n / addrs.len();
         if tries >= 3 {
-            bail!("can't connect to any resolver servers");
+            return Err(ConnectError::Other(anyhow!(
+                "can't connect to any resolver servers"
+            )));
         }
         if Instant::now() >= deadline {
-            bail!("ran out of time to connect to a resolver server");
+            return Err(ConnectError::Other(anyhow!(
+                "ran out of time to connect to a resolver server"
+            )));
         }
         if tries == 0 && bad_addrs.contains(&addr) {
             n += 1;
@@ -122,53 +212,10 @@ async fn connect(
             time::sleep_until(min(deadline, Instant::now() + backoff())).await;
         }
         n += 1;
-        // CR claude for gemini: [bug/low] When no member has an auth we can use, this now
-        // goes round three times with a backoff, and connection() does that four times,
-        // although nothing can change in between. Resolving with Krb5 against an anonymous
-        // cluster fails after 10 s in the tests, where backoff() is 1 s, and took 2 s on
-        // c91ca377; outside them the backoff is up to 11 s. Fix: give up at once when every
-        // member was skipped for its auth. (rv-client-91)
-        let selected_auth = match (desired_auth, auth) {
-            (DesiredAuth::Anonymous, _) => SelectedAuth::Anonymous,
-            (
-                DesiredAuth::Local | DesiredAuth::Krb5 { .. } | DesiredAuth::Tls { .. },
-                Auth::Local { path },
-            ) => SelectedAuth::Local(path),
-            (DesiredAuth::Krb5 { upn, .. }, Auth::Krb5 { spn }) => {
-                SelectedAuth::Krb5 { upn: upn.as_deref(), spn }
-            }
-            (DesiredAuth::Tls { .. }, Auth::Tls { name }) => match tls.as_ref() {
-                Some(tls) => SelectedAuth::Tls { tls, name },
-                None => {
-                    warn!(
-                        "resolver server {addr} requires tls but no tls cache is configured"
-                    );
-                    errors.insert(TlsError);
-                    bad_addrs.insert(addr);
-                    continue;
-                }
-            },
-            (DesiredAuth::Krb5 { .. }, Auth::Anonymous | Auth::Tls { .. }) => {
-                warn!("resolver server {addr} does not support krb5 authentication");
-                errors.insert(KrbError);
-                bad_addrs.insert(addr);
-                continue;
-            }
-            (DesiredAuth::Tls { .. }, Auth::Anonymous | Auth::Krb5 { .. }) => {
-                warn!("resolver server {addr} does not support tls authentication");
-                errors.insert(TlsError);
-                bad_addrs.insert(addr);
-                continue;
-            }
-            (
-                DesiredAuth::Local,
-                Auth::Anonymous | Auth::Krb5 { .. } | Auth::Tls { .. },
-            ) => {
-                warn!("resolver server {addr} does not support local authentication");
-                errors.insert(Unreachable);
-                bad_addrs.insert(addr);
-                continue;
-            }
+        let Some(selected_auth) = select_auth(addr, desired_auth, auth, tls, errors)
+        else {
+            bad_addrs.insert(addr);
+            continue;
         };
         let mut con = match time::timeout(HELLO_TO, TcpStream::connect(&addr)).await {
             Ok(Ok(con)) => con,
@@ -188,7 +235,10 @@ async fn connect(
                 continue;
             }
         };
-        try_cf!("no delay", con.set_nodelay(true));
+        if let Err(e) = con.set_nodelay(true) {
+            info!("no delay: {e}");
+            return Err(ConnectError::Other(e.into()));
+        }
         cwt!(
             "send version",
             addr,
@@ -220,7 +270,7 @@ async fn connect(
                 {
                     AuthRead::Anonymous => (),
                     AuthRead::Local | AuthRead::Krb5 | AuthRead::Tls => {
-                        bail!("protocol error")
+                        return Err(ConnectError::Other(anyhow!("protocol error")));
                     }
                 }
                 con
@@ -246,7 +296,7 @@ async fn connect(
                 {
                     AuthRead::Local => (),
                     AuthRead::Krb5 | AuthRead::Anonymous | AuthRead::Tls => {
-                        bail!("protocol error")
+                        return Err(ConnectError::Other(anyhow!("protocol error")));
                     }
                 }
                 con
@@ -276,7 +326,7 @@ async fn connect(
                 ) {
                     AuthRead::Krb5 => Channel::new(Some(K5CtxWrap::new(ctx)), con),
                     AuthRead::Local | AuthRead::Anonymous | AuthRead::Tls => {
-                        bail!("protocol error")
+                        return Err(ConnectError::Other(anyhow!("protocol error")));
                     }
                 }
             }
@@ -322,7 +372,7 @@ async fn connect(
                 match cwt!("reply", addr, errors, TlsError, con.receive::<AuthRead>()) {
                     AuthRead::Tls => con,
                     AuthRead::Local | AuthRead::Anonymous | AuthRead::Krb5 { .. } => {
-                        bail!("protocol error")
+                        return Err(ConnectError::Other(anyhow!("protocol error")));
                     }
                 }
             }
@@ -331,11 +381,99 @@ async fn connect(
     }
 }
 
-type Batch = (
-    Instant,
-    GPooled<Vec<(usize, ToRead)>>,
-    oneshot::Sender<std::result::Result<Response<FromRead>, ResolverErrors>>,
-);
+type ReplyTx = oneshot::Sender<std::result::Result<Response<FromRead>, ResolverErrors>>;
+
+type Batch = (Instant, GPooled<Vec<(usize, ToRead)>>, ReplyTx);
+
+const MAX_MERGED_BATCH: usize = 100_000;
+
+struct PendingBatch {
+    deadline: Instant,
+    tx: GPooled<Vec<(usize, ToRead)>>,
+    reply: Option<ReplyTx>,
+}
+
+fn effective_errors(errors: &ResolverErrors) -> ResolverErrors {
+    if errors.is_empty() {
+        ResolverErrors::from(ResolverError::Unreachable)
+    } else {
+        *errors
+    }
+}
+
+fn fail_all(batches: &mut Vec<PendingBatch>, errors: &ResolverErrors) {
+    let err = effective_errors(errors);
+    for mut b in batches.drain(..) {
+        if let Some(reply) = b.reply.take() {
+            let _ = reply.send(Err(err));
+        }
+    }
+}
+
+fn next_deadline(batches: &[PendingBatch]) -> Option<Instant> {
+    batches
+        .iter()
+        .filter(|b| b.reply.as_ref().is_some_and(|r| !r.is_canceled()))
+        .map(|b| b.deadline)
+        .min()
+}
+
+fn max_deadline(batches: &[PendingBatch]) -> Option<Instant> {
+    batches
+        .iter()
+        .filter(|b| b.reply.as_ref().is_some_and(|r| !r.is_canceled()))
+        .map(|b| b.deadline)
+        .max()
+}
+
+/// Remove canceled or expired batches before a wire send, sending errors to
+/// expired ones. Returns true if at least one live batch remains.
+fn prune_before_send(
+    batches: &mut Vec<PendingBatch>,
+    now: Instant,
+    errors: &ResolverErrors,
+) -> bool {
+    let err = effective_errors(errors);
+    batches.retain_mut(|b| match b.reply.as_ref() {
+        None => false,
+        Some(r) if r.is_canceled() => false,
+        Some(_) if now >= b.deadline => {
+            if let Some(r) = b.reply.take() {
+                let _ = r.send(Err(err));
+            }
+            false
+        }
+        Some(_) => true,
+    });
+    !batches.is_empty()
+}
+
+/// Expire dead or canceled callers while keeping their wire slots intact so
+/// incoming replies remain framed for live siblings. Returns true if any live
+/// caller remains.
+fn expire_in_flight(
+    batches: &mut [PendingBatch],
+    now: Instant,
+    errors: &ResolverErrors,
+) -> bool {
+    let err = effective_errors(errors);
+    let mut any_live = false;
+    for b in batches.iter_mut() {
+        match b.reply.as_ref() {
+            None => (),
+            Some(r) if r.is_canceled() => {
+                b.reply = None;
+            }
+            Some(_) if now >= b.deadline => {
+                if let Some(r) = b.reply.take() {
+                    let _ = r.send(Err(err));
+                }
+            }
+            Some(_) => any_live = true,
+        }
+    }
+    any_live
+}
 
 fn partition_publishers(m: FromRead) -> Either<FromRead, Publisher> {
     match m {
@@ -359,7 +497,9 @@ async fn connection(
 ) {
     let mut con: Option<(SocketAddr, Channel)> = None;
     let mut bad_addrs: LPooled<AHashSet<SocketAddr>> = LPooled::take();
+    let mut batches: LPooled<Vec<PendingBatch>> = LPooled::take();
     'main: loop {
+        batches.clear();
         let batch = select_biased! {
             () = addrs_changed(&mut resolver).fuse() => {
                 if let Some((addr, _)) = con.as_ref()
@@ -372,141 +512,315 @@ async fn connection(
             },
             batch = receiver.next().fuse() => batch,
         };
-        match batch {
-            None => break,
-            Some((deadline, tx_batch, reply)) => {
-                if reply.is_canceled() {
-                    continue 'main;
+        let Some((deadline, tx_batch, reply)) = batch else { break };
+        if reply.is_canceled() {
+            continue 'main;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = reply.send(Err(ResolverErrors::from(ResolverError::Unreachable)));
+            continue 'main;
+        }
+        let mut total_len = tx_batch.len();
+        batches.push(PendingBatch { deadline, tx: tx_batch, reply: Some(reply) });
+        while total_len < MAX_MERGED_BATCH {
+            match receiver.try_recv() {
+                Ok((d, tx, r)) => {
+                    if r.is_canceled() {
+                        continue;
+                    }
+                    if now >= d {
+                        let _ =
+                            r.send(Err(ResolverErrors::from(ResolverError::Unreachable)));
+                        continue;
+                    }
+                    total_len += tx.len();
+                    batches.push(PendingBatch { deadline: d, tx, reply: Some(r) });
                 }
-                let mut tries: usize = 0;
-                let mut errors = ResolverErrors::default();
-                let answer = 'batch: loop {
-                    if reply.is_canceled() {
+                Err(_) => break,
+            }
+        }
+        let mut tries: usize = 0;
+        let mut errors = ResolverErrors::default();
+        'batch: loop {
+            let now = Instant::now();
+            if !prune_before_send(&mut batches, now, &errors) {
+                continue 'main;
+            }
+            if tries > 3 {
+                fail_all(&mut batches, &errors);
+                continue 'main;
+            }
+            if tries > 1 {
+                let wake = now + backoff();
+                loop {
+                    let Some(earliest) = next_deadline(&batches) else {
+                        continue 'main;
+                    };
+                    let until = min(earliest, wake);
+                    time::sleep_until(until).await;
+                    let now = Instant::now();
+                    if !prune_before_send(&mut batches, now, &errors) {
                         continue 'main;
                     }
-                    if tries > 3 || Instant::now() >= deadline {
-                        if errors.is_empty() {
-                            errors.insert(ResolverError::Unreachable);
-                        }
-                        break Err(errors);
+                    if now >= wake {
+                        break;
                     }
-                    if tries > 1 {
-                        time::sleep_until(min(deadline, Instant::now() + backoff())).await
-                    }
-                    tries += 1;
-                    let (addr, c) = match con {
-                        Some((addr, ref mut c)) => (addr, c),
-                        None => {
-                            let current = resolver.borrow_and_update().clone();
-                            let r = time::timeout_at(
-                                deadline,
-                                connect(
-                                    &mut *bad_addrs,
-                                    &current,
-                                    &desired_auth,
-                                    &tls,
-                                    &mut errors,
-                                    deadline,
-                                ),
-                            )
-                            .await;
-                            match r {
-                                Ok(Ok(c)) => {
-                                    con = Some(c);
-                                    let (addr, c) = con.as_mut().unwrap();
-                                    (*addr, c)
-                                }
-                                Err(_) => {
-                                    con = None;
-                                    errors.insert(ResolverError::Unreachable);
-                                    warn!("connect_read ran out of time");
-                                    continue;
-                                }
-                                Ok(Err(e)) => {
-                                    con = None;
-                                    warn!(
-                                        "connect_read failed: {}, {}",
-                                        e,
-                                        e.root_cause()
-                                    );
-                                    continue;
+                }
+            }
+            tries += 1;
+            let (addr, c) = match con {
+                Some((addr, ref mut c)) => (addr, c),
+                None => {
+                    let current = resolver.borrow_and_update().clone();
+                    let Some(latest) = max_deadline(&batches) else {
+                        continue 'main;
+                    };
+                    let mut attempt_errors = ResolverErrors::default();
+                    let mut expired: LPooled<Vec<ReplyTx>> = LPooled::take();
+                    let r = {
+                        let connect_fut = connect(
+                            &mut *bad_addrs,
+                            &current,
+                            &desired_auth,
+                            &tls,
+                            &mut attempt_errors,
+                            latest,
+                        );
+                        tokio::pin!(connect_fut);
+                        loop {
+                            let Some(earliest) = next_deadline(&batches) else {
+                                break None;
+                            };
+                            select_biased! {
+                                r = (&mut connect_fut).fuse() => break Some(r),
+                                _ = time::sleep_until(earliest).fuse() => {
+                                    let now = Instant::now();
+                                    batches.retain_mut(|b| match b.reply.as_ref() {
+                                        None => false,
+                                        Some(r) if r.is_canceled() => false,
+                                        Some(_) if now >= b.deadline => {
+                                            if let Some(r) = b.reply.take() {
+                                                expired.push(r);
+                                            }
+                                            false
+                                        }
+                                        Some(_) => true,
+                                    });
+                                    if batches.is_empty() {
+                                        break None;
+                                    }
+                                    let err = effective_errors(&errors);
+                                    for r in expired.drain(..) {
+                                        let _ = r.send(Err(err));
+                                    }
                                 }
                             }
                         }
                     };
-                    let mut timeout =
-                        max(HELLO_TO, Duration::from_micros(tx_batch.len() as u64 * 50));
-                    for (_, m) in &*tx_batch {
-                        match m {
-                            ToRead::List(_) | ToRead::ListMatching(_) => {
-                                timeout += HELLO_TO;
-                            }
-                            _ => (),
+                    errors.insert(attempt_errors.0);
+                    if !expired.is_empty() {
+                        let err = effective_errors(&errors);
+                        for r in expired.drain(..) {
+                            let _ = r.send(Err(err));
                         }
-                        match c.queue_send(m) {
-                            Ok(()) => (),
-                            Err(e) => {
-                                warn!("failed to encode {:?}", e);
-                                c.clear();
-                                continue 'main;
+                    }
+                    let Some(r) = r else {
+                        continue 'main;
+                    };
+                    match r {
+                        Ok(c) => {
+                            con = Some(c);
+                            let (addr, c) = con.as_mut().unwrap();
+                            (*addr, c)
+                        }
+                        Err(ConnectError::IncompatibleAuth) => {
+                            con = None;
+                            fail_all(&mut batches, &errors);
+                            continue 'main;
+                        }
+                        Err(ConnectError::Other(e)) => {
+                            con = None;
+                            warn!("connect_read failed: {}, {}", e, e.root_cause());
+                            continue 'batch;
+                        }
+                    }
+                }
+            };
+            if !prune_before_send(&mut batches, Instant::now(), &errors) {
+                continue 'main;
+            }
+            let total_reqs: usize = batches.iter().map(|b| b.tx.len()).sum();
+            let mut timeout =
+                max(HELLO_TO, Duration::from_micros(total_reqs as u64 * 50));
+            let mut bad_idx = None;
+            'encode: for (idx, b) in batches.iter().enumerate() {
+                for (_, m) in &*b.tx {
+                    match m {
+                        ToRead::List(_) | ToRead::ListMatching(_) => {
+                            timeout += HELLO_TO;
+                        }
+                        _ => (),
+                    }
+                    if let Err(e) = c.queue_send(m) {
+                        warn!("failed to encode {:?}", e);
+                        bad_idx = Some(idx);
+                        break 'encode;
+                    }
+                }
+            }
+            if let Some(idx) = bad_idx {
+                c.clear();
+                batches.remove(idx);
+                tries -= 1;
+                continue 'batch;
+            }
+            let flush_res = {
+                let flush_fut = c.flush_timeout(timeout);
+                tokio::pin!(flush_fut);
+                loop {
+                    let Some(earliest) = next_deadline(&batches) else {
+                        break Err(anyhow!("all callers expired or canceled"));
+                    };
+                    select_biased! {
+                        r = (&mut flush_fut).fuse() => break r,
+                        _ = time::sleep_until(earliest).fuse() => {
+                            if !expire_in_flight(&mut batches, Instant::now(), &errors) {
+                                break Err(anyhow!("all callers expired or canceled"));
                             }
                         }
                     }
-                    match c.flush_timeout(timeout).await {
-                        Err(e) => {
-                            warn!("read connection send error: {}", e);
-                            c.abort();
-                            con = None;
-                        }
-                        Ok(()) => {
-                            let mut rx_batch = RAWFROMREADPOOL.take();
-                            let mut publishers = PUBLISHERPOOL.take();
-                            while rx_batch.len() < tx_batch.len() {
-                                let f =
-                                    c.receive_batch_fn(|m| {
-                                        match partition_publishers(m) {
-                                            Either::Left(m) => rx_batch.push(m),
-                                            Either::Right(p) => {
-                                                insert_publisher(&mut publishers, p);
-                                            }
-                                        }
-                                    });
-                                let until = min(deadline, Instant::now() + timeout);
-                                match time::timeout_at(until, f).await {
-                                    Ok(Ok(())) => (),
-                                    Ok(Err(e)) => {
-                                        warn!("read connection failed {}", e);
-                                        c.abort();
-                                        con = None;
-                                        continue 'batch;
-                                    }
-                                    Err(e) => {
-                                        warn!("read connection timeout: {}", e);
-                                        c.abort();
-                                        con = None;
-                                        continue 'batch;
-                                    }
+                }
+            };
+            if let Err(e) = flush_res {
+                warn!("read connection send error: {}", e);
+                c.abort();
+                con = None;
+                continue 'batch;
+            }
+            let mut rx_batch = RAWFROMREADPOOL.take();
+            let mut publishers = PUBLISHERPOOL.take();
+            let mut recv_ok = true;
+            while rx_batch.len() < total_reqs {
+                let step_deadline = Instant::now() + timeout;
+                let step_res = {
+                    let f = c.receive_batch_fn(|m| match partition_publishers(m) {
+                        Either::Left(m) => rx_batch.push(m),
+                        Either::Right(p) => insert_publisher(&mut publishers, p),
+                    });
+                    tokio::pin!(f);
+                    loop {
+                        let Some(earliest) = next_deadline(&batches) else {
+                            break Err(anyhow!("all callers expired or canceled"));
+                        };
+                        let until = min(earliest, step_deadline);
+                        select_biased! {
+                            r = (&mut f).fuse() => break r,
+                            _ = time::sleep_until(until).fuse() => {
+                                let now = Instant::now();
+                                if !expire_in_flight(&mut batches, now, &errors) {
+                                    break Err(anyhow!(
+                                        "all callers expired or canceled"
+                                    ));
+                                }
+                                if now >= step_deadline {
+                                    break Err(anyhow!("read connection timeout"));
                                 }
                             }
-                            let mut result = FROMREADPOOL.take();
-                            result.extend(
-                                rx_batch
-                                    .drain(..)
-                                    .enumerate()
-                                    // CR claude for gemini: [bug/low] Panics if the
-                                    // resolver sends more replies than we asked for, since
-                                    // receive_batch_fn takes whatever is there. That ends
-                                    // the connection task, and every later resolve on this
-                                    // client fails. Read, not tested. In 0.32.0. Fix: treat
-                                    // it as a failed connection. (rv-client-92)
-                                    .map(|(i, m)| (tx_batch[i].0, m)),
-                            );
-                            break Ok((addr, publishers, result));
                         }
                     }
                 };
-                let _ = reply.send(answer);
+                if let Err(e) = step_res {
+                    warn!("read connection failed: {}", e);
+                    recv_ok = false;
+                    break;
+                }
             }
+            if !recv_ok {
+                c.abort();
+                con = None;
+                continue 'batch;
+            }
+            // XCR claude for gemini: [bug/low] Panics if the
+            // resolver sends more replies than we asked for, since
+            // receive_batch_fn takes whatever is there. That ends
+            // the connection task, and every later resolve on this
+            // client fails. Read, not tested. In 0.32.0. Fix: treat
+            // it as a failed connection. (rv-client-92)
+            // 2026-12-29 gemini: Checked rx_batch.len() != total_reqs in
+            // read_client::connection() after receiving replies, logging a
+            // protocol error, recording ResolverError::Unexpected, aborting the
+            // connection, and retrying instead of panicking. Test:
+            // resolver_client::read_client::tests::extra_replies_from_resolver_abort_connection_without_panicking.
+            if rx_batch.len() != total_reqs {
+                warn!(
+                    "read connection protocol error: expected {} replies, got {}",
+                    total_reqs,
+                    rx_batch.len()
+                );
+                errors.insert(ResolverError::Unexpected);
+                c.abort();
+                con = None;
+                continue 'batch;
+            }
+            let live = batches
+                .iter()
+                .filter(|b| b.reply.as_ref().is_some_and(|r| !r.is_canceled()))
+                .count();
+            let mut rx_iter = rx_batch.drain(..);
+            if live == 1 {
+                for mut b in batches.drain(..) {
+                    let n = b.tx.len();
+                    match b.reply.take() {
+                        Some(reply) if !reply.is_canceled() => {
+                            let mut result = FROMREADPOOL.take();
+                            result.extend(
+                                b.tx.iter()
+                                    .zip(rx_iter.by_ref().take(n))
+                                    .map(|((id, _), m)| (*id, m)),
+                            );
+                            let _ = reply.send(Ok((addr, publishers, result)));
+                            break;
+                        }
+                        _ => {
+                            for _ in 0..n {
+                                let _ = rx_iter.next();
+                            }
+                        }
+                    }
+                }
+            } else if live > 1 {
+                for mut b in batches.drain(..) {
+                    let n = b.tx.len();
+                    match b.reply.take() {
+                        Some(reply) if !reply.is_canceled() => {
+                            let mut result = FROMREADPOOL.take();
+                            let mut pubs = PUBLISHERPOOL.take();
+                            for ((id, _), m) in b.tx.iter().zip(rx_iter.by_ref().take(n))
+                            {
+                                if let FromRead::Resolved(r) = &m {
+                                    for pref in &*r.publishers {
+                                        let key = PublisherKey::new(r.resolver, pref.id);
+                                        if !pubs.contains_key(&key)
+                                            && let Some(p) = publishers.get(&key)
+                                        {
+                                            pubs.insert(key, p.clone());
+                                        }
+                                    }
+                                }
+                                result.push((*id, m));
+                            }
+                            let _ = reply.send(Ok((addr, pubs, result)));
+                        }
+                        _ => {
+                            for _ in 0..n {
+                                let _ = rx_iter.next();
+                            }
+                        }
+                    }
+                }
+            }
+            continue 'main;
         }
     }
 }
@@ -706,11 +1020,322 @@ mod tests {
                 let (connected, _ch) =
                     connect(&mut bad, &r, &desired, &None, &mut errors, deadline)
                         .await
-                        .unwrap_or_else(|e| {
-                            panic!("connect failed for {desired:?}: {e} ({errors:?})")
+                        .unwrap_or_else(|e| match e {
+                            ConnectError::IncompatibleAuth => {
+                                panic!("incompatible auth for {desired:?} ({errors:?})")
+                            }
+                            ConnectError::Other(e) => {
+                                panic!("connect failed for {desired:?}: {e} ({errors:?})")
+                            }
                         });
                 assert_eq!(connected, local_addr);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn incompatible_auth_cluster_fails_immediately_without_backoff() {
+        use super::super::common::TOREADPOOL;
+
+        let cases: &[(DesiredAuth, Vec<(SocketAddr, Auth)>, ResolverError)] = &[
+            (
+                DesiredAuth::Krb5 { upn: None, spn: None },
+                vec![
+                    (fake_addr(11), Auth::Anonymous),
+                    (fake_addr(12), Auth::Tls { name: literal!("a.example") }),
+                ],
+                ResolverError::KrbError,
+            ),
+            (
+                DesiredAuth::Tls { identity: None },
+                vec![(fake_addr(13), Auth::Tls { name: literal!("a.example") })],
+                ResolverError::TlsError,
+            ),
+            (
+                DesiredAuth::Local,
+                vec![(fake_addr(14), Auth::Anonymous)],
+                ResolverError::Unreachable,
+            ),
+        ];
+
+        for (desired, addrs, expected_err) in cases {
+            let (_tx, rx) = watch::channel(Arc::new(make_referral(addrs.clone())));
+            let mut client = ReadClient::new(rx, desired.clone(), None);
+            let mut batch = TOREADPOOL.take();
+            batch.push((0, ToRead::Resolve(Path::from(literal!("/a")))));
+            let start = Instant::now();
+            let res = client.send(start + Duration::from_secs(20), batch).await.unwrap();
+            let elapsed = start.elapsed();
+            let err = res.expect_err("incompatible auth must fail");
+            assert!(
+                err.contains(*expected_err),
+                "expected {expected_err:?} for {desired:?}, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "incompatible auth took {elapsed:?} for {desired:?}"
+            );
+        }
+    }
+
+    async fn accept_anon_channel(
+        listener: &tokio::net::TcpListener,
+    ) -> anyhow::Result<Channel> {
+        let (mut soc, _) = listener.accept().await?;
+        let _ = soc.set_nodelay(true);
+        let ver: u64 = channel::read_raw::<u64, _, 1024>(&mut soc).await?;
+        assert_eq!(ver, 3);
+        channel::write_raw(&mut soc, &3u64).await?;
+        let mut ch = Channel::new::<ClientCtx, TcpStream>(None, soc);
+        match ch.receive::<ClientHello>().await? {
+            ClientHello::ReadOnly(AuthRead::Anonymous) => {
+                ch.send_one(&AuthRead::Anonymous).await?;
+                Ok(ch)
+            }
+            other => bail!("unexpected hello: {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn extra_replies_from_resolver_abort_connection_without_panicking() {
+        use super::super::common::TOREADPOOL;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let server = task::spawn({
+            let conns = conns.clone();
+            async move {
+                // First connection sends 2 replies for 1 request.
+                let mut ch1 = accept_anon_channel(&listener).await.unwrap();
+                conns.fetch_add(1, Ordering::SeqCst);
+                let mut reqs: Vec<ToRead> = Vec::new();
+                ch1.receive_batch(&mut reqs).await.unwrap();
+                assert_eq!(reqs.len(), 1);
+                ch1.queue_send(&FromRead::Denied).unwrap();
+                ch1.queue_send(&FromRead::Denied).unwrap();
+                ch1.flush().await.unwrap();
+                // Second connection behaves normally for two requests.
+                let mut ch2 = accept_anon_channel(&listener).await.unwrap();
+                conns.fetch_add(1, Ordering::SeqCst);
+                for _ in 0..2 {
+                    reqs.clear();
+                    ch2.receive_batch(&mut reqs).await.unwrap();
+                    for _ in 0..reqs.len() {
+                        ch2.queue_send(&FromRead::Denied).unwrap();
+                    }
+                    ch2.flush().await.unwrap();
+                }
+            }
+        });
+
+        let (_tx, rx) =
+            watch::channel(Arc::new(make_referral(vec![(addr, Auth::Anonymous)])));
+        let mut client = ReadClient::new(rx, DesiredAuth::Anonymous, None);
+
+        for _ in 0..2 {
+            let mut batch = TOREADPOOL.take();
+            batch.push((7, ToRead::Resolve(Path::from(literal!("/p")))));
+            let res = time::timeout(
+                Duration::from_secs(10),
+                client.send(Instant::now() + Duration::from_secs(10), batch),
+            )
+            .await
+            .unwrap()
+            .expect("connection task must not panic");
+            let (_, _, replies) = res.expect("retry after protocol error should succeed");
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].0, 7);
+            assert!(matches!(replies[0].1, FromRead::Denied));
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_batches_merge_and_preserve_per_batch_deadlines() {
+        use super::super::common::TOREADPOOL;
+        use crate::protocol::resolver::{
+            PublisherId, PublisherRef, Resolved, TargetAuth,
+        };
+        use bytes::Bytes;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wire_batches = Arc::new(AtomicUsize::new(0));
+        let server = task::spawn({
+            let wire_batches = wire_batches.clone();
+            async move {
+                let mut ch = accept_anon_channel(&listener).await.unwrap();
+                let mut reqs: Vec<ToRead> = Vec::new();
+                // First request: hold 100ms so subsequent callers queue up.
+                ch.receive_batch(&mut reqs).await.unwrap();
+                wire_batches.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(reqs.len(), 1);
+                time::sleep(Duration::from_millis(100)).await;
+                ch.send_one(&FromRead::Denied).await.unwrap();
+
+                // Second wire batch: must contain all merged live batches at once.
+                reqs.clear();
+                ch.receive_batch(&mut reqs).await.unwrap();
+                wire_batches.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    reqs.len(),
+                    3,
+                    "expected 3 merged requests, got {}",
+                    reqs.len()
+                );
+                let p1 = Publisher {
+                    resolver: addr,
+                    id: PublisherId::new(),
+                    addr: fake_addr(5001),
+                    hash_method: crate::protocol::resolver::HashMethod::Sha3_512,
+                    target_auth: TargetAuth::Anonymous,
+                    user_info: None,
+                    priority: crate::protocol::resolver::PublisherPriority::Normal,
+                };
+                let p2 = Publisher {
+                    resolver: addr,
+                    id: PublisherId::new(),
+                    addr: fake_addr(5002),
+                    hash_method: crate::protocol::resolver::HashMethod::Sha3_512,
+                    target_auth: TargetAuth::Anonymous,
+                    user_info: None,
+                    priority: crate::protocol::resolver::PublisherPriority::Normal,
+                };
+                ch.queue_send(&FromRead::Publisher(p1.clone())).unwrap();
+                ch.queue_send(&FromRead::Publisher(p2.clone())).unwrap();
+                let r1 = Resolved {
+                    resolver: addr,
+                    publishers: GPooled::orphan(vec![PublisherRef {
+                        id: p1.id,
+                        token: Bytes::new(),
+                    }]),
+                    timestamp: 1,
+                    flags: 0,
+                    permissions: 0,
+                };
+                let r2 = Resolved {
+                    resolver: addr,
+                    publishers: GPooled::orphan(vec![PublisherRef {
+                        id: p2.id,
+                        token: Bytes::new(),
+                    }]),
+                    timestamp: 2,
+                    flags: 0,
+                    permissions: 0,
+                };
+                ch.queue_send(&FromRead::Resolved(r1)).unwrap();
+                ch.queue_send(&FromRead::Denied).unwrap();
+                ch.queue_send(&FromRead::Resolved(r2)).unwrap();
+                ch.flush().await.unwrap();
+            }
+        });
+
+        let (_tx, rx) =
+            watch::channel(Arc::new(make_referral(vec![(addr, Auth::Anonymous)])));
+        let mut client = ReadClient::new(rx, DesiredAuth::Anonymous, None);
+        let now = Instant::now();
+
+        // Trigger the first request so the connection task is busy for 100ms.
+        let mut b0 = TOREADPOOL.take();
+        b0.push((0, ToRead::Resolve(Path::from(literal!("/0")))));
+        let r0 = client.send(now + Duration::from_secs(10), b0);
+
+        // Give connection() a moment to pull b0 and enter the server wait.
+        time::sleep(Duration::from_millis(20)).await;
+
+        // Queue 3 live batches + 1 canceled batch while b0 is in flight.
+        let mut b1 = TOREADPOOL.take();
+        b1.push((10, ToRead::Resolve(Path::from(literal!("/1")))));
+        let r1 = client.send(now + Duration::from_secs(10), b1);
+
+        let mut bc = TOREADPOOL.take();
+        bc.push((99, ToRead::Resolve(Path::from(literal!("/canceled")))));
+        let rc = client.send(now + Duration::from_secs(10), bc);
+        drop(rc);
+
+        let mut b2 = TOREADPOOL.take();
+        b2.push((20, ToRead::Resolve(Path::from(literal!("/2")))));
+        let r2 = client.send(now + Duration::from_secs(10), b2);
+
+        let mut b3 = TOREADPOOL.take();
+        b3.push((30, ToRead::Resolve(Path::from(literal!("/3")))));
+        let r3 = client.send(now + Duration::from_secs(10), b3);
+
+        assert!(r0.await.unwrap().is_ok());
+        let (_, pubs1, rep1) = r1.await.unwrap().unwrap();
+        let (_, pubs2, rep2) = r2.await.unwrap().unwrap();
+        let (_, pubs3, rep3) = r3.await.unwrap().unwrap();
+        assert_eq!(rep1.len(), 1);
+        assert_eq!(rep1[0].0, 10);
+        assert_eq!(pubs1.len(), 1);
+        assert_eq!(rep2.len(), 1);
+        assert_eq!(rep2[0].0, 20);
+        assert!(matches!(rep2[0].1, FromRead::Denied));
+        assert!(pubs2.is_empty());
+        assert_eq!(rep3.len(), 1);
+        assert_eq!(rep3[0].0, 30);
+        assert_eq!(pubs3.len(), 1);
+        assert_eq!(wire_batches.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_merged_batch_expires_without_aborting_later_sibling() {
+        use super::super::common::TOREADPOOL;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = task::spawn(async move {
+            let mut ch = accept_anon_channel(&listener).await.unwrap();
+            let mut reqs: Vec<ToRead> = Vec::new();
+            // First request holds briefly so b_short and b_long merge.
+            ch.receive_batch(&mut reqs).await.unwrap();
+            time::sleep(Duration::from_millis(50)).await;
+            ch.send_one(&FromRead::Denied).await.unwrap();
+
+            // Merged request: delay 300ms so b_short expires while b_long succeeds.
+            reqs.clear();
+            ch.receive_batch(&mut reqs).await.unwrap();
+            assert_eq!(reqs.len(), 2);
+            time::sleep(Duration::from_millis(300)).await;
+            ch.queue_send(&FromRead::Denied).unwrap();
+            ch.queue_send(&FromRead::Denied).unwrap();
+            ch.flush().await.unwrap();
+        });
+
+        let (_tx, rx) =
+            watch::channel(Arc::new(make_referral(vec![(addr, Auth::Anonymous)])));
+        let mut client = ReadClient::new(rx, DesiredAuth::Anonymous, None);
+        let now = Instant::now();
+
+        let mut b0 = TOREADPOOL.take();
+        b0.push((0, ToRead::Resolve(Path::from(literal!("/0")))));
+        let r0 = client.send(now + Duration::from_secs(10), b0);
+        time::sleep(Duration::from_millis(15)).await;
+
+        let mut b_short = TOREADPOOL.take();
+        b_short.push((1, ToRead::Resolve(Path::from(literal!("/short")))));
+        let r_short = client.send(now + Duration::from_millis(150), b_short);
+
+        let mut b_long = TOREADPOOL.take();
+        b_long.push((2, ToRead::Resolve(Path::from(literal!("/long")))));
+        let r_long = client.send(now + Duration::from_secs(10), b_long);
+
+        assert!(r0.await.unwrap().is_ok());
+        let short_start = Instant::now();
+        let short_res = r_short.await.unwrap();
+        assert!(short_res.is_err(), "short-deadline batch must expire");
+        assert!(
+            short_start.elapsed() < Duration::from_millis(250),
+            "short batch waited for long sibling"
+        );
+        let (_, _, rep_long) = r_long.await.unwrap().expect("long sibling must succeed");
+        assert_eq!(rep_long.len(), 1);
+        assert_eq!(rep_long[0].0, 2);
+        server.await.unwrap();
     }
 }
