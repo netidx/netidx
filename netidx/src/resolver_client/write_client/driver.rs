@@ -49,9 +49,13 @@ macro_rules! wt_con {
     }};
 }
 
-/// Chunk size for republish and send batches so huge batches never deadlock
-/// full-duplex TCP buffers while still amortizing round-trips.
+/// Chunk size cap (in messages) for republish and send batches so huge batches
+/// never deadlock full-duplex TCP buffers while still amortizing round-trips.
 const WIRE_CHUNK: usize = 8192;
+
+/// Byte threshold per flushed wire chunk (1 MiB) so progress timeouts reset per
+/// 1 MiB chunk flushed rather than packing an oversized frame into a single wait.
+const FLUSH_THRESHOLD: usize = 1024 * 1024;
 
 async fn connect_channel(
     resolver_addr: SocketAddr,
@@ -313,7 +317,19 @@ pub(super) async fn run_republish(
     // resolver_client::write_client::driver::tests::run_republish_progress_timeout_allows_slow_multi_batch_republish,
     // resolver_client::write_client::driver::tests::run_republish_times_out_and_aborts_on_silent_resolver,
     // resolver_client::write_client::driver::tests::run_send_times_out_and_aborts_on_stalled_peer.
-    run_republish_with_timeout(con, resolver_addr, prefix, entries, HELLO_TO).await
+    // 2026-12-28 gemini: Added FLUSH_THRESHOLD = 1024 * 1024 (1 MiB) byte-threshold chunking via con.bytes_queued()
+    // in run_republish_with_timeout and run_send_with_timeout alongside WIRE_CHUNK, tightened Case 2 and stalled
+    // flush_progress_timeout tests, and added
+    // resolver_client::write_client::driver::tests::run_send_progress_timeout_allows_slow_multi_chunk_send.
+    run_republish_with_timeout(
+        con,
+        resolver_addr,
+        prefix,
+        entries,
+        HELLO_TO,
+        FLUSH_THRESHOLD,
+    )
+    .await
 }
 
 async fn run_republish_with_timeout(
@@ -322,6 +338,7 @@ async fn run_republish_with_timeout(
     prefix: &[ToWrite],
     entries: &[(PubKey, u64, ToWrite)],
     timeout: Duration,
+    flush_threshold: usize,
 ) -> std::result::Result<
     (GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
     (Error, GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
@@ -338,31 +355,36 @@ async fn run_republish_with_timeout(
     let mut sent = 0usize;
     let mut received = 0usize;
     while sent < total {
-        let chunk_end = (sent + WIRE_CHUNK).min(total);
-        for idx in sent..chunk_end {
-            let msg = if idx < prefix.len() {
-                &prefix[idx]
+        let mut chunk_count = 0usize;
+        while sent < total
+            && chunk_count < WIRE_CHUNK
+            && (chunk_count == 0 || con.bytes_queued() < flush_threshold)
+        {
+            let msg = if sent < prefix.len() {
+                &prefix[sent]
             } else {
-                &entries[idx - prefix.len()].2
+                &entries[sent - prefix.len()].2
             };
             if let Err(e) = con.queue_send(msg) {
                 con.abort();
                 return Err((e, prefix_replies, replies, accepted));
             }
+            sent += 1;
+            chunk_count += 1;
         }
         if let Err(e) = con.flush_progress_timeout(timeout).await {
             con.abort();
             return Err((e, prefix_replies, replies, accepted));
         }
         let mut overflow = false;
-        while received < chunk_end {
+        while received < sent {
             let res = time::timeout(
                 timeout,
                 con.receive_batch_fn(|r: FromWrite| {
                     if received < prefix.len() {
                         prefix_replies.push(r);
                         received += 1;
-                    } else if received < chunk_end {
+                    } else if received < sent {
                         let (key, seq, _) = &entries[received - prefix.len()];
                         match r {
                             FromWrite::Published => accepted = true,
@@ -405,7 +427,6 @@ async fn run_republish_with_timeout(
                 }
             }
         }
-        sent = chunk_end;
     }
     Ok((prefix_replies, replies, accepted))
 }
@@ -414,18 +435,25 @@ async fn run_send(
     con: &mut Channel,
     batch: &[(u64, ToWrite)],
 ) -> Result<GPooled<Vec<FromWrite>>> {
-    run_send_with_timeout(con, batch, HELLO_TO).await
+    run_send_with_timeout(con, batch, HELLO_TO, FLUSH_THRESHOLD).await
 }
 
 async fn run_send_with_timeout(
     con: &mut Channel,
     batch: &[(u64, ToWrite)],
     timeout: Duration,
+    flush_threshold: usize,
 ) -> Result<GPooled<Vec<FromWrite>>> {
     let mut rx_batch = RAWFROMWRITEPOOL.take();
-    for chunk in batch.chunks(WIRE_CHUNK) {
+    let mut sent = 0usize;
+    while sent < batch.len() {
+        let mut chunk_count = 0usize;
         let mut chunk_expected = 0usize;
-        for (_, m) in chunk.iter() {
+        while sent < batch.len()
+            && chunk_count < WIRE_CHUNK
+            && (chunk_count == 0 || con.bytes_queued() < flush_threshold)
+        {
+            let m = &batch[sent].1;
             if let Err(e) = con.queue_send(m) {
                 con.abort();
                 return Err(e);
@@ -433,6 +461,8 @@ async fn run_send_with_timeout(
             if !matches!(m, ToWrite::Heartbeat) {
                 chunk_expected += 1;
             }
+            sent += 1;
+            chunk_count += 1;
         }
         if let Err(e) = con.flush_progress_timeout(timeout).await {
             con.abort();
@@ -869,7 +899,7 @@ mod tests {
     async fn run_republish_progress_timeout_allows_slow_multi_batch_republish() {
         let timeout = Duration::from_millis(200);
 
-        // Case 1: Slow multi-batch replies exceed single timeout in total, but each
+        // Case 1: Slow multi-batch replies exceed `timeout * 2` in total, but each
         // batch arrives within `timeout`, resetting the progress timer.
         {
             let (client_io, server_io) = io::duplex(64 * 1024);
@@ -890,7 +920,7 @@ mod tests {
                 while got.len() < 61 {
                     server.receive_batch(&mut got).await.unwrap();
                 }
-                // Reply in 6 batches spaced 80ms apart (~480ms total > 200ms timeout).
+                // Reply in 6 batches spaced 80ms apart (~480ms total > 2 * 200ms).
                 time::sleep(Duration::from_millis(80)).await;
                 server.queue_send(&FromWrite::Unpublished).unwrap();
                 for _ in 0..10 {
@@ -906,29 +936,36 @@ mod tests {
                 }
             });
 
+            let start = Instant::now();
             let (prefix_replies, replies, accepted) = run_republish_with_timeout(
                 &mut client,
                 test_addr(),
                 &prefix,
                 &entries,
                 timeout,
+                FLUSH_THRESHOLD,
             )
             .await
             .expect("slow but progressing multi-batch republish must succeed");
+            assert!(start.elapsed() > timeout * 2);
             assert_eq!(&*prefix_replies, &[FromWrite::Unpublished]);
             assert!(replies.is_empty());
             assert!(accepted);
             srv.await.unwrap();
         }
 
-        // Case 2: Multi-chunk (> 1 MiB) flush through a tight buffer with a slow reader
-        // exceeds `timeout` overall but makes steady progress on every chunk.
+        // Case 2: Fewer than WIRE_CHUNK long paths span multiple `flush_threshold`
+        // byte chunks; total elapsed exceeds `timeout * 2` while each chunk finishes
+        // well within `timeout`. Without byte-threshold chunking all 800 paths pack
+        // into one frame and the server's per-item processing time exceeds `timeout`.
         {
+            let timeout = Duration::from_millis(250);
+            let flush_threshold = 32 * 1024;
             let (client_io, server_io) = io::duplex(16 * 1024);
             let mut client = Channel::new::<ClientCtx, _>(None, client_io);
             let mut server = Channel::new::<ClientCtx, _>(None, server_io);
             let pad = "a".repeat(320);
-            let entries: Vec<(PubKey, u64, ToWrite)> = (0..4500u64)
+            let entries: Vec<(PubKey, u64, ToWrite)> = (0..800u64)
                 .map(|i| {
                     let path = Path::from(ArcStr::from(
                         format_compact!("/big/{pad}/{i}").as_str(),
@@ -938,34 +975,50 @@ mod tests {
                 })
                 .collect();
             let total = entries.len();
+            assert!(total < WIRE_CHUNK);
 
             let srv = task::spawn(async move {
                 let mut buf: Vec<ToWrite> = Vec::new();
                 let mut seen = 0usize;
+                let mut batches = 0usize;
                 while seen < total {
-                    time::sleep(Duration::from_millis(80)).await;
                     buf.clear();
                     server.receive_batch(&mut buf).await.unwrap();
+                    batches += 1;
+                    // ~98 items/chunk => ~98ms < 250ms timeout; 800 in 1 frame => 800ms.
+                    time::sleep(Duration::from_millis(buf.len() as u64)).await;
+                    for _ in 0..buf.len() {
+                        server.queue_send(&FromWrite::Published).unwrap();
+                    }
+                    server.flush().await.unwrap();
                     seen += buf.len();
                 }
-                for _ in 0..total {
-                    server.queue_send(&FromWrite::Published).unwrap();
-                }
-                server.flush().await.unwrap();
+                batches
             });
 
+            let start = Instant::now();
             let (_, replies, accepted) = run_republish_with_timeout(
                 &mut client,
                 test_addr(),
                 &[],
                 &entries,
                 timeout,
+                flush_threshold,
             )
             .await
             .expect("slow but progressing multi-chunk flush must succeed");
+            assert!(
+                start.elapsed() > timeout * 2,
+                "multi-chunk republish should span > 2 * timeout, elapsed {:?}",
+                start.elapsed()
+            );
             assert!(replies.is_empty());
             assert!(accepted);
-            srv.await.unwrap();
+            let batches = srv.await.unwrap();
+            assert!(
+                batches >= 5,
+                "expected byte-threshold chunking into >= 5 frames, got {batches}"
+            );
         }
     }
 
@@ -1008,6 +1061,7 @@ mod tests {
             &prefix,
             &entries,
             timeout,
+            FLUSH_THRESHOLD,
         )
         .await
         .expect_err("silent resolver must time out");
@@ -1021,24 +1075,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_send_times_out_and_aborts_on_stalled_peer() {
-        let timeout = Duration::from_millis(150);
-        let (client_io, mut server_io) = io::duplex(4 * 1024);
+    async fn run_send_progress_timeout_allows_slow_multi_chunk_send() {
+        let timeout = Duration::from_millis(250);
+        let flush_threshold = 32 * 1024;
+        let (client_io, server_io) = io::duplex(16 * 1024);
         let mut client = Channel::new::<ClientCtx, _>(None, client_io);
-        // Exceed MAX_BATCH * 4 so flush_progress_timeout blocks on the unread 4 KiB pipe.
-        let pad = "x".repeat(1024);
-        let mut batch: Vec<(u64, ToWrite)> = (0..5000u64)
+        let mut server = Channel::new::<ClientCtx, _>(None, server_io);
+        let pad = "b".repeat(320);
+        let batch: Vec<(u64, ToWrite)> = (0..800u64)
             .map(|i| {
                 let path =
-                    Path::from(ArcStr::from(format_compact!("/s/{pad}/{i}").as_str()));
+                    Path::from(ArcStr::from(format_compact!("/send/{pad}/{i}").as_str()));
                 (i, ToWrite::Publish(path))
             })
             .collect();
-        batch.push((5000, ToWrite::Heartbeat));
+        let total = batch.len();
+        assert!(total < WIRE_CHUNK);
+
+        let srv = task::spawn(async move {
+            let mut buf: Vec<ToWrite> = Vec::new();
+            let mut seen = 0usize;
+            let mut batches = 0usize;
+            while seen < total {
+                buf.clear();
+                server.receive_batch(&mut buf).await.unwrap();
+                batches += 1;
+                time::sleep(Duration::from_millis(buf.len() as u64)).await;
+                for _ in 0..buf.len() {
+                    server.queue_send(&FromWrite::Published).unwrap();
+                }
+                server.flush().await.unwrap();
+                seen += buf.len();
+            }
+            batches
+        });
 
         let start = Instant::now();
-        let res = run_send_with_timeout(&mut client, &batch, timeout).await;
-        assert!(res.is_err(), "stalled peer must time out during flush");
+        let replies =
+            run_send_with_timeout(&mut client, &batch, timeout, flush_threshold)
+                .await
+                .expect("slow but progressing multi-chunk send must succeed");
+        assert!(
+            start.elapsed() > timeout * 2,
+            "multi-chunk send should span > 2 * timeout, elapsed {:?}",
+            start.elapsed()
+        );
+        assert_eq!(replies.len(), total);
+        let batches = srv.await.unwrap();
+        assert!(
+            batches >= 5,
+            "expected byte-threshold chunking into >= 5 frames, got {batches}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_send_times_out_and_aborts_on_stalled_peer() {
+        let timeout = Duration::from_millis(150);
+        let flush_threshold = 1024;
+        let (client_io, mut server_io) = io::duplex(512);
+        let mut client = Channel::new::<ClientCtx, _>(None, client_io);
+        // Pure Heartbeat chunks (`chunk_expected == 0`, so `receive_batch` is never
+        // entered) fill `flush_task` + the 3-slot `to_flush` channel so the 5th chunk
+        // blocks inside `flush_progress_timeout` itself and times out on the unread pipe.
+        let batch: Vec<(u64, ToWrite)> =
+            (0..6 * 1024u64).map(|i| (i, ToWrite::Heartbeat)).collect();
+
+        let start = Instant::now();
+        let err = run_send_with_timeout(&mut client, &batch, timeout, flush_threshold)
+            .await
+            .expect_err("stalled peer must time out during flush_progress_timeout");
+        assert!(
+            err.to_string().contains("flush timed out"),
+            "expected flush_progress_timeout error, got: {err:#}"
+        );
         assert!(start.elapsed() < Duration::from_secs(2));
         drop(client);
 
