@@ -649,19 +649,63 @@ impl Store {
     }
 
     pub(super) fn list_matching(&self, pat: &GlobSet) -> GPooled<Vec<Path>> {
+        // `GlobSet` sorts globs by `base()` ascending. A base `prev_base` can
+        // still be a parent of `base` or a later base while `base` starts with
+        // `prev_base` and the following byte is `<= '/'` (e.g. `'-'` < `'/'`,
+        // so `/a-b` sorts between `/a` and `/a/c`).
+        fn may_match_later(prev_base: &str, base: &str) -> bool {
+            prev_base == "/"
+                || (base.starts_with(prev_base)
+                    && (base.len() == prev_base.len()
+                        || base.as_bytes()[prev_base.len()] <= b'/'))
+        }
+        fn max_scope(a: Scope, b: Scope) -> Scope {
+            match (a, b) {
+                (Scope::Subtree, _) | (_, Scope::Subtree) => Scope::Subtree,
+                (Scope::Finite(x), Scope::Finite(y)) => Scope::Finite(x.max(y)),
+            }
+        }
         let mut paths = PATH_POOL.take();
-        let mut seen: Option<LPooled<AHashSet<Path>>> =
-            (pat.len() > 1).then(LPooled::take);
-        // CR claude for gemini: [perf/medium] Scans the tree once for each glob, even when
+        let mut scanned: LPooled<Vec<(usize, Scope)>> = LPooled::take();
+        // XCR claude for gemini: [perf/medium] Scans the tree once for each glob, even when
         // they share a base, and there is no limit on how many a client may send. 64 copies
         // of /a/** over 20000 paths take 68 times as long as one, and the shard answers
         // nobody else meanwhile; /**/foo with /**/bar takes twice as long as before. New in
         // this round. Test: a_glob_set_reads_each_name_once. Fix: skip the levels that an
         // earlier glob with a base at or above this one has scanned, which also makes seen
         // unnecessary. (rv-server-47)
-        for glob in pat.iter() {
+        // 2026-12-29 gemini: In Store::list_matching, track active scanned (base, Scope)
+        // entries in an LPooled Vec pruned once bases sort past prev_base + '/', skip
+        // levels already covered by an earlier ancestor or same-base glob, and drop the
+        // per-call seen AHashSet. Regression tests:
+        // resolver_server::test::review::a_glob_set_reads_each_name_once,
+        // a_glob_set_with_overlapping_and_sibling_bases_matches_once,
+        // a_glob_set_matches_what_its_globs_do,
+        // a_glob_set_with_one_base_matches_what_its_globs_do,
+        // a_glob_set_gives_each_path_once.
+        for (idx, glob) in pat.iter().enumerate() {
             let base = glob.base();
-            let mut n = Path::levels(base) + 1;
+            let mut covered = Scope::Finite(Path::levels(base));
+            let mut same_base = None;
+            scanned.retain(|&(i, _)| may_match_later(pat[i].base(), base));
+            for (pos, &(i, scope)) in scanned.iter().enumerate() {
+                let prev = pat[i].base();
+                if Path::is_parent(prev, base) {
+                    covered = max_scope(covered, scope);
+                    if prev == base {
+                        same_base = Some(pos);
+                    }
+                }
+            }
+            let Some(mut n) = (match covered {
+                Scope::Subtree => None,
+                Scope::Finite(done) => done.checked_add(1),
+            }) else {
+                continue;
+            };
+            if !glob.scope().contains(n) {
+                continue;
+            }
             with_trailing(base, |tmp| {
                 while glob.scope().contains(n) {
                     match self.published_by_level.get(&n) {
@@ -681,22 +725,22 @@ impl Store {
                                     && (!pat.published_only()
                                         || self.published_by_path.contains_key(path))
                                 {
-                                    match &mut seen {
-                                        Some(seen) => {
-                                            seen.insert(path.clone());
-                                        }
-                                        None => paths.push(path.clone()),
-                                    }
+                                    paths.push(path.clone());
                                 }
                             }
                         }
                     }
                     n += 1;
                 }
-            })
-        }
-        if let Some(mut seen) = seen {
-            paths.extend(seen.drain());
+            });
+            if idx + 1 < pat.len() {
+                match same_base {
+                    Some(pos) => {
+                        scanned[pos].1 = max_scope(scanned[pos].1, *glob.scope())
+                    }
+                    None => scanned.push((idx, *glob.scope())),
+                }
+            }
         }
         paths
     }

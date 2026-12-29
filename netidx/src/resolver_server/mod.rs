@@ -36,6 +36,7 @@ use std::{
     mem,
     net::SocketAddr,
     ops::Deref,
+    pin::Pin,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicI64, Ordering},
@@ -111,7 +112,7 @@ impl CTracker {
 
 enum ClientInfo {
     CleaningUp(Vec<oneshot::Sender<()>>),
-    Running { publisher: Arc<Publisher>, stop: oneshot::Sender<()> },
+    Running { publisher: Arc<Publisher>, connection_id: CId, stop: oneshot::Sender<()> },
 }
 
 struct ClinfosInner(AHashMap<SocketAddr, ClientInfo>);
@@ -144,7 +145,7 @@ impl ClinfosInner {
         }
     }
 
-    // CR claude for gemini: [bug/low] Goes by address and does not check the publisher
+    // XCR claude for gemini: [bug/low] Goes by address and does not check the publisher
     // id, so an old connection's timeout that waits for the lock behind a new
     // registration removes the new one, and its paths then never expire. The window is
     // narrow; the test stages it: a_late_timeout_removes_only_its_own_publisher. Fix
@@ -159,9 +160,16 @@ impl ClinfosInner {
     // timeout arm of client_loop_write doesn't look at rx_stop again once it has the
     // lock. Test: a_late_timeout_does_not_remove_a_publisher_that_came_back. It fails
     // on c91ca377 too.
+    // 2026-12-29 gemini: Stored connection_id: CId in ClientInfo::Running, passed
+    // connection_id through ClinfosInner::insert and remove (requiring cur.id ==
+    // publisher.id && *cur_cid == connection_id), and checked rx_stop.try_recv() after
+    // locking clinfos in client_loop_write's timeout arm. Regression tests:
+    // resolver_server::test::review::a_late_timeout_removes_only_its_own_publisher,
+    // a_late_timeout_does_not_remove_a_publisher_that_came_back.
     async fn remove(
         &mut self,
         ctx: &Ctx,
+        connection_id: CId,
         publisher: &Arc<Publisher>,
         uifo: &Arc<UserInfo>,
     ) -> Result<()> {
@@ -170,9 +178,11 @@ impl ClinfosInner {
                 match e {
                     Entry::Vacant(_) => false,
                     Entry::Occupied(mut e) => match e.get() {
-                        ClientInfo::Running { publisher: cur, .. }
-                            if cur.id == publisher.id =>
-                        {
+                        ClientInfo::Running {
+                            publisher: cur,
+                            connection_id: cur_cid,
+                            ..
+                        } if cur.id == publisher.id && *cur_cid == connection_id => {
                             *e.get_mut() = ClientInfo::CleaningUp(Vec::new());
                             ctx.secctx.remove(&publisher.id).await;
                             true
@@ -194,6 +204,7 @@ impl ClinfosInner {
     async fn insert(
         &mut self,
         ctx: &Ctx,
+        connection_id: CId,
         uifo: &Arc<UserInfo>,
         hello: &ClientHelloWrite,
     ) -> Result<(Arc<Publisher>, bool, oneshot::Receiver<()>)> {
@@ -218,6 +229,7 @@ impl ClinfosInner {
                             let (tx, rx) = oneshot::channel();
                             e.insert(ClientInfo::Running {
                                 publisher: publisher.clone(),
+                                connection_id,
                                 stop: tx,
                             });
                             Ok(R::Finished(publisher, true, rx))
@@ -233,7 +245,11 @@ impl ClinfosInner {
                                 }};
                             }
                             match ifo {
-                                ClientInfo::Running { publisher, stop } => {
+                                ClientInfo::Running {
+                                    publisher,
+                                    connection_id: cur_cid,
+                                    stop,
+                                } => {
                                     let anon = publisher.target_auth.is_anonymous();
                                     match &hello.auth {
                                         AuthWrite::Anonymous if anon => {
@@ -252,6 +268,7 @@ impl ClinfosInner {
                                         | AuthWrite::Tls { .. } => kill_it!(publisher),
                                     }
                                     let (tx, rx) = oneshot::channel();
+                                    *cur_cid = connection_id;
                                     *stop = tx;
                                     Ok(R::Finished(publisher.clone(), false, rx))
                                 }
@@ -365,6 +382,17 @@ impl Ctx {
     }
 }
 
+fn next_grid_tick(period: Duration, after: Instant) -> Instant {
+    Instant::from_std(timer_grid::next(period, after.into_std()))
+}
+
+fn reset_if_overdue(timeout: Pin<&mut time::Sleep>, period: Duration) {
+    let now = Instant::now();
+    if now >= timeout.deadline() {
+        timeout.reset(next_grid_tick(period, now));
+    }
+}
+
 async fn client_loop_write(
     ctx: Arc<Ctx>,
     connection_id: CId,
@@ -379,8 +407,11 @@ async fn client_loop_write(
     let mut con = Some(con);
     let mut batch = WRITE_BATCHES.take();
     let mut act = false;
-    let mut timeout =
-        timer_grid::interval_at(Instant::now() + ctx.cfg.writer_ttl, ctx.cfg.writer_ttl);
+    let timeout = time::sleep_until(next_grid_tick(
+        ctx.cfg.writer_ttl,
+        Instant::now() + ctx.cfg.writer_ttl,
+    ));
+    tokio::pin!(timeout);
     fn abort_con(con: &mut Option<Channel>) {
         if let Some(mut c) = con.take() {
             c.abort();
@@ -414,14 +445,23 @@ async fn client_loop_write(
                 abort_con(&mut con);
                 break Ok(());
             }
-            _ = timeout.tick() => {
+            _ = &mut timeout => {
+                let after = Instant::now().max(timeout.deadline());
+                timeout.as_mut().reset(next_grid_tick(ctx.cfg.writer_ttl, after));
                 let written = con.as_ref().map(|c| c.bytes_written()).unwrap_or(last_written);
-                // CR claude for gemini: [bug/low] A tick that comes due while a batch is
+                // XCR claude for gemini: [bug/low] A tick that comes due while a batch is
                 // being answered fires right after it and clears act, and the next one can
                 // come moments later, so a publisher can be dropped, with all its paths,
                 // soon after a long answer. It needs an answer that takes most of the ttl.
                 // Read, not tested. In 0.32.0. Fix: reset the timer after an answer.
                 // (rv-server-48)
+                // 2026-12-29 gemini: Reset overdue idle timer to the next future
+                // timer_grid tick after answering a batch in both client_loop_write (on Ok
+                // and fast Err < flush_timeout, never on AuthErr or stalled Err) and
+                // client_loop_read (on Ok). Regression tests:
+                // resolver_server::test::review::a_long_answer_does_not_drop_a_live_writer_soon_after,
+                // overdue_idle_timer_resets_to_next_future_grid_tick,
+                // a_rejected_batch_does_not_reset_writer_ttl.
                 if act || written != last_written {
                     trace!("checking timeout, {:?} was active", connection_id);
                     act = false;
@@ -430,7 +470,11 @@ async fn client_loop_write(
                     trace!("dropping inactive connection {:?} ", connection_id);
                     abort_con(&mut con);
                     ctx.ctracker.close(connection_id);
-                    ctx.clinfos.lock().await.remove(&ctx, &publisher, &uifo).await?;
+                    let mut clinfos = ctx.clinfos.lock().await;
+                    if !matches!(rx_stop.try_recv(), Ok(None)) {
+                        break Ok(());
+                    }
+                    clinfos.remove(&ctx, connection_id, &publisher, &uifo).await?;
                     bail!("write client timed out");
                 }
             }
@@ -575,12 +619,14 @@ async fn client_loop_write(
                             if let Some(c) = &con {
                                 last_written = c.bytes_written();
                             }
+                            reset_if_overdue(timeout.as_mut(), ctx.cfg.writer_ttl);
                             trace!("{:?} write success", connection_id);
                         }
                         WriteOutcome::Done { uifo: now, res: Err(e) } => {
                             uifo = now;
                             if start.elapsed() < flush_timeout {
                                 act = true;
+                                reset_if_overdue(timeout.as_mut(), ctx.cfg.writer_ttl);
                             } else {
                                 act = false;
                             }
@@ -741,6 +787,7 @@ async fn authorized(
 
 async fn write_client_anonymous_auth(
     ctx: &Arc<Ctx>,
+    connection_id: CId,
     mut con: TcpStream,
     hello: &ClientHelloWrite,
     refused: Option<WriteRefusal>,
@@ -750,12 +797,12 @@ async fn write_client_anonymous_auth(
     }
     let uifo = &*ANONYMOUS;
     let (publisher, ttl_expired, rx_stop) =
-        ctx.clinfos.lock().await.insert(&ctx, uifo, &hello).await?;
+        ctx.clinfos.lock().await.insert(&ctx, connection_id, uifo, &hello).await?;
     let h = ctx.hello_write(ttl_expired, AuthWrite::Anonymous);
     info!("hello_write accepting Anonymous authentication");
     debug!("hello_write sending hello {:?}", h);
     if let Err(e) = send(ctx.cfg.hello_timeout, &mut con, &h).await {
-        ctx.clinfos.lock().await.remove(&ctx, &publisher, uifo).await?;
+        ctx.clinfos.lock().await.remove(&ctx, connection_id, &publisher, uifo).await?;
         Err(e)?;
     }
     Ok((
@@ -768,6 +815,7 @@ async fn write_client_anonymous_auth(
 
 async fn write_client_local_auth(
     ctx: &Arc<Ctx>,
+    connection_id: CId,
     mut con: TcpStream,
     a: &LocalCtx,
     hello: &ClientHelloWrite,
@@ -791,7 +839,7 @@ async fn write_client_local_auth(
     time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await??;
     let secret = ownership_check(&ctx, &mut con, hello.write_addr).await?;
     let (publisher, _, rx_stop) =
-        ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
+        ctx.clinfos.lock().await.insert(&ctx, connection_id, &uifo, &hello).await?;
     let d = LocalSecData { user: cred.user, secret };
     a.data.write().await.insert(publisher.id, d, uifo.clone());
     Ok((con, uifo, publisher, rx_stop))
@@ -799,6 +847,7 @@ async fn write_client_local_auth(
 
 async fn write_client_reuse_local(
     ctx: &Arc<Ctx>,
+    connection_id: CId,
     con: TcpStream,
     a: &LocalCtx,
     hello: &ClientHelloWrite,
@@ -816,16 +865,24 @@ async fn write_client_reuse_local(
         return Err(refuse_write(ctx, &mut con, AuthWrite::Reuse, r).await);
     }
     let (publisher, ttl_expired, rx_stop) =
-        ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
+        ctx.clinfos.lock().await.insert(&ctx, connection_id, &uifo, &hello).await?;
     let h = ctx.hello_write(ttl_expired, AuthWrite::Reuse);
     match time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await {
         Ok(Ok(())) => (),
         Err(e) => {
-            ctx.clinfos.lock().await.remove(&ctx, &publisher, &uifo).await?;
+            ctx.clinfos
+                .lock()
+                .await
+                .remove(&ctx, connection_id, &publisher, &uifo)
+                .await?;
             Err(e)?
         }
         Ok(Err(e)) => {
-            ctx.clinfos.lock().await.remove(&ctx, &publisher, &uifo).await?;
+            ctx.clinfos
+                .lock()
+                .await
+                .remove(&ctx, connection_id, &publisher, &uifo)
+                .await?;
             Err(e)?
         }
     }
@@ -834,6 +891,7 @@ async fn write_client_reuse_local(
 
 async fn write_client_krb5_auth(
     ctx: &Arc<Ctx>,
+    connection_id: CId,
     mut con: TcpStream,
     a: &Krb5Ctx,
     hello: &ClientHelloWrite,
@@ -859,7 +917,7 @@ async fn write_client_krb5_auth(
     let secret = ownership_check(&ctx, &mut con, hello.write_addr).await?;
     info!("hello_write listener ownership check succeeded");
     let (publisher, _, rx_stop) =
-        ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
+        ctx.clinfos.lock().await.insert(&ctx, connection_id, &uifo, &hello).await?;
     let d = K5SecData { ctx: k5ctx, secret };
     a.data.write().await.insert(publisher.id, d, uifo.clone());
     Ok((con, uifo, publisher, rx_stop))
@@ -878,6 +936,7 @@ async fn krb5_uifo(
 
 async fn write_client_reuse_krb5(
     ctx: &Arc<Ctx>,
+    connection_id: CId,
     con: TcpStream,
     a: &Krb5Ctx,
     hello: &ClientHelloWrite,
@@ -896,18 +955,26 @@ async fn write_client_reuse_krb5(
         return Err(refuse_write(ctx, &mut con, AuthWrite::Reuse, r).await);
     }
     let (publisher, ttl_expired, rx_stop) =
-        ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
+        ctx.clinfos.lock().await.insert(&ctx, connection_id, &uifo, &hello).await?;
     let h = ctx.hello_write(ttl_expired, AuthWrite::Reuse);
     info!("hello_write reusing krb5 context");
     debug!("hello_write sending {:?}", h);
     match time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await {
         Ok(Ok(())) => (),
         Err(e) => {
-            ctx.clinfos.lock().await.remove(&ctx, &publisher, &uifo).await?;
+            ctx.clinfos
+                .lock()
+                .await
+                .remove(&ctx, connection_id, &publisher, &uifo)
+                .await?;
             Err(e)?
         }
         Ok(Err(e)) => {
-            ctx.clinfos.lock().await.remove(&ctx, &publisher, &uifo).await?;
+            ctx.clinfos
+                .lock()
+                .await
+                .remove(&ctx, connection_id, &publisher, &uifo)
+                .await?;
             Err(e)?
         }
     }
@@ -945,6 +1012,7 @@ async fn get_tls_uifo(
 
 async fn write_client_tls_auth(
     ctx: &Arc<Ctx>,
+    connection_id: CId,
     con: TcpStream,
     a: &TlsCtx,
     hello: &ClientHelloWrite,
@@ -967,7 +1035,7 @@ async fn write_client_tls_auth(
     let secret = ownership_check(&ctx, &mut con, hello.write_addr).await?;
     info!("hello_write listener ownership check succeeded");
     let (publisher, _, rx_stop) =
-        ctx.clinfos.lock().await.insert(&ctx, &uifo, hello).await?;
+        ctx.clinfos.lock().await.insert(&ctx, connection_id, &uifo, hello).await?;
     let d = TlsSecData(secret);
     a.data.write().await.insert(publisher.id, d, uifo.clone());
     Ok((con, uifo, publisher, rx_stop))
@@ -975,6 +1043,7 @@ async fn write_client_tls_auth(
 
 async fn write_client_reuse_tls(
     ctx: &Arc<Ctx>,
+    connection_id: CId,
     con: TcpStream,
     a: &TlsCtx,
     hello: &ClientHelloWrite,
@@ -994,18 +1063,26 @@ async fn write_client_reuse_tls(
         return Err(refuse_write(ctx, &mut con, AuthWrite::Reuse, r).await);
     }
     let (publisher, ttl_expired, rx_stop) =
-        ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
+        ctx.clinfos.lock().await.insert(&ctx, connection_id, &uifo, &hello).await?;
     let h = ctx.hello_write(ttl_expired, AuthWrite::Reuse);
     info!("hello_write reusing tls context");
     debug!("hello_write sending {:?}", h);
     match time::timeout(ctx.cfg.hello_timeout, con.send_one(&h)).await {
         Ok(Ok(())) => (),
         Err(e) => {
-            ctx.clinfos.lock().await.remove(&ctx, &publisher, &uifo).await?;
+            ctx.clinfos
+                .lock()
+                .await
+                .remove(&ctx, connection_id, &publisher, &uifo)
+                .await?;
             Err(e)?
         }
         Ok(Err(e)) => {
-            ctx.clinfos.lock().await.remove(&ctx, &publisher, &uifo).await?;
+            ctx.clinfos
+                .lock()
+                .await
+                .remove(&ctx, connection_id, &publisher, &uifo)
+                .await?;
             Err(e)?
         }
     }
@@ -1029,36 +1106,42 @@ async fn hello_client_write(
     });
     let (con, uifo, publisher, rx_stop) = match hello.auth {
         AuthWrite::Anonymous => {
-            write_client_anonymous_auth(&ctx, con, &hello, refused).await?
+            write_client_anonymous_auth(&ctx, connection_id, con, &hello, refused).await?
         }
         AuthWrite::Local => match &ctx.secctx {
             SecCtx::Local(a) => {
-                write_client_local_auth(&ctx, con, a, &hello, refused).await?
+                write_client_local_auth(&ctx, connection_id, con, a, &hello, refused)
+                    .await?
             }
             SecCtx::Anonymous | SecCtx::Krb5(_) | SecCtx::Tls(_) => bail!(NO),
         },
         AuthWrite::Krb5 { .. } => match &ctx.secctx {
             SecCtx::Krb5(a) => {
-                write_client_krb5_auth(&ctx, con, a, &hello, refused).await?
+                write_client_krb5_auth(&ctx, connection_id, con, a, &hello, refused)
+                    .await?
             }
             SecCtx::Anonymous | SecCtx::Local(_) | SecCtx::Tls(_) => bail!(NO),
         },
         AuthWrite::Tls { .. } => match &ctx.secctx {
             SecCtx::Tls(a) => {
-                write_client_tls_auth(&ctx, con, a, &hello, refused).await?
+                write_client_tls_auth(&ctx, connection_id, con, a, &hello, refused)
+                    .await?
             }
             SecCtx::Anonymous | SecCtx::Local(_) | SecCtx::Krb5(_) => bail!(NO),
         },
         AuthWrite::Reuse => {
             let res = match &ctx.secctx {
                 SecCtx::Local(a) => {
-                    write_client_reuse_local(&ctx, con, a, &hello, refused).await?
+                    write_client_reuse_local(&ctx, connection_id, con, a, &hello, refused)
+                        .await?
                 }
                 SecCtx::Krb5(a) => {
-                    write_client_reuse_krb5(&ctx, con, a, &hello, refused).await?
+                    write_client_reuse_krb5(&ctx, connection_id, con, a, &hello, refused)
+                        .await?
                 }
                 SecCtx::Tls(a) => {
-                    write_client_reuse_tls(&ctx, con, a, &hello, refused).await?
+                    write_client_reuse_tls(&ctx, connection_id, con, a, &hello, refused)
+                        .await?
                 }
                 SecCtx::Anonymous => bail!(NO),
             };
@@ -1079,8 +1162,11 @@ async fn client_loop_read(
     let mut batch = READ_BATCHES.take();
     let mut act = false;
     let mut last_written = con.bytes_written();
-    let mut timeout =
-        timer_grid::interval_at(Instant::now() + ctx.cfg.reader_ttl, ctx.cfg.reader_ttl);
+    let timeout = time::sleep_until(next_grid_tick(
+        ctx.cfg.reader_ttl,
+        Instant::now() + ctx.cfg.reader_ttl,
+    ));
+    tokio::pin!(timeout);
     let gate_closed = ctx.read_gate.closed.notified();
     tokio::pin!(gate_closed);
     // Register before checking reads_allowed so a concurrent Gate::set cannot
@@ -1114,7 +1200,9 @@ async fn client_loop_read(
                     bail!("read gate closed");
                 }
             }
-            _ = timeout.tick() => {
+            _ = &mut timeout => {
+                let after = Instant::now().max(timeout.deadline());
+                timeout.as_mut().reset(next_grid_tick(ctx.cfg.reader_ttl, after));
                 let written = con.bytes_written();
                 if act || written != last_written {
                     act = false;
@@ -1180,6 +1268,7 @@ async fn client_loop_read(
                         uifo = now;
                         act = true;
                         last_written = con.bytes_written();
+                        reset_if_overdue(timeout.as_mut(), ctx.cfg.reader_ttl);
                     }
                     ReadOutcome::Done(Err(e)) => {
                         con.abort();

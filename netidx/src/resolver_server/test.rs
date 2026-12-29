@@ -186,7 +186,7 @@ fn test_resolver_store() {
 
 mod review {
     use super::super::{
-        CTracker, Clinfos, Ctx, Gate,
+        CId, CTracker, Clinfos, Ctx, Gate,
         auth::{PMap, Permissions, UserDb, UserInfo},
         config::{self, ReadGate, file as sfile},
         secctx::{SecCtx, SecCtxDataReadGuard},
@@ -438,6 +438,76 @@ mod review {
         assert!(many < one * 16, "one glob took {one:?}, 64 copies of it {many:?}");
     }
 
+    #[test]
+    fn a_glob_set_with_overlapping_and_sibling_bases_matches_once() {
+        let mut store = Store::new(None, BTreeMap::new());
+        let pb = publisher(1);
+        for path in [
+            "/a/x",
+            "/a/b/c",
+            "/a/b/c/d",
+            "/a/b/c/d/e",
+            "/a/b/foo",
+            "/a/d/bar",
+            "/a-b/x",
+            "/a-b/c/foo",
+            "/a$/x",
+            "/a0/x",
+            r"/a\/b/x",
+            "/b/foo",
+            "/b/bar",
+        ] {
+            store.publish(p(path), &pb, false, None);
+        }
+        let cases: &[&[&str]] = &[
+            &["/a/*", "/a/b/c/*"],
+            &["/a/**", "/a/b/*"],
+            &["/a/**", "/a-b/**", "/a/b/**"],
+            &["/a/*/*/*", "/a-b/*", "/a/b/**"],
+            &["/a/**", "/a$/**", "/a/b/c/**"],
+            &["/a/**", r"/a\/b/*"],
+            &["/a/*", "/a/*/*", "/a/**"],
+            &["/a/**", "/a/*/*", "/a/*"],
+            &["/a/b", "/a/b/*"],
+            &["/**/foo", "/**/bar"],
+            &["/**", "/a/**", "/a-b/*", "/b/**"],
+            &["/a/b/*", "/a/b/*/*", "/a/d/*"],
+        ];
+        for published_only in [true, false] {
+            for &globs in cases {
+                let set = GlobSet::new(
+                    published_only,
+                    globs.iter().map(|g| Glob::new(ArcStr::from(*g)).unwrap()),
+                )
+                .unwrap();
+                let mut got = store.list_matching(&set).drain(..).collect::<Vec<_>>();
+                let mut expected = Vec::new();
+                for g in globs {
+                    let single = GlobSet::new(
+                        published_only,
+                        [Glob::new(ArcStr::from(*g)).unwrap()],
+                    )
+                    .unwrap();
+                    expected.extend(store.list_matching(&single).drain(..));
+                }
+                expected.sort();
+                expected.dedup();
+                got.sort();
+                let mut deduped = got.clone();
+                deduped.dedup();
+                assert_eq!(
+                    got.len(),
+                    deduped.len(),
+                    "duplicate paths for {globs:?} (published_only={published_only}): {got:?}"
+                );
+                assert_eq!(
+                    got, expected,
+                    "mismatch for {globs:?} (published_only={published_only})"
+                );
+            }
+        }
+    }
+
     /// `*` matches zero or more characters, but not the path separator.
     #[test]
     fn a_star_does_not_match_the_separator() {
@@ -636,12 +706,14 @@ mod review {
                 auth: AuthWrite::Anonymous,
                 priority: PublisherPriority::Normal,
             };
+            let cid0 = CId::new();
             let (old, _, _stop0) =
-                ctx.clinfos.lock().await.insert(&ctx, anon, &hello).await?;
+                ctx.clinfos.lock().await.insert(&ctx, cid0, anon, &hello).await?;
             // comes back with a new identity
             hello.priority = PublisherPriority::High;
+            let cid1 = CId::new();
             let (new, expired, _stop1) =
-                ctx.clinfos.lock().await.insert(&ctx, anon, &hello).await?;
+                ctx.clinfos.lock().await.insert(&ctx, cid1, anon, &hello).await?;
             assert!(expired);
             assert_ne!(old.id, new.id);
             let publish = GPooled::orphan(vec![ToWrite::Publish(p("/a"))]);
@@ -649,9 +721,22 @@ mod review {
                 .handle_batch_write(None, anon.clone(), new.clone(), publish)
                 .await?;
             // what client_loop_write does when the ttl runs out
-            ctx.clinfos.lock().await.remove(&ctx, &old, anon).await?;
+            ctx.clinfos.lock().await.remove(&ctx, cid0, &old, anon).await?;
             let known = ctx.clinfos.lock().await.id(&hello.write_addr);
             assert_eq!(known, Some(new.id), "the server forgot the new publisher");
+            // comes back reusing the same identity
+            let cid2 = CId::new();
+            let (reused, expired, _stop2) =
+                ctx.clinfos.lock().await.insert(&ctx, cid2, anon, &hello).await?;
+            assert!(!expired);
+            assert_eq!(reused.id, new.id);
+            ctx.clinfos.lock().await.remove(&ctx, cid1, &new, anon).await?;
+            let known = ctx.clinfos.lock().await.id(&hello.write_addr);
+            assert_eq!(
+                known,
+                Some(reused.id),
+                "stale connection removed reused publisher"
+            );
             Ok(())
         })
         .await?
@@ -697,13 +782,14 @@ mod review {
             auth: AuthWrite::Anonymous,
             priority: PublisherPriority::Normal,
         };
+        let old_cid = ctx.ctracker.open().id();
         let (publisher, _, rx_stop) =
-            ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+            ctx.clinfos.lock().await.insert(&ctx, old_cid, &anon, &hello).await?;
         let (_client, server) = tokio::io::duplex(1024);
         let (_stop, server_stop) = oneshot::channel();
         let old = task::spawn(client_loop_write(
             ctx.clone(),
-            ctx.ctracker.open().id(),
+            old_cid,
             Channel::new::<ServerCtx, _>(None, server),
             server_stop,
             rx_stop,
@@ -713,7 +799,9 @@ mod review {
         let held = ctx.clinfos.lock().await;
         let back = task::spawn({
             let (ctx, anon, hello) = (ctx.clone(), anon.clone(), hello.clone());
-            async move { ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await }
+            async move {
+                ctx.clinfos.lock().await.insert(&ctx, CId::new(), &anon, &hello).await
+            }
         });
         time::sleep(Duration::from_millis(1200)).await;
         drop(held);
@@ -1587,62 +1675,44 @@ mod review {
         Ok(())
     }
 
-    // CR claude for gemini: [test-gap/low] Passes when the error ends the loop, as it did
+    // XCR claude for gemini: [test-gap/low] Passes when the error ends the loop, as it did
     // before (rv-server-30): one Clear means one flush, which only hands the replies to the
     // flush task. It needs several in one batch, after the client is gone. (rv-server-49)
+    // 2026-12-29 gemini: Strengthened a_connection_lost_during_clear_is_still_cleaned_up to
+    // send 32 Clears plus a trailing sentinel Publish in one batch over io::duplex before
+    // dropping the peer, asserting the Clear loop aborts on flush error before publishing
+    // the sentinel and client_loop_write still cleans up clinfos on writer_ttl; verified it
+    // fails if rv-server-30 is reverted.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connection_lost_during_clear_is_still_cleaned_up() -> Result<()> {
         use super::super::client_loop_write;
-        use crate::channel::Channel;
+        use crate::{
+            channel::Channel,
+            protocol::resolver::{FromRead, ToRead},
+        };
         use cross_krb5::{ClientCtx, ServerCtx};
         use futures::channel::oneshot;
-        use tokio::{
-            net::{TcpListener, TcpStream},
-            task, time,
-        };
+        use tokio::{io, task, time};
 
-        let member = sfile::MemberServerBuilder::default()
-            .addr("127.0.0.1:9".parse().unwrap())
-            .bind_addr("127.0.0.1".parse().unwrap())
-            .auth(sfile::Auth::Anonymous)
-            .build()
-            .unwrap();
-        let cfg =
-            sfile::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
-        let mut cfg = config::Config::from_file(cfg)?;
-        cfg.member_servers[0].writer_ttl = Duration::from_millis(80);
-        let member = cfg.member_servers[0].clone();
-        let secctx = SecCtx::new(&cfg, &member).await?;
-        let id = member.addr;
-        let (store, _handles) =
-            shard_store::Store::new(None, BTreeMap::new(), secctx.clone(), id);
-        let ctx = Arc::new(Ctx {
-            clinfos: Clinfos::new(),
-            ctracker: CTracker::new(),
-            store,
-            secctx,
-            cfg: member,
-            id,
-            mount: Path::from("/"),
-            delay_reads: None,
-            read_gate: Arc::new(Gate::new(ReadGate::No)),
-        });
+        let ctx = test_ctx_with(
+            BTreeMap::new(),
+            Duration::from_secs(60),
+            Duration::from_millis(400),
+        )
+        .await?;
         let anon = super::super::auth::ANONYMOUS.clone();
         let hello = ClientHelloWrite {
             write_addr: "127.0.0.1:42".parse()?,
             auth: AuthWrite::Anonymous,
             priority: PublisherPriority::Normal,
         };
-        let (pub_entry, _, rx_stop) =
-            ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let (c_stream, (s_stream, _)) =
-            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
-        let mut client = Channel::new::<ClientCtx, _>(None, c_stream);
-        let server = Channel::new::<ServerCtx, _>(None, s_stream);
-        let (_stop_tx, stop_rx) = oneshot::channel();
         let guard = ctx.ctracker.open();
+        let (pub_entry, _, rx_stop) =
+            ctx.clinfos.lock().await.insert(&ctx, guard.id(), &anon, &hello).await?;
+        let (c_io, s_io) = io::duplex(64 * 1024);
+        let mut client = Channel::new::<ClientCtx, _>(None, c_io);
+        let server = Channel::new::<ServerCtx, _>(None, s_io);
+        let (_stop_tx, stop_rx) = oneshot::channel();
         let loop_task = task::spawn({
             let ctx = ctx.clone();
             let pub_entry = pub_entry.clone();
@@ -1662,23 +1732,48 @@ mod review {
                 r
             }
         });
-        // Publish paths first so handle_clear takes long enough for our socket
-        // close to arrive before the Clear loop flushes its replies.
-        for i in 0..5_000 {
+        for i in 0..1_000 {
             client.queue_send(&ToWrite::Publish(p(&format!("/p/{i}"))))?;
         }
         client.flush().await?;
-        for _ in 0..5_000 {
+        for _ in 0..1_000 {
             client.receive::<crate::protocol::resolver::FromWrite>().await?;
         }
-        // Queue enough replies before Clear to span multiple writes, then drop
-        // the socket so c.flush().await inside the Clear loop hits EPIPE/ECONNRESET.
-        for _ in 0..100_000 {
-            client.queue_send(&ToWrite::Publish(p("/a")))?;
+        // Multiple Clears in one batch followed by a sentinel Publish, then
+        // drop the peer so the first Clear's flush fails the background flush
+        // task and a subsequent Clear's flush returns Err inside the Clear loop
+        // before the sentinel Publish can run.
+        for _ in 0..32 {
+            client.queue_send(&ToWrite::Clear)?;
         }
-        client.queue_send(&ToWrite::Clear)?;
+        client.queue_send(&ToWrite::Publish(p("/sentinel")))?;
         client.flush().await?;
         drop(client);
+        time::timeout(Duration::from_secs(2), async {
+            while ctx.ctracker.num_open() > 0 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("connection did not close after Clear flush error");
+        let (rc_io, rs_io) = io::duplex(4 * 1024);
+        let mut rclient = Channel::new::<ClientCtx, _>(None, rc_io);
+        let mut rserver = Channel::new::<ServerCtx, _>(None, rs_io);
+        ctx.store
+            .handle_batch_read(
+                &mut rserver,
+                anon.clone(),
+                Duration::from_secs(5),
+                [ToRead::List(p("/"))].into_iter(),
+            )
+            .await?;
+        match rclient.receive::<FromRead>().await? {
+            FromRead::List(l) => assert!(
+                !l.contains(&p("/sentinel")),
+                "Clear loop did not abort on flush error before trailing Publish: {l:?}"
+            ),
+            other => panic!("expected List, got {other:?}"),
+        }
         let loop_res = time::timeout(Duration::from_secs(5), loop_task).await??;
         let err = loop_res.unwrap_err();
         assert!(
@@ -1768,8 +1863,9 @@ mod review {
             auth: AuthWrite::Anonymous,
             priority: PublisherPriority::Normal,
         };
+        let guard = ctx.ctracker.open();
         let (pub_entry, _, rx_stop) =
-            ctx.clinfos.lock().await.insert(&ctx, &uifo, &hello).await?;
+            ctx.clinfos.lock().await.insert(&ctx, guard.id(), &uifo, &hello).await?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (c_stream, (s_stream, _)) =
@@ -1777,7 +1873,6 @@ mod review {
         let mut client = Channel::new::<ClientCtx, _>(None, c_stream);
         let server = Channel::new::<ServerCtx, _>(None, s_stream);
         let (_stop_tx, stop_rx) = oneshot::channel();
-        let guard = ctx.ctracker.open();
         // Align to a grid boundary so we know the exact tick 1 and tick 2 times.
         timer_grid::sleep(ttl).await;
         let first_tick = time::Instant::from_std(timer_grid::next(
@@ -1835,16 +1930,18 @@ mod review {
             auth: AuthWrite::Anonymous,
             priority: PublisherPriority::Normal,
         };
-        let (pb, _, _stop) = ctx.clinfos.lock().await.insert(&ctx, anon, &hello).await?;
+        let cid = CId::new();
+        let (pb, _, _stop) =
+            ctx.clinfos.lock().await.insert(&ctx, cid, anon, &hello).await?;
         ctx.store.kill_shard_for_test(0);
         time::sleep(Duration::from_millis(50)).await;
-        let res = ctx.clinfos.lock().await.remove(&ctx, &pb, anon).await;
+        let res = ctx.clinfos.lock().await.remove(&ctx, cid, &pb, anon).await;
         assert!(res.is_err(), "expected Err from dead shard, got {res:?}");
         // Clinfos must not stay stuck in CleaningUp after handle_clear errors.
         assert!(ctx.clinfos.lock().await.id(&hello.write_addr).is_none());
         let inserted = time::timeout(
             Duration::from_secs(1),
-            ctx.clinfos.lock().await.insert(&ctx, anon, &hello),
+            ctx.clinfos.lock().await.insert(&ctx, CId::new(), anon, &hello),
         )
         .await
         .expect("insert deadlocked on stuck CleaningUp entry")?;
@@ -1934,7 +2031,7 @@ mod review {
 
     /// Wraps an `AsyncRead + AsyncWrite` stream, pausing `delay` after each
     /// non-empty read so tests can pace wire transfer deterministically across
-    /// `flush_progress_timeout` and `timeout.tick()`.
+    /// `flush_progress_timeout` and `timeout`.
     struct SlowRead<S> {
         inner: S,
         delay: Duration,
@@ -2071,8 +2168,9 @@ mod review {
             auth: AuthWrite::Anonymous,
             priority: PublisherPriority::Normal,
         };
+        let guard = ctx.ctracker.open();
         let (pub_entry, _, rx_stop) =
-            ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+            ctx.clinfos.lock().await.insert(&ctx, guard.id(), &anon, &hello).await?;
 
         // 64 KB pipe paced at 18 ms/read: 20,000 referrals (~6 MB) takes ~1.7 s (> 6x ttl)
         // of continuous wire transfer.
@@ -2083,7 +2181,6 @@ mod review {
         );
         let server = Channel::new::<ServerCtx, _>(None, s_io);
         let (stop_tx, stop_rx) = oneshot::channel();
-        let guard = ctx.ctracker.open();
         let loop_task = task::spawn({
             let ctx = ctx.clone();
             async move {
@@ -2284,14 +2381,14 @@ mod review {
                 auth: AuthWrite::Anonymous,
                 priority: PublisherPriority::Normal,
             };
+            let guard = ctx.ctracker.open();
             let (pub_entry, _, rx_stop) =
-                ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+                ctx.clinfos.lock().await.insert(&ctx, guard.id(), &anon, &hello).await?;
 
             let (c_io, s_io) = io::duplex(4 * 1024);
             let mut client = Channel::new::<ClientCtx, _>(None, c_io);
             let server = Channel::new::<ServerCtx, _>(None, s_io);
             let (stop_tx, stop_rx) = oneshot::channel();
-            let guard = ctx.ctracker.open();
             let loop_task = task::spawn({
                 let ctx = ctx.clone();
                 let anon = anon.clone();
@@ -2328,7 +2425,12 @@ mod review {
             if via_reconnect {
                 // Reconnecting from the same write_addr replaces the stop sender,
                 // triggering rx_stop on the stalled old connection.
-                let _ = ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+                let _ = ctx
+                    .clinfos
+                    .lock()
+                    .await
+                    .insert(&ctx, CId::new(), &anon, &hello)
+                    .await?;
             } else {
                 let _ = stop_tx.send(());
             }
@@ -2358,6 +2460,171 @@ mod review {
             });
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_answer_does_not_drop_a_live_writer_soon_after() -> Result<()> {
+        use super::super::client_loop_write;
+        use crate::{channel::Channel, protocol::resolver::FromWrite};
+        use cross_krb5::{ClientCtx, ServerCtx};
+        use futures::channel::oneshot;
+        use parking_lot::Mutex;
+        use tokio::{
+            io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+            task, time,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let sock_path = dir.path().join("sock");
+        let ulistener = UnixListener::bind(&sock_path)?;
+        let hold_until: Arc<Mutex<Option<time::Instant>>> = Arc::new(Mutex::new(None));
+        let id_task = task::spawn({
+            let hold_until = hold_until.clone();
+            async move {
+                while let Ok((con, _)) = ulistener.accept().await {
+                    let hold_until = hold_until.clone();
+                    task::spawn(async move {
+                        let mut con = BufReader::new(con);
+                        let mut user = String::new();
+                        if con.read_line(&mut user).await.is_err() {
+                            return;
+                        }
+                        let until = *hold_until.lock();
+                        if let Some(until) = until {
+                            time::sleep_until(until).await;
+                        }
+                        let r = "uid=1(alice) gid=2(all) groups=3(staff)";
+                        let _ = con.write_all(r.as_bytes()).await;
+                    });
+                }
+            }
+        });
+        let ttl = Duration::from_millis(500);
+        let id: SocketAddr = "127.0.0.1:9".parse()?;
+        let db = UserDb::new(
+            Duration::ZERO,
+            Duration::from_secs(5),
+            Mapper::Socket(ArcStr::from(sock_path.to_str().unwrap())),
+        );
+        let uifo = db.ifo(id, Some("alice")).await?;
+        let mut pmap = config::PMap::default();
+        pmap.0
+            .entry(arcstr::literal!("/"))
+            .or_default()
+            .insert(arcstr::literal!("alice"), arcstr::literal!("swlpd"));
+        let secctx = SecCtx::test_with_users(db, &pmap)?;
+
+        let member = sfile::MemberServerBuilder::default()
+            .addr(id)
+            .bind_addr("127.0.0.1".parse().unwrap())
+            .auth(sfile::Auth::Anonymous)
+            .build()
+            .unwrap();
+        let cfg =
+            sfile::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
+        let mut cfg = config::Config::from_file(cfg)?;
+        cfg.member_servers[0].writer_ttl = ttl;
+        let member = cfg.member_servers[0].clone();
+        let (store, _handles) =
+            shard_store::Store::new(None, BTreeMap::new(), secctx.clone(), id);
+        let ctx = Arc::new(Ctx {
+            clinfos: Clinfos::new(),
+            ctracker: CTracker::new(),
+            store,
+            secctx,
+            cfg: member,
+            id,
+            mount: Path::from("/"),
+            delay_reads: None,
+            read_gate: Arc::new(Gate::new(ReadGate::No)),
+        });
+        let hello = ClientHelloWrite {
+            write_addr: "127.0.0.1:53".parse()?,
+            auth: AuthWrite::Anonymous,
+            priority: PublisherPriority::Normal,
+        };
+        let guard = ctx.ctracker.open();
+        let (pub_entry, _, rx_stop) =
+            ctx.clinfos.lock().await.insert(&ctx, guard.id(), &uifo, &hello).await?;
+
+        let (c_io, s_io) = io::duplex(16 * 1024);
+        let mut client = Channel::new::<ClientCtx, _>(None, c_io);
+        let server = Channel::new::<ServerCtx, _>(None, s_io);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        // Align to a grid tick so first_tick = t0 + 2*ttl (1000 ms) and
+        // next_tick = t0 + 3*ttl (1500 ms). Hold SecCtx::current on a Heartbeat
+        // (0 reply bytes) until t0 + 1350 ms so the answer spans first_tick and
+        // finishes 150 ms before next_tick.
+        timer_grid::sleep(ttl).await;
+        let t0 = time::Instant::now();
+        *hold_until.lock() = Some(t0 + Duration::from_millis(1_350));
+        let loop_task = task::spawn({
+            let ctx = ctx.clone();
+            let pub_entry = pub_entry.clone();
+            async move {
+                let r = client_loop_write(
+                    ctx,
+                    guard.id(),
+                    server,
+                    stop_rx,
+                    rx_stop,
+                    uifo,
+                    pub_entry,
+                )
+                .await;
+                drop(guard);
+                r
+            }
+        });
+
+        client.send_one(&ToWrite::Heartbeat).await?;
+        // Wait past next_tick (1500 ms) while still well under one ttl (500 ms)
+        // after the answer finished at 1350 ms.
+        time::sleep_until(t0 + Duration::from_millis(1_650)).await;
+        *hold_until.lock() = None;
+        assert!(
+            !loop_task.is_finished(),
+            "live writer was dropped soon after a long answer"
+        );
+        assert_eq!(ctx.clinfos.lock().await.id(&hello.write_addr), Some(pub_entry.id));
+        client.send_one(&ToWrite::Publish(p("/after-long"))).await?;
+        assert!(matches!(client.receive::<FromWrite>().await?, FromWrite::Published));
+        let _ = stop_tx.send(());
+        loop_task.await??;
+        id_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn overdue_idle_timer_resets_to_next_future_grid_tick() {
+        use super::super::{next_grid_tick, reset_if_overdue};
+        use tokio::time;
+
+        let rt =
+            tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let ttl = Duration::from_millis(200);
+            timer_grid::sleep(ttl).await;
+            let first = next_grid_tick(ttl, time::Instant::now() + ttl);
+            let timeout = time::sleep_until(first);
+            tokio::pin!(timeout);
+            // Wait past the scheduled tick so it is overdue, just before the next tick.
+            time::sleep_until(first + ttl - Duration::from_millis(40)).await;
+            reset_if_overdue(timeout.as_mut(), ttl);
+            let now = time::Instant::now();
+            assert!(
+                timeout.deadline() > now,
+                "overdue timer was not advanced past now: deadline {:?} <= now {:?}",
+                timeout.deadline(),
+                now
+            );
+            assert!(
+                timeout.deadline() >= first + ttl,
+                "overdue timer did not skip missed tick"
+            );
+        });
     }
 }
 
