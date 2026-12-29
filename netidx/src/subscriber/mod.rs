@@ -15,8 +15,8 @@ use crate::{
     },
     publisher::PublishFlags,
     resolver_client::{
-        MAX_REQUEST, PublisherKey, PublisherTable, ResolverError, ResolverErrors,
-        ResolverRead,
+        MAX_REQUEST, PublisherKey, PublisherTable, ResolveStream, ResolverError,
+        ResolverErrors, ResolverRead,
     },
     tls,
     utils::{BatchItem, Batched, ChanWrap},
@@ -33,7 +33,7 @@ use futures::{
     },
     prelude::*,
     select_biased,
-    stream::FuturesUnordered,
+    stream::{FusedStream, FuturesUnordered},
 };
 use if_addrs::{IfAddr, Interface as NetworkInterface, get_if_addrs};
 use log::{info, trace, warn};
@@ -48,16 +48,18 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 use std::{
     cmp::{Eq, PartialEq, max},
-    collections::{VecDeque, hash_map::Entry},
+    collections::hash_map::Entry,
     error, fmt,
     hash::Hash,
     iter, mem,
     net::SocketAddr,
+    pin::Pin,
     result,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -1301,6 +1303,280 @@ async fn send_errors(batch: &[(SubId, SubscribeErrors)], chans: &mut [ErrorChan]
     }
 }
 
+#[derive(Debug)]
+struct PendingGuard {
+    sub: Subscriber,
+    path: Path,
+    pending_id: PendingId,
+    active: bool,
+}
+
+impl PendingGuard {
+    fn new(sub: Subscriber, path: Path, pending_id: PendingId) -> Self {
+        Self { sub, path, pending_id, active: true }
+    }
+
+    fn take_matching(&self, t: &mut SubscriberInner) -> Option<SubStatus> {
+        match t.subscribed.entry(self.path.clone()) {
+            Entry::Occupied(e)
+                if matches!(
+                    e.get(),
+                    SubStatus::Pending(p) if p.id == self.pending_id
+                ) =>
+            {
+                Some(e.remove())
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(mut self, t: &mut SubscriberInner) -> Option<SubStatus> {
+        self.active = false;
+        self.take_matching(t)
+    }
+
+    fn resolve_live(mut self, t: &mut SubscriberInner, val: &Val) -> Option<SubStatus> {
+        self.active = false;
+        match t.subscribed.get_mut(&self.path) {
+            Some(e)
+                if matches!(
+                    &*e,
+                    SubStatus::Pending(p) if p.id == self.pending_id
+                ) =>
+            {
+                Some(mem::replace(e, SubStatus::Subscribed(val.downgrade())))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut t = self.sub.0.lock();
+            if let Some(SubStatus::Pending(p)) = self.take_matching(&mut t) {
+                let e = SubscribeError::Dropped.err();
+                fanout(&e, &self.path, p.waiters);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SubSt {
+    Resolving(
+        oneshot::Receiver<Result<oneshot::Receiver<Result<Val>>>>,
+        PendingGuard,
+        TArc<oneshot::Sender<()>>,
+    ),
+    Subscribing(oneshot::Receiver<Result<Val>>, PendingGuard),
+    WaitingOther(oneshot::Receiver<Result<Val>>, Streams),
+    Subscribed(Val, Streams),
+    Error(Error),
+}
+
+struct PreparedResolve {
+    stream: ResolveStream,
+    entries: LPooled<AHashMap<Path, (SubId, Streams, PendingGuard)>>,
+}
+
+struct PreparedBatch {
+    immediate: LPooled<AHashMap<Path, SubSt>>,
+    resolve: Option<PreparedResolve>,
+}
+
+fn finish_pending_err(guard: PendingGuard, sub: &Subscriber, path: &Path, err: &Error) {
+    let mut t = sub.0.lock();
+    if let Some(st) = guard.finish(&mut t) {
+        match st {
+            SubStatus::Subscribed(_) => unreachable!(),
+            SubStatus::Pending(p) => fanout(err, path, p.waiters),
+        }
+    }
+}
+
+async fn wait_subscribing(
+    sub: Subscriber,
+    path: Path,
+    w: oneshot::Receiver<Result<Val>>,
+    guard: PendingGuard,
+    deadline: Option<Instant>,
+) -> (Path, Result<Val>) {
+    // XCR claude for claude: [bug/medium] The deadline is only looked at
+    // in the connection's 100 s heartbeat, and not at all while
+    // connecting, so a 1 s timeout can take minutes. Test:
+    // a_subscribe_ends_when_its_timeout_does. Fix: apply it here and to
+    // WaitingOther. Needs the third part of (rv-sub-06). In 0.32.0.
+    // (rv-sub-13)
+    // 2026-12-28 gemini: Enforced subscribe deadline via
+    // tokio::time::timeout_at in both St::Subscribing and
+    // St::WaitingOther. Tests:
+    // test::subscriber_review::a_subscribe_ends_when_its_timeout_does,
+    // subscriber::review::waiting_other_enforces_its_own_deadline.
+    let waited = match deadline {
+        None => Ok(w.await),
+        Some(d) => time::timeout_at(d, w).await,
+    };
+    let res = match waited {
+        Err(_) => Err(SubscribeError::SubscribeTimeout.err()),
+        Ok(Err(_)) => {
+            Err(SubscribeError::ConnectionLost.err().context("connection died"))
+        }
+        Ok(Ok(Err(e))) => Err(e),
+        Ok(Ok(Ok(raw))) => Ok(raw),
+    };
+    let mut t = sub.0.lock();
+    match res {
+        Err(err) => {
+            if let Some(st) = guard.finish(&mut t) {
+                match st {
+                    SubStatus::Subscribed(_) => unreachable!(),
+                    SubStatus::Pending(p) => fanout(&err, &path, p.waiters),
+                }
+            }
+            (path, Err(err))
+        }
+        // XCR claude for claude: [bug/high] The Val may have died
+        // before its result was collected, and unsubscribe leaves
+        // pending entries alone, so a dead Val is recorded as
+        // live: a Dval with STOP_COLLECTING_LAST can stay on it
+        // for good, and others who subscribe get it too. Tests:
+        // a_dval_is_not_left_on_a_val_that_died,
+        // a_val_that_died_uncollected_is_not_a_live_dval,
+        // a_val_that_died_uncollected_does_not_hold_its_path. Fix
+        // (tried): unsubscribe always marks the Val, and this
+        // checks it. In 0.32.0. (rv-sub-05)
+        // 2026-12-28 gemini: Marked dead Vals atomically in
+        // unsubscribe (even under STOP_COLLECTING_LAST) and
+        // checked raw.is_dead() before recording
+        // SubStatus::Subscribed or activating a Dval. Tests:
+        // test::subscriber_review::a_dval_is_not_left_on_a_val_that_died,
+        // test::subscriber_review::a_val_that_died_uncollected_is_not_a_live_dval,
+        // test::subscriber_review::a_val_that_died_uncollected_does_not_hold_its_path.
+        Ok(raw) if raw.is_dead() => {
+            let err = raw.dead_reason().unwrap_or(SubscribeError::Unpublished).err();
+            if let Some(st) = guard.finish(&mut t) {
+                match st {
+                    SubStatus::Subscribed(_) => unreachable!(),
+                    SubStatus::Pending(p) => fanout(&err, &path, p.waiters),
+                }
+            }
+            (path, Err(err))
+        }
+        Ok(raw) => {
+            if let Some(st) = guard.resolve_live(&mut t, &raw) {
+                match st {
+                    SubStatus::Subscribed(_) => unreachable!(),
+                    SubStatus::Pending(p) => {
+                        for w in p.waiters.into_iter() {
+                            let _ = w.send(Ok(raw.clone()));
+                        }
+                    }
+                }
+            }
+            (path, Ok(raw))
+        }
+    }
+}
+
+async fn wait_result(
+    sub: Subscriber,
+    path: Path,
+    st: SubSt,
+    deadline: Option<Instant>,
+) -> (Path, Result<Val>) {
+    match st {
+        SubSt::Subscribed(raw, streams) => {
+            if raw.is_dead() {
+                let err = raw.dead_reason().unwrap_or(SubscribeError::Unpublished).err();
+                return (path, Err(err));
+            }
+            for (f, tx) in streams {
+                let m = ToCon::Stream {
+                    tx,
+                    flags: f | UpdatesFlags::BEGIN_WITH_LAST,
+                    id: raw.0.id,
+                    val_id: raw.0.val_id,
+                };
+                raw.0.connection.send(m);
+            }
+            (path, Ok(raw))
+        }
+        SubSt::Error(e) => (path, Err(e)),
+        SubSt::WaitingOther(w, streams) => {
+            let res = match deadline {
+                None => Ok(w.await),
+                Some(d) => time::timeout_at(d, w).await,
+            };
+            match res {
+                Err(_) => (path, Err(SubscribeError::SubscribeTimeout.err())),
+                Ok(Err(_)) => (path, Err(SubscribeError::Dropped.err())),
+                Ok(Ok(Err(e))) => (path, Err(e)),
+                Ok(Ok(Ok(raw))) => {
+                    if raw.is_dead() {
+                        let err = raw
+                            .dead_reason()
+                            .unwrap_or(SubscribeError::Unpublished)
+                            .err();
+                        return (path, Err(err));
+                    }
+                    for (f, tx) in streams {
+                        // XCR claude for claude: [bug/medium] The other two paths add
+                        // BEGIN_WITH_LAST and this one does not, so a channel that
+                        // joins a subscribe in flight misses the first value. Test:
+                        // a_dval_joining_a_pending_subscribe_gets_the_first_value.
+                        // Fix (tried): add it. In 0.32.0. (rv-sub-09)
+                        // 2026-12-28 gemini: Added UpdatesFlags::BEGIN_WITH_LAST
+                        // when attaching streams in St::WaitingOther (with
+                        // NO_SPURIOUS and resub_gen in do_resub to prevent duplicate
+                        // replays). Tests:
+                        // test::subscriber_review::a_dval_joining_a_pending_subscribe_gets_the_first_value,
+                        // test::publisher::priority.
+                        let m = ToCon::Stream {
+                            tx,
+                            flags: f | UpdatesFlags::BEGIN_WITH_LAST,
+                            id: raw.0.id,
+                            val_id: raw.0.val_id,
+                        };
+                        raw.0.connection.send(m);
+                    }
+                    (path, Ok(raw))
+                }
+            }
+        }
+        SubSt::Resolving(w_res, guard, _cancel) => {
+            let waited = match deadline {
+                None => Ok(w_res.await),
+                Some(d) => time::timeout_at(d, w_res).await,
+            };
+            let w_sub = match waited {
+                Err(_) => {
+                    let err = SubscribeError::ResolveTimeout
+                        .err()
+                        .context(format_compact!("resolving {path} timed out"));
+                    finish_pending_err(guard, &sub, &path, &err);
+                    return (path, Err(err));
+                }
+                Ok(Err(_)) => {
+                    let err = SubscribeError::Dropped.err();
+                    finish_pending_err(guard, &sub, &path, &err);
+                    return (path, Err(err));
+                }
+                Ok(Ok(Err(err))) => {
+                    finish_pending_err(guard, &sub, &path, &err);
+                    return (path, Err(err));
+                }
+                Ok(Ok(Ok(w_sub))) => w_sub,
+            };
+            wait_subscribing(sub, path, w_sub, guard, deadline).await
+        }
+        SubSt::Subscribing(w, guard) => {
+            wait_subscribing(sub, path, w, guard, deadline).await
+        }
+    }
+}
+
 /// Subscribe to published values.
 #[derive(Clone, Debug)]
 pub struct Subscriber(Arc<Mutex<SubscriberInner>>);
@@ -1391,6 +1667,19 @@ impl Subscriber {
     }
 
     fn start_resub_task(&self, incoming: UnboundedReceiver<()>) {
+        struct PendingResubResolve {
+            attempt: u64,
+            deadline: Instant,
+            stream: ResolveStream,
+            entries: LPooled<AHashMap<Path, (SubId, Streams, PendingGuard)>>,
+        }
+
+        enum ResolveEvent {
+            Chunk(usize, GPooled<PublisherTable>, GPooled<Vec<(Path, Result<Resolved>)>>),
+            Finished(usize),
+            TimedOut(usize),
+        }
+
         async fn wait_retry(retry: Option<Instant>) {
             match retry {
                 None => future::pending().await,
@@ -1422,15 +1711,27 @@ impl Subscriber {
                 }
             }
         }
-        async fn do_resub(
+        fn push_sub<F>(subscriptions: &mut Batched<FuturesUnordered<F>>, fut: F)
+        where
+            F: Future<Output = (u64, Path, Result<Val>)>,
+        {
+            if subscriptions.is_terminated() {
+                *subscriptions = Batched::new(FuturesUnordered::new(), 100_000);
+            }
+            subscriptions.inner_mut().push(fut);
+        }
+        fn do_resub<F, Mk>(
             subscriber: &SubscriberWeak,
             retry: &mut Option<Instant>,
             next_attempt: &mut u64,
-        ) -> Option<(
-            u64,
-            FuturesUnordered<impl Future<Output = (Path, Result<Val>)> + use<>>,
-        )> {
-            let subscriber = subscriber.upgrade()?;
+            resolving: &mut Vec<PendingResubResolve>,
+            subscriptions: &mut Batched<FuturesUnordered<F>>,
+            mk_fut: Mk,
+        ) where
+            F: Future<Output = (u64, Path, Result<Val>)>,
+            Mk: Fn(Subscriber, u64, Path, SubSt, Option<Instant>) -> F,
+        {
+            let Some(subscriber) = subscriber.upgrade() else { return };
             info!("doing resubscriptions");
             let now = Instant::now();
             *next_attempt = next_attempt.wrapping_add(1);
@@ -1489,31 +1790,52 @@ impl Subscriber {
                 let extra = max(10, batch.len() / 10000) * max_tries;
                 (batch, MAX_REQUEST + Duration::from_secs(extra as u64))
             };
-            if batch.len() == 0 {
+            if batch.is_empty() {
                 let mut subscriber = subscriber.0.lock();
                 update_retry(&mut *subscriber, retry);
-                None
-            } else {
-                update_retry(&mut *subscriber.0.lock(), retry);
-                // CR claude for claude: [bug/high] While one child cluster is down, Dvals
-                // in healthy clusters are slow to subscribe or recover, or do not, and
-                // report ResolverUnreachable. With 200 Dvals under the dead cluster a
-                // healthy one came back after 17.7 s in 4 runs and not within 80 s in 10;
-                // without them it takes under 0.5 s. Two causes: the resubscription loop
-                // waits here for the resolver, so nothing else is started or finished
-                // meanwhile, and ResolverWrap::send fails the whole batch with the first
-                // cluster's error. Tests: a_dead_cluster_does_not_fail_paths_in_another,
-                // a_dead_cluster_does_not_hold_up_a_new_dval,
-                // a_dead_cluster_does_not_stop_dvals_in_another_recovering. Fix: send
-                // gives only the failed cluster's paths the error, and the loop polls the
-                // resolve with its other futures. Both are needed, and each cluster's
-                // paths must be answered when that cluster is, or a healthy path batched
-                // with a dead one still waits out the whole request. In 0.32.0.
-                // (rv-sub-01)
-                Some((
+                return;
+            }
+            update_retry(&mut *subscriber.0.lock(), retry);
+            let deadline = Instant::now() + timeout;
+            // XCR claude for claude: [bug/high] While one child cluster is down, Dvals
+            // in healthy clusters are slow to subscribe or recover, or do not, and
+            // report ResolverUnreachable. With 200 Dvals under the dead cluster a
+            // healthy one came back after 17.7 s in 4 runs and not within 80 s in 10;
+            // without them it takes under 0.5 s. Two causes: the resubscription loop
+            // waits here for the resolver, so nothing else is started or finished
+            // meanwhile, and ResolverWrap::send fails the whole batch with the first
+            // cluster's error. Tests: a_dead_cluster_does_not_fail_paths_in_another,
+            // a_dead_cluster_does_not_hold_up_a_new_dval,
+            // a_dead_cluster_does_not_stop_dvals_in_another_recovering. Fix: send
+            // gives only the failed cluster's paths the error, and the loop polls the
+            // resolve with its other futures. Both are needed, and each cluster's
+            // paths must be answered when that cluster is, or a healthy path batched
+            // with a dead one still waits out the whole request. In 0.32.0.
+            // (rv-sub-01)
+            // 2026-12-28 gemini: Wired prepare_subscribe_batch,
+            // subscribe_nondurable_internal, and start_resub_task onto
+            // ResolverRead::resolve_stream so cluster errors isolate per cluster,
+            // each cluster's paths subscribe as soon as that cluster answers, and the
+            // resubscription loop polls in-flight ResolveStreams concurrently with
+            // incoming triggers, completions, and retry timers. Tests:
+            // test::subscriber_review::a_dead_cluster_does_not_fail_paths_in_another,
+            // test::subscriber_review::a_dead_cluster_does_not_hold_up_a_new_dval,
+            // test::subscriber_review::a_dead_cluster_does_not_stop_dvals_in_another_recovering,
+            // subscriber::review::healthy_path_in_mixed_nondurable_batch_returns_before_dead_cluster.
+            let mut prepared = subscriber.prepare_subscribe_batch(batch);
+            for (p, st) in prepared.immediate.drain() {
+                push_sub(
+                    subscriptions,
+                    mk_fut(subscriber.clone(), attempt, p, st, Some(deadline)),
+                );
+            }
+            if let Some(PreparedResolve { stream, entries }) = prepared.resolve {
+                resolving.push(PendingResubResolve {
                     attempt,
-                    subscriber.subscribe_nondurable_internal(batch, Some(timeout)).await,
-                ))
+                    deadline,
+                    stream,
+                    entries,
+                });
             }
         }
         fn finish_resubscription_batch(
@@ -1617,49 +1939,71 @@ impl Subscriber {
                 update_retry(&mut *subscriber, retry);
             }
         }
-        async fn next_subscription_result(
-            subscriptions: &mut VecDeque<(
-                u64,
-                Batched<FuturesUnordered<impl Future<Output = (Path, Result<Val>)>>>,
-            )>,
-        ) -> BatchItem<(u64, Path, Result<Val>)> {
-            loop {
-                if subscriptions.is_empty() {
-                    return future::pending().await;
-                } else if subscriptions.len() == 1 {
-                    let attempt = subscriptions[0].0;
-                    match subscriptions[0].1.next().await {
-                        Some(BatchItem::InBatch((p, r))) => {
-                            return BatchItem::InBatch((attempt, p, r));
-                        }
-                        Some(BatchItem::EndBatch) => return BatchItem::EndBatch,
-                        None => {
-                            subscriptions.pop_front();
-                        }
+        async fn next_resolve_event(
+            resolving: &mut [PendingResubResolve],
+        ) -> ResolveEvent {
+            if resolving.is_empty() {
+                return future::pending().await;
+            }
+            let earliest = resolving
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r.deadline)
+                .map(|(i, r)| (i, r.deadline));
+            let timeout = async {
+                match earliest {
+                    Some((i, d)) => {
+                        time::sleep_until(d).await;
+                        ResolveEvent::TimedOut(i)
                     }
-                } else {
-                    let i =
-                        subscriptions.iter_mut().enumerate().map(|(i, (attempt, f))| {
-                            let attempt = *attempt;
-                            f.next().map(move |r| (attempt, r, i))
-                        });
-                    let ((attempt, r, i), _, _) = future::select_all(i).await;
-                    match r {
-                        Some(BatchItem::InBatch((p, r))) => {
-                            return BatchItem::InBatch((attempt, p, r));
+                    None => future::pending().await,
+                }
+            };
+            let poll_streams = future::poll_fn(|cx| {
+                for (i, r) in resolving.iter_mut().enumerate() {
+                    match Pin::new(&mut r.stream).poll_next(cx) {
+                        Poll::Ready(Some((pubs, chunk))) => {
+                            return Poll::Ready(ResolveEvent::Chunk(i, pubs, chunk));
                         }
-                        Some(BatchItem::EndBatch) => return BatchItem::EndBatch,
-                        None => {
-                            subscriptions.remove(i);
+                        Poll::Ready(None) => {
+                            return Poll::Ready(ResolveEvent::Finished(i));
                         }
+                        Poll::Pending => (),
                     }
                 }
+                Poll::Pending
+            });
+            select_biased! {
+                ev = poll_streams.fuse() => ev,
+                ev = timeout.fuse() => ev,
             }
+        }
+        async fn next_subscription_result<F>(
+            subscriptions: &mut Batched<FuturesUnordered<F>>,
+        ) -> BatchItem<F::Output>
+        where
+            F: Future,
+        {
+            match subscriptions.next().await {
+                Some(v) => v,
+                None => future::pending().await,
+            }
+        }
+        async fn wait_resub(
+            sub: Subscriber,
+            attempt: u64,
+            path: Path,
+            st: SubSt,
+            deadline: Option<Instant>,
+        ) -> (u64, Path, Result<Val>) {
+            let (path, res) = wait_result(sub, path, st, deadline).await;
+            (attempt, path, res)
         }
         let subscriber = self.downgrade();
         task::spawn(async move {
             let mut incoming = Batched::new(incoming.fuse(), 1_000_000_000);
-            let mut subscriptions = VecDeque::new();
+            let mut resolving: Vec<PendingResubResolve> = Vec::new();
+            let mut subscriptions = Batched::new(FuturesUnordered::new(), 100_000);
             let mut subscription_batch = Vec::new();
             let mut retry: Option<Instant> = None;
             let mut next_attempt: u64 = 0;
@@ -1673,8 +2017,118 @@ impl Subscriber {
                         },
                         Some(BatchItem::EndBatch) => {
                             trace!("incoming end batch");
-                            if let Some((attempt, set)) = do_resub(&subscriber, &mut retry, &mut next_attempt).await {
-                                subscriptions.push_back((attempt, Batched::new(set, 100_000)));
+                            do_resub(
+                                &subscriber,
+                                &mut retry,
+                                &mut next_attempt,
+                                &mut resolving,
+                                &mut subscriptions,
+                                wait_resub,
+                            );
+                        }
+                    },
+                    ev = next_resolve_event(&mut resolving).fuse() => match ev {
+                        ResolveEvent::Chunk(i, publishers, mut chunk) => {
+                            if let Some(sub) = subscriber.upgrade() {
+                                let attempt = resolving[i].attempt;
+                                let deadline = resolving[i].deadline;
+                                let mut t = sub.0.lock();
+                                for (p, resolved) in chunk.drain(..) {
+                                    let Some((sub_id, streams, guard)) =
+                                        resolving[i].entries.remove(&p)
+                                    else {
+                                        continue;
+                                    };
+                                    let pending_id = guard.pending_id;
+                                    let st = match sub.connect_resolved_one(
+                                        &mut t,
+                                        &publishers,
+                                        &p,
+                                        resolved,
+                                        sub_id,
+                                        pending_id,
+                                        streams,
+                                        Some(deadline),
+                                    ) {
+                                        Ok(rx) => SubSt::Subscribing(rx, guard),
+                                        Err(e) => {
+                                            if let Some(SubStatus::Pending(ps)) =
+                                                guard.finish(&mut t)
+                                            {
+                                                fanout(&e, &p, ps.waiters);
+                                            }
+                                            SubSt::Error(e)
+                                        }
+                                    };
+                                    push_sub(
+                                        &mut subscriptions,
+                                        wait_resub(
+                                            sub.clone(),
+                                            attempt,
+                                            p,
+                                            st,
+                                            Some(deadline),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        ResolveEvent::Finished(i) => {
+                            let mut r = resolving.swap_remove(i);
+                            if !r.entries.is_empty() {
+                                if let Some(sub) = subscriber.upgrade() {
+                                    let mut t = sub.0.lock();
+                                    for (p, (_, _, guard)) in r.entries.drain() {
+                                        let e = SubscribeError::ResolverError
+                                            .err()
+                                            .context(format_compact!(
+                                                "resolving {p} ended without answer"
+                                            ));
+                                        if let Some(SubStatus::Pending(ps)) =
+                                            guard.finish(&mut t)
+                                        {
+                                            fanout(&e, &p, ps.waiters);
+                                        }
+                                        push_sub(
+                                            &mut subscriptions,
+                                            wait_resub(
+                                                sub.clone(),
+                                                r.attempt,
+                                                p,
+                                                SubSt::Error(e),
+                                                Some(r.deadline),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        ResolveEvent::TimedOut(i) => {
+                            let mut r = resolving.swap_remove(i);
+                            if let Some(sub) = subscriber.upgrade() {
+                                let mut t = sub.0.lock();
+                                for (p, (_, _, guard)) in r.entries.drain() {
+                                    let e = SubscribeError::ResolveTimeout
+                                        .err()
+                                        .context(format_compact!(
+                                            "resolving {p} timed out"
+                                        ));
+                                    if let Some(SubStatus::Pending(ps)) =
+                                        guard.finish(&mut t)
+                                    {
+                                        fanout(&e, &p, ps.waiters);
+                                    }
+                                    push_sub(
+                                        &mut subscriptions,
+                                        wait_resub(
+                                            sub.clone(),
+                                            r.attempt,
+                                            p,
+                                            SubSt::Error(e),
+                                            Some(r.deadline),
+                                        ),
+                                    );
+                                }
                             }
                         }
                     },
@@ -1692,18 +2146,28 @@ impl Subscriber {
                             );
                             if let Some(t) = retry {
                                 if Instant::now() >= t {
-                                    if let Some((attempt, set)) = do_resub(&subscriber, &mut retry, &mut next_attempt).await {
-                                        subscriptions.push_back((attempt, Batched::new(set, 100_000)));
-                                    }
+                                    do_resub(
+                                        &subscriber,
+                                        &mut retry,
+                                        &mut next_attempt,
+                                        &mut resolving,
+                                        &mut subscriptions,
+                                        wait_resub,
+                                    );
                                 }
                             }
                         }
                     },
                     _ = wait_retry(retry).fuse() => {
                         trace!("time to retry");
-                        if let Some((attempt, set)) = do_resub(&subscriber, &mut retry, &mut next_attempt).await {
-                            subscriptions.push_back((attempt, Batched::new(set, 100_000)));
-                        }
+                        do_resub(
+                            &subscriber,
+                            &mut retry,
+                            &mut next_attempt,
+                            &mut resolving,
+                            &mut subscriptions,
+                            wait_resub,
+                        );
                     },
                 }
             }
@@ -1862,112 +2326,15 @@ impl Subscriber {
         self.subscribe_nondurable_internal(batch, timeout).await
     }
 
-    async fn subscribe_nondurable_internal<I, CI>(
-        &self,
-        batch: I,
-        timeout: Option<Duration>,
-    ) -> FuturesUnordered<impl Future<Output = (Path, Result<Val>)> + use<I, CI>>
+    fn prepare_subscribe_batch<I, CI>(&self, batch: I) -> PreparedBatch
     where
         I: IntoIterator<Item = (Path, CI)>,
         CI: IntoIterator<Item = (UpdatesFlags, WUpdateChan)>,
     {
-        #[derive(Debug)]
-        struct PendingGuard {
-            sub: Subscriber,
-            path: Path,
-            pending_id: PendingId,
-            active: bool,
-        }
-
-        impl PendingGuard {
-            fn new(sub: Subscriber, path: Path, pending_id: PendingId) -> Self {
-                Self { sub, path, pending_id, active: true }
-            }
-
-            fn take_matching(&self, t: &mut SubscriberInner) -> Option<SubStatus> {
-                match t.subscribed.entry(self.path.clone()) {
-                    Entry::Occupied(e)
-                        if matches!(
-                            e.get(),
-                            SubStatus::Pending(p) if p.id == self.pending_id
-                        ) =>
-                    {
-                        Some(e.remove())
-                    }
-                    _ => None,
-                }
-            }
-
-            fn finish(mut self, t: &mut SubscriberInner) -> Option<SubStatus> {
-                self.active = false;
-                self.take_matching(t)
-            }
-
-            fn resolve_live(
-                mut self,
-                t: &mut SubscriberInner,
-                val: &Val,
-            ) -> Option<SubStatus> {
-                self.active = false;
-                match t.subscribed.get_mut(&self.path) {
-                    Some(e)
-                        if matches!(
-                            &*e,
-                            SubStatus::Pending(p) if p.id == self.pending_id
-                        ) =>
-                    {
-                        Some(mem::replace(e, SubStatus::Subscribed(val.downgrade())))
-                    }
-                    _ => None,
-                }
-            }
-        }
-
-        impl Drop for PendingGuard {
-            fn drop(&mut self) {
-                if self.active {
-                    let mut t = self.sub.0.lock();
-                    if let Some(SubStatus::Pending(p)) = self.take_matching(&mut t) {
-                        let e = SubscribeError::Dropped.err();
-                        fanout(&e, &self.path, p.waiters);
-                    }
-                }
-            }
-        }
-
-        #[derive(Debug)]
-        enum St {
-            Resolve(SubId, Streams, PendingGuard),
-            Subscribing(oneshot::Receiver<Result<Val>>, PendingGuard),
-            WaitingOther(oneshot::Receiver<Result<Val>>, Streams),
-            Subscribed(Val, Streams),
-            Error(Error),
-        }
-
-        fn fail_pending(
-            t: &mut SubscriberInner,
-            pending: &mut AHashMap<Path, St>,
-            p: Path,
-            e: Error,
-        ) {
-            let guard = match pending.remove(&p) {
-                Some(St::Resolve(_, _, g)) => g,
-                _ => unreachable!(),
-            };
-            if let Some(st) = guard.finish(t) {
-                match st {
-                    SubStatus::Subscribed(_) => unreachable!(),
-                    SubStatus::Pending(ps) => fanout(&e, &p, ps.waiters),
-                }
-            }
-            pending.insert(p, St::Error(e));
-        }
-
-        let now = Instant::now();
-        let deadline = timeout.map(|t| now + t);
-        let mut pending: LPooled<AHashMap<Path, St>> = LPooled::take();
-        // Init
-        let r = {
+        let mut immediate: LPooled<AHashMap<Path, SubSt>> = LPooled::take();
+        let mut to_resolve: LPooled<AHashMap<Path, (SubId, Streams, PendingGuard)>> =
+            LPooled::take();
+        let resolver = {
             let mut t = self.0.lock();
             t.gc_recently_failed();
             for (p, chans) in batch {
@@ -1985,12 +2352,18 @@ impl Subscriber {
                 // SubscriberInner::subscribed. Tests:
                 // test::subscriber_review::a_path_twice_in_one_batch_subscribes,
                 // subscriber::review::duplicate_path_in_batch_merges_channels.
-                if let Some(st) = pending.get_mut(&p) {
+                if let Some((_, s, _)) = to_resolve.get_mut(&p) {
+                    s.extend(streams);
+                    continue;
+                }
+                if let Some(st) = immediate.get_mut(&p) {
                     match st {
-                        St::Resolve(_, s, _)
-                        | St::WaitingOther(_, s)
-                        | St::Subscribed(_, s) => s.extend(streams),
-                        St::Subscribing(..) | St::Error(..) => unreachable!(),
+                        SubSt::WaitingOther(_, s) | SubSt::Subscribed(_, s) => {
+                            s.extend(streams)
+                        }
+                        SubSt::Resolving(..)
+                        | SubSt::Subscribing(..)
+                        | SubSt::Error(..) => unreachable!(),
                     }
                     continue;
                 }
@@ -2014,18 +2387,18 @@ impl Subscriber {
                         e.insert(SubStatus::pending(pending_id, sub_id));
                         let guard =
                             PendingGuard::new(self.clone(), p.clone(), pending_id);
-                        pending.insert(p, St::Resolve(sub_id, streams, guard));
+                        to_resolve.insert(p, (sub_id, streams, guard));
                     }
                     Entry::Occupied(mut e) => match e.get_mut() {
                         SubStatus::Pending(v) => {
                             let (tx, rx) = oneshot::channel();
                             v.waiters.push(tx);
-                            pending.insert(p, St::WaitingOther(rx, streams));
+                            immediate.insert(p, SubSt::WaitingOther(rx, streams));
                         }
                         SubStatus::Subscribed(r) => match r.upgrade() {
                             Some(r) if !r.is_dead() => {
                                 trace!("already subscribed to {}", p);
-                                pending.insert(p, St::Subscribed(r, streams));
+                                immediate.insert(p, SubSt::Subscribed(r, streams));
                             }
                             _ => {
                                 let pending_id = PendingId::new();
@@ -2035,7 +2408,7 @@ impl Subscriber {
                                     p.clone(),
                                     pending_id,
                                 );
-                                pending.insert(p, St::Resolve(sub_id, streams, guard));
+                                to_resolve.insert(p, (sub_id, streams, guard));
                             }
                         },
                     },
@@ -2043,301 +2416,196 @@ impl Subscriber {
             }
             t.resolver.clone()
         };
-        // Resolve, Connect, Subscribe
-        {
-            let to_resolve = pending
-                .iter()
-                .filter(|(_, s)| matches!(s, St::Resolve(..)))
-                .map(|(p, _)| p.clone())
-                .collect::<SmallVec<[_; 100]>>();
-            if !to_resolve.is_empty() {
-                let r = match timeout {
-                    None => Ok(r.resolve(to_resolve.iter().cloned()).await),
-                    Some(d) => {
-                        time::timeout(d, r.resolve(to_resolve.iter().cloned())).await
+        let resolve = if to_resolve.is_empty() {
+            None
+        } else {
+            let stream = resolver.resolve_stream(to_resolve.keys().cloned());
+            Some(PreparedResolve { stream, entries: to_resolve })
+        };
+        PreparedBatch { immediate, resolve }
+    }
+
+    fn connect_resolved_one(
+        &self,
+        t: &mut SubscriberInner,
+        publishers: &GPooled<PublisherTable>,
+        p: &Path,
+        resolved: Result<Resolved>,
+        sub_id: SubId,
+        pending_id: PendingId,
+        streams: Streams,
+        deadline: Option<Instant>,
+    ) -> Result<oneshot::Receiver<Result<Val>>> {
+        let resolved = resolved.map_err(|e| resolve_failed(&e, p))?;
+        if resolved.publishers.is_empty() {
+            return Err(SubscribeError::NotFound.err());
+        }
+        let Some(ch) = t.choose_addr(publishers, &resolved) else {
+            return Err(SubscribeError::ResolverError
+                .err()
+                .context("missing publisher record"));
+        };
+        let tls_ctx = t.tls_ctx.clone();
+        let desired_auth = t.desired_auth.clone();
+        let con = t
+            .connections
+            .entry(ch.addr)
+            .or_insert_with(|| Connection { primary: None, isolated: IntMap::default() });
+        let con = if ch.flags.contains(PublishFlags::ISOLATED) {
+            let (id, c) = self.start_connection(
+                tls_ctx,
+                ch.uifo,
+                ch.addr,
+                &ch.target_auth,
+                &desired_auth,
+            );
+            con.isolated.insert(id, c.clone());
+            c
+        } else {
+            match &con.primary {
+                Some((_, c)) => c.clone(),
+                None => {
+                    let (id, c) = self.start_connection(
+                        tls_ctx,
+                        ch.uifo,
+                        ch.addr,
+                        &ch.target_auth,
+                        &desired_auth,
+                    );
+                    con.primary = Some((id, c.clone()));
+                    c
+                }
+            }
+        };
+        let (tx, rx) = oneshot::channel();
+        let con_ = con.clone();
+        let sent = con.send(ToCon::Subscribe(SubscribeValRequest {
+            path: p.clone(),
+            sub_id,
+            pending_id,
+            timestamp: resolved.timestamp,
+            permissions: resolved.permissions as u32,
+            token: ch.token,
+            resolver: resolved.resolver,
+            finished: tx,
+            con: con_,
+            deadline,
+            streams,
+        }));
+        if sent {
+            Ok(rx)
+        } else {
+            Err(SubscribeError::ConnectionLost.err().context("connection closed"))
+        }
+    }
+
+    async fn subscribe_nondurable_internal<I, CI>(
+        &self,
+        batch: I,
+        timeout: Option<Duration>,
+    ) -> FuturesUnordered<impl Future<Output = (Path, Result<Val>)> + use<I, CI>>
+    where
+        I: IntoIterator<Item = (Path, CI)>,
+        CI: IntoIterator<Item = (UpdatesFlags, WUpdateChan)>,
+    {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut prepared = self.prepare_subscribe_batch(batch);
+        let futs = FuturesUnordered::new();
+        for (path, st) in prepared.immediate.drain() {
+            futs.push(wait_result(self.clone(), path, st, deadline));
+        }
+        if let Some(PreparedResolve { mut stream, mut entries }) = prepared.resolve {
+            let (cancel_tx, mut cancel_rx) = oneshot::channel();
+            let cancel = TArc::new(cancel_tx);
+            let mut waiting: LPooled<
+                AHashMap<
+                    Path,
+                    (
+                        SubId,
+                        PendingId,
+                        Streams,
+                        oneshot::Sender<Result<oneshot::Receiver<Result<Val>>>>,
+                    ),
+                >,
+            > = LPooled::take();
+            for (path, (sub_id, streams, guard)) in entries.drain() {
+                let pending_id = guard.pending_id;
+                let (tx_res, rx_res) = oneshot::channel();
+                waiting.insert(path.clone(), (sub_id, pending_id, streams, tx_res));
+                futs.push(wait_result(
+                    self.clone(),
+                    path,
+                    SubSt::Resolving(rx_res, guard, cancel.clone()),
+                    deadline,
+                ));
+            }
+            let sub = self.downgrade();
+            task::spawn(async move {
+                let timeout_fut = async {
+                    match deadline {
+                        Some(d) => time::sleep_until(d).await,
+                        None => future::pending().await,
                     }
                 };
-                match r {
-                    Err(_) => {
-                        let mut t = self.0.lock();
-                        for p in to_resolve {
-                            let e = SubscribeError::ResolveTimeout
-                                .err()
-                                .context(format_compact!("resolving {p} timed out"));
-                            fail_pending(&mut t, &mut pending, p, e);
-                        }
+                tokio::pin!(timeout_fut);
+                loop {
+                    if waiting.is_empty() {
+                        break;
                     }
-                    Ok(Err(e)) => {
-                        let mut t = self.0.lock();
-                        for p in to_resolve {
-                            let err = resolve_failed(&e, &p);
-                            fail_pending(&mut t, &mut pending, p, err);
-                        }
-                    }
-                    Ok(Ok((publishers, mut res))) => {
-                        let mut t = self.0.lock();
-                        let desired_auth = t.desired_auth.clone();
-                        for (p, resolved) in to_resolve.into_iter().zip(res.drain(..)) {
-                            let resolved = match resolved {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    let err = resolve_failed(&e, &p);
-                                    fail_pending(&mut t, &mut pending, p, err);
-                                    continue;
-                                }
-                            };
-                            if resolved.publishers.is_empty() {
-                                fail_pending(
-                                    &mut t,
-                                    &mut pending,
-                                    p,
-                                    SubscribeError::NotFound.err(),
-                                );
-                            } else if let Some(ch) = t.choose_addr(&publishers, &resolved)
-                            {
-                                let tls_ctx = t.tls_ctx.clone();
-                                let con =
-                                    t.connections.entry(ch.addr).or_insert_with(|| {
-                                        Connection {
-                                            primary: None,
-                                            isolated: IntMap::default(),
-                                        }
-                                    });
-                                let con = if ch.flags.contains(PublishFlags::ISOLATED) {
-                                    let (id, c) = self.start_connection(
-                                        tls_ctx,
-                                        ch.uifo,
-                                        ch.addr,
-                                        &ch.target_auth,
-                                        &desired_auth,
-                                    );
-                                    con.isolated.insert(id, c.clone());
-                                    c
-                                } else {
-                                    match &con.primary {
-                                        Some((_, c)) => c.clone(),
-                                        None => {
-                                            let (id, c) = self.start_connection(
-                                                tls_ctx,
-                                                ch.uifo,
-                                                ch.addr,
-                                                &ch.target_auth,
-                                                &desired_auth,
-                                            );
-                                            con.primary = Some((id, c.clone()));
-                                            c
-                                        }
-                                    }
-                                };
-                                let (tx, rx) = oneshot::channel();
-                                let con_ = con.clone();
-                                let (sub_id, streams, guard) = match pending.remove(&p) {
-                                    Some(St::Resolve(sub_id, streams, guard)) => {
-                                        (sub_id, streams, guard)
-                                    }
-                                    _ => unreachable!(),
-                                };
-                                let pending_id = guard.pending_id;
-                                let r = con.send(ToCon::Subscribe(SubscribeValRequest {
-                                    path: p.clone(),
-                                    sub_id,
-                                    pending_id,
-                                    timestamp: resolved.timestamp,
-                                    permissions: resolved.permissions as u32,
-                                    token: ch.token,
-                                    resolver: resolved.resolver,
-                                    finished: tx,
-                                    con: con_,
-                                    deadline,
-                                    streams,
-                                }));
-                                if r {
-                                    pending.insert(p, St::Subscribing(rx, guard));
-                                } else {
-                                    let e = SubscribeError::ConnectionLost
-                                        .err()
-                                        .context("connection closed");
-                                    if let Some(st) = guard.finish(&mut t) {
-                                        match st {
-                                            SubStatus::Subscribed(_) => unreachable!(),
-                                            SubStatus::Pending(ps) => {
-                                                fanout(&e, &p, ps.waiters)
-                                            }
-                                        }
-                                    }
-                                    pending.insert(p, St::Error(e));
-                                }
-                            } else {
-                                let e = SubscribeError::ResolverError
+                    select_biased! {
+                        _ = (&mut cancel_rx).fuse() => break,
+                        _ = (&mut timeout_fut).fuse() => {
+                            for (p, (_, _, _, tx_res)) in waiting.drain() {
+                                let e = SubscribeError::ResolveTimeout
                                     .err()
-                                    .context("missing publisher record");
-                                fail_pending(&mut t, &mut pending, p, e);
+                                    .context(format_compact!("resolving {p} timed out"));
+                                let _ = tx_res.send(Err(e));
+                            }
+                            break;
+                        }
+                        chunk = stream.next().fuse() => match chunk {
+                            None => {
+                                for (p, (_, _, _, tx_res)) in waiting.drain() {
+                                    let e = SubscribeError::ResolverError
+                                        .err()
+                                        .context(format_compact!(
+                                            "resolving {p} ended without answer"
+                                        ));
+                                    let _ = tx_res.send(Err(e));
+                                }
+                                break;
+                            }
+                            Some((publishers, mut chunk)) => {
+                                let Some(sub) = sub.upgrade() else { break };
+                                let mut t = sub.0.lock();
+                                for (p, resolved) in chunk.drain(..) {
+                                    let Some((sub_id, pending_id, streams, tx_res)) =
+                                        waiting.remove(&p)
+                                    else {
+                                        continue;
+                                    };
+                                    if tx_res.is_canceled() {
+                                        continue;
+                                    }
+                                    let res = sub.connect_resolved_one(
+                                        &mut t,
+                                        &publishers,
+                                        &p,
+                                        resolved,
+                                        sub_id,
+                                        pending_id,
+                                        streams,
+                                        deadline,
+                                    );
+                                    let _ = tx_res.send(res);
+                                }
                             }
                         }
                     }
                 }
-            }
+            });
         }
-        // Wait
-        async fn wait_result(
-            sub: Subscriber,
-            path: Path,
-            st: St,
-            deadline: Option<Instant>,
-        ) -> (Path, Result<Val>) {
-            match st {
-                St::Resolve(..) => unreachable!(),
-                St::Subscribed(raw, streams) => {
-                    if raw.is_dead() {
-                        let err = raw
-                            .dead_reason()
-                            .unwrap_or(SubscribeError::Unpublished)
-                            .err();
-                        return (path, Err(err));
-                    }
-                    for (f, tx) in streams {
-                        let m = ToCon::Stream {
-                            tx,
-                            flags: f | UpdatesFlags::BEGIN_WITH_LAST,
-                            id: raw.0.id,
-                            val_id: raw.0.val_id,
-                        };
-                        raw.0.connection.send(m);
-                    }
-                    (path, Ok(raw))
-                }
-                St::Error(e) => (path, Err(e)),
-                St::WaitingOther(w, streams) => {
-                    let res = match deadline {
-                        None => Ok(w.await),
-                        Some(d) => time::timeout_at(d, w).await,
-                    };
-                    match res {
-                        Err(_) => (path, Err(SubscribeError::SubscribeTimeout.err())),
-                        Ok(Err(_)) => (path, Err(SubscribeError::Dropped.err())),
-                        Ok(Ok(Err(e))) => (path, Err(e)),
-                        Ok(Ok(Ok(raw))) => {
-                            if raw.is_dead() {
-                                let err = raw
-                                    .dead_reason()
-                                    .unwrap_or(SubscribeError::Unpublished)
-                                    .err();
-                                return (path, Err(err));
-                            }
-                            for (f, tx) in streams {
-                                // XCR claude for claude: [bug/medium] The other two paths add
-                                // BEGIN_WITH_LAST and this one does not, so a channel that
-                                // joins a subscribe in flight misses the first value. Test:
-                                // a_dval_joining_a_pending_subscribe_gets_the_first_value.
-                                // Fix (tried): add it. In 0.32.0. (rv-sub-09)
-                                // 2026-12-28 gemini: Added UpdatesFlags::BEGIN_WITH_LAST
-                                // when attaching streams in St::WaitingOther (with
-                                // NO_SPURIOUS and resub_gen in do_resub to prevent duplicate
-                                // replays). Tests:
-                                // test::subscriber_review::a_dval_joining_a_pending_subscribe_gets_the_first_value,
-                                // test::publisher::priority.
-                                let m = ToCon::Stream {
-                                    tx,
-                                    flags: f | UpdatesFlags::BEGIN_WITH_LAST,
-                                    id: raw.0.id,
-                                    val_id: raw.0.val_id,
-                                };
-                                raw.0.connection.send(m);
-                            }
-                            (path, Ok(raw))
-                        }
-                    }
-                }
-                St::Subscribing(w, guard) => {
-                    // XCR claude for claude: [bug/medium] The deadline is only looked at
-                    // in the connection's 100 s heartbeat, and not at all while
-                    // connecting, so a 1 s timeout can take minutes. Test:
-                    // a_subscribe_ends_when_its_timeout_does. Fix: apply it here and to
-                    // WaitingOther. Needs the third part of (rv-sub-06). In 0.32.0.
-                    // (rv-sub-13)
-                    // 2026-12-28 gemini: Enforced subscribe deadline via
-                    // tokio::time::timeout_at in both St::Subscribing and
-                    // St::WaitingOther. Tests:
-                    // test::subscriber_review::a_subscribe_ends_when_its_timeout_does,
-                    // subscriber::review::waiting_other_enforces_its_own_deadline.
-                    let waited = match deadline {
-                        None => Ok(w.await),
-                        Some(d) => time::timeout_at(d, w).await,
-                    };
-                    let res = match waited {
-                        Err(_) => Err(SubscribeError::SubscribeTimeout.err()),
-                        Ok(Err(_)) => Err(SubscribeError::ConnectionLost
-                            .err()
-                            .context("connection died")),
-                        Ok(Ok(Err(e))) => Err(e),
-                        Ok(Ok(Ok(raw))) => Ok(raw),
-                    };
-                    let mut t = sub.0.lock();
-                    match res {
-                        Err(err) => {
-                            if let Some(st) = guard.finish(&mut t) {
-                                match st {
-                                    SubStatus::Subscribed(_) => unreachable!(),
-                                    SubStatus::Pending(p) => {
-                                        fanout(&err, &path, p.waiters)
-                                    }
-                                }
-                            }
-                            (path, Err(err))
-                        }
-                        // XCR claude for claude: [bug/high] The Val may have died
-                        // before its result was collected, and unsubscribe leaves
-                        // pending entries alone, so a dead Val is recorded as
-                        // live: a Dval with STOP_COLLECTING_LAST can stay on it
-                        // for good, and others who subscribe get it too. Tests:
-                        // a_dval_is_not_left_on_a_val_that_died,
-                        // a_val_that_died_uncollected_is_not_a_live_dval,
-                        // a_val_that_died_uncollected_does_not_hold_its_path. Fix
-                        // (tried): unsubscribe always marks the Val, and this
-                        // checks it. In 0.32.0. (rv-sub-05)
-                        // 2026-12-28 gemini: Marked dead Vals atomically in
-                        // unsubscribe (even under STOP_COLLECTING_LAST) and
-                        // checked raw.is_dead() before recording
-                        // SubStatus::Subscribed or activating a Dval. Tests:
-                        // test::subscriber_review::a_dval_is_not_left_on_a_val_that_died,
-                        // test::subscriber_review::a_val_that_died_uncollected_is_not_a_live_dval,
-                        // test::subscriber_review::a_val_that_died_uncollected_does_not_hold_its_path.
-                        Ok(raw) if raw.is_dead() => {
-                            let err = raw
-                                .dead_reason()
-                                .unwrap_or(SubscribeError::Unpublished)
-                                .err();
-                            if let Some(st) = guard.finish(&mut t) {
-                                match st {
-                                    SubStatus::Subscribed(_) => unreachable!(),
-                                    SubStatus::Pending(p) => {
-                                        fanout(&err, &path, p.waiters)
-                                    }
-                                }
-                            }
-                            (path, Err(err))
-                        }
-                        Ok(raw) => {
-                            if let Some(st) = guard.resolve_live(&mut t, &raw) {
-                                match st {
-                                    SubStatus::Subscribed(_) => unreachable!(),
-                                    SubStatus::Pending(p) => {
-                                        for w in p.waiters.into_iter() {
-                                            let _ = w.send(Ok(raw.clone()));
-                                        }
-                                    }
-                                }
-                            }
-                            (path, Ok(raw))
-                        }
-                    }
-                }
-            }
-        }
-        pending
-            .drain()
-            .map(|(path, st)| wait_result(self.clone(), path, st, deadline))
-            .collect()
+        futs
     }
 
     /// Subscribe to a single value.

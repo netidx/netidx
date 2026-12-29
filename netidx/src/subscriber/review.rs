@@ -406,3 +406,69 @@ async fn full_channel_receives_unsubscribed_in_order() -> Result<()> {
     assert!(seen.iter().any(|(_, e)| *e == u(1)));
     Ok(())
 }
+
+/// rv-sub-01: in a mixed nondurable batch containing a healthy cluster path and
+/// a dead child cluster path, the healthy path yields immediately without
+/// waiting for the dead cluster's request budget, and dropping the remaining
+/// stream cancels the dead path cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn healthy_path_in_mixed_nondurable_batch_returns_before_dead_cluster() -> Result<()>
+{
+    use crate::{
+        config::{Config, DefaultAuthMech, file as cfile},
+        resolver_server::{
+            Server,
+            config::{Config as ServerConfig, file as sfile},
+        },
+        testing::free_port,
+    };
+    let eu = ([127, 0, 0, 1], free_port()).into();
+    let server_cfg = sfile::ConfigBuilder::default()
+        .member_servers(vec![
+            sfile::MemberServerBuilder::default()
+                .addr("127.0.0.1:0".parse()?)
+                .bind_addr("127.0.0.1".parse()?)
+                .auth(sfile::Auth::Anonymous)
+                .build()?,
+        ])
+        .children(vec![sfile::Referral {
+            path: arcstr::ArcStr::from("/eu"),
+            ttl: None,
+            addrs: vec![(eu, sfile::RefAuth::Anonymous)],
+        }])
+        .build()?;
+    let _server = Server::new(ServerConfig::from_file(server_cfg)?, false, 0).await?;
+    let client_cfg = cfile::ConfigBuilder::default()
+        .addrs(vec![(*_server.local_addr(), cfile::Auth::Anonymous)])
+        .default_auth(DefaultAuthMech::Anonymous)
+        .default_bind_config("local")
+        .build()?;
+    let cfg = Config::from_file(client_cfg)?;
+    let pb = PublisherBuilder::new(cfg.clone()).build().await?;
+    let _v = pb.publish(Path::from("/app/x"), 42u64)?;
+    pb.flushed().await;
+    let sub = SubscriberBuilder::new(cfg).build()?;
+
+    let start = Instant::now();
+    let mut futs = sub
+        .subscribe_nondurable(
+            [Path::from("/eu/x"), Path::from("/app/x")].into_iter(),
+            None,
+        )
+        .await;
+    let (first_path, first_res) = time::timeout(Duration::from_secs(3), futs.next())
+        .await?
+        .expect("batch yielded nothing");
+    assert_eq!(&*first_path, "/app/x");
+    assert_eq!(first_res?.last(), u(42));
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "healthy path waited for dead cluster: {:?}",
+        start.elapsed()
+    );
+
+    // Dropping the remaining future cleans up /eu/x's Pending entry.
+    drop(futs);
+    assert!(!sub.is_subscribed_or_pending(&Path::from("/eu/x")));
+    Ok(())
+}

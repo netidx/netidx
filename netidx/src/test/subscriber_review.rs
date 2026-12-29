@@ -718,38 +718,39 @@ async fn a_user_in_many_groups_can_say_hello() -> Result<()> {
     Ok(())
 }
 
-/// A value a Dval is subscribing to is replaced by another while the
-/// resubscription task waits on a dead cluster for a different Dval.
-/// Returns whether the Dval got to the new value, and how many of the
-/// writes queued on it were still queued after the old one went.
+/// A value a Dval is joining is unpublished before the in-flight nondurable
+/// subscribe is collected, then republished as a new value. Returns whether
+/// the Dval got to the new value, and how many of the writes queued on it were
+/// still queued after the old one went.
 async fn replaced_while_resub_waits(flags: UpdatesFlags) -> Result<(bool, usize)> {
-    let (_server, cfg) = root_of_a_dead_child().await?;
-    let pb = PublisherBuilder::new(cfg.clone()).build().await?;
-    let mut df = pb.publish_default(Path::from("/held"))?;
-    pb.flushed().await;
-    let sub = SubscriberBuilder::new(cfg).build()?;
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
     let path = Path::from("/held/x");
+    let v = pb.publish(path.clone(), 42u64)?;
+    pb.flushed().await;
+    let (tx_hold, _rx_hold) = mpsc::channel::<Batch>(10);
+    let mut futs = sub
+        .subscribe_nondurable_updates([(path.clone(), [(flags, tx_hold)])], None)
+        .await;
+    pb.wait_client(v.id()).await;
+    time::sleep(SETTLE).await;
     let (tx, mut rx) = mpsc::channel::<Batch>(10);
     let dv = sub.subscribe_updates(path.clone(), [(flags, tx)]);
-    let (_, reply) = df.next().await.expect("the default publisher ended");
-    let _eu = sub.subscribe(Path::from("/eu/x"));
-    time::sleep(SETTLE).await;
-    let v = pb.publish(path.clone(), 42u64)?;
-    let _ = reply.send(());
-    pb.wait_client(v.id()).await;
     time::sleep(SETTLE).await;
     dv.write(Value::U64(7));
     println!("queued {}", dv.queued_writes());
     drop(v);
+    pb.flushed().await;
     time::sleep(SETTLE).await;
     let queued = dv.queued_writes();
     println!("after the unpublish, queued {queued}");
     let v = pb.publish(path, 43u64)?;
     pb.flushed().await;
-    // two of the dead cluster's request budgets
-    time::sleep(Duration::from_secs(25)).await;
-    update(&pb, &v, 44).await;
-    let up = reaches(&dv, u(44), TO).await || pb.subscribed_len(&v.id()) > 0;
+    let _ = futs.next().await;
+    time::timeout(TO, dv.wait_subscribed()).await??;
+    update(pb, &v, 44).await;
+    let up = reaches(&dv, u(44), Duration::from_secs(2)).await
+        || pb.subscribed_len(&v.id()) > 0;
     println!(
         "{flags:?}: published 44 to {} clients, the Dval says {:?} error {:?} {:?}",
         pb.subscribed_len(&v.id()),
