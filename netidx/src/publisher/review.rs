@@ -604,7 +604,10 @@ async fn a_user_can_not_reword_or_keep_its_groups() -> Result<()> {
         assert!(matches!(next(&mut con).await?, F::NoSuchValue(_)));
         let user = {
             let t = pb.0.lock();
-            t.clients.iter().max_by_key(|(c, _)| **c).and_then(|(_, c)| c.user.clone())
+            t.clients
+                .iter()
+                .max_by_key(|(c, _)| **c)
+                .and_then(|(_, c)| c.user.as_deref().cloned())
         };
         assert_eq!(user.is_some(), ok, "the publisher believes {user:?}");
     }
@@ -785,7 +788,7 @@ fn a_publisher_can_be_dropped_outside_the_runtime() {
     }
 }
 
-/// These two hold a process wide lock for ever, so run each alone
+/// Those that use this hold a process wide lock for ever if they fail, so run each alone
 #[cfg(unix)]
 fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -846,6 +849,129 @@ async fn an_authorization_can_ask_what_path_it_is_for() -> Result<()> {
         println!("subscribe {s:?}, and clients() did not return in {SHORT:?}");
         std::process::exit(101)
     }
+    assert!(matches!(s, SEvent::Update(_)), "the subscription is {s:?}");
+    Ok(())
+}
+
+/// Fail this process, which must be the test's own, if the test hangs
+#[cfg(unix)]
+fn exit_if_stuck() {
+    std::thread::spawn(|| {
+        std::thread::sleep(3 * TO);
+        println!("stuck");
+        std::process::exit(101)
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authorization_that_owns_a_value_can_remove_itself() -> Result<()> {
+    if !crate::test::alone(
+        "publisher::review::an_authorization_that_owns_a_value_can_remove_itself",
+        "",
+    ) {
+        return Ok(());
+    }
+    exit_if_stuck();
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher().clone();
+    let _v = pb.publish(p("/v"), 0)?;
+    let owned = pb.publish(p("/owned"), 0)?;
+    let weak = pb.downgrade();
+    pb.set_extended_authorization(Box::new(move |_, id, _| {
+        if let Some(pb) = weak.upgrade() {
+            pb.clear_extended_authorization();
+        }
+        id != owned.id()
+    }));
+    let mut con = raw(&pb, Hello::Anonymous).await?;
+    subscribe_raw(&mut con, "/v").await?;
+    con.send_one(&sub("/owned")).await?;
+    assert!(matches!(next(&mut con).await?, F::NoSuchValue(_)));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_ends_during_its_authorization_is_not_served() -> Result<()> {
+    if !crate::test::alone(
+        "publisher::review::a_value_that_ends_during_its_authorization_is_not_served",
+        "",
+    ) {
+        return Ok(());
+    }
+    exit_if_stuck();
+    for replaced in [false, true] {
+        let env = InternalOnly::new().await?;
+        let pb = env.publisher().clone();
+        let first = pb.publish(p("/v"), 1)?;
+        let (first_id, vals) = (first.id(), Mutex::new((Some(first), None)));
+        let weak = pb.downgrade();
+        pb.set_extended_authorization(Box::new(move |_, id, _| {
+            let mut vals = vals.lock();
+            if id == first_id {
+                vals.0 = None;
+                if replaced {
+                    vals.1 = weak.upgrade().and_then(|pb| pb.publish(p("/v"), 2).ok());
+                }
+            }
+            true
+        }));
+        let mut con = raw(&pb, Hello::Anonymous).await?;
+        con.send_one(&sub("/v")).await?;
+        let r = next(&mut con).await?;
+        assert!(matches!(r, F::NoSuchValue(_)), "replaced {replaced}, got {r:?}");
+        assert!(pb.0.lock().clients.values().all(|c| c.subscribed.is_empty()));
+        con.send_one(&sub("/v")).await?;
+        match next(&mut con).await? {
+            F::Subscribed(_, id, v) if replaced => {
+                assert!(id != first_id && v == Value::from(2), "got {id:?} {v}")
+            }
+            F::NoSuchValue(_) if !replaced => (),
+            m => bail!("replaced {replaced}, got {m:?}"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_authorization_holds_up_only_its_own_client() -> Result<()> {
+    if !crate::test::alone(
+        "publisher::review::a_slow_authorization_holds_up_only_its_own_client",
+        "",
+    ) {
+        return Ok(());
+    }
+    exit_if_stuck();
+    let (_env, pb, resolver, secret) = secured().await?;
+    let slow = pb.publish(p("/slow"), 0)?;
+    let fast = pb.publish(p("/fast"), 0)?;
+    let (tx_asked, mut asked) = mpsc::unbounded();
+    let (answer, rx_answer) = std::sync::mpsc::channel::<()>();
+    let (slow_id, rx_answer) = (slow.id(), Mutex::new(rx_answer));
+    pb.set_extended_authorization(Box::new(move |_, id, _| {
+        if id == slow_id {
+            let _ = tx_asked.unbounded_send(());
+            let _ = task::block_in_place(|| rx_answer.lock().recv());
+        }
+        true
+    }));
+    let signed = |path| signed(path, resolver, secret, Permissions::SUBSCRIBE);
+    let mut waits = raw(&pb, Hello::Local(None)).await?;
+    waits.send_one(&signed("/slow")).await?;
+    time::timeout(TO, asked.next()).await?;
+    let mut con = raw(&pb, Hello::Local(None)).await?;
+    con.send_one(&signed("/fast")).await?;
+    assert!(matches!(next(&mut con).await?, F::Subscribed(_, id, _) if id == fast.id()));
+    let mut batch = pb.start_batch();
+    fast.update(&mut batch, 1);
+    batch.commit(None).await;
+    assert!(matches!(next(&mut con).await?, F::Update(id, _) if id == fast.id()));
+    let secrets = pb.0.lock().resolver.secrets();
+    assert!(secrets.try_write_for(SHORT).is_some(), "a new secret has to wait");
+    drop(answer);
+    assert!(matches!(next(&mut waits).await?, F::Subscribed(_, id, _) if id == slow_id));
     Ok(())
 }
 

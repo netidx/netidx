@@ -1025,7 +1025,7 @@ struct Client {
     // was dropped by hand. Test: ended_subscriptions_leave_nothing_behind. In 0.32.0.
     // (rv-pub-18)
     subscribed: IntMap<Id, Permissions>,
-    user: Option<UserInfo>,
+    user: Option<Arc<UserInfo>>,
 }
 
 /// Information about a published value including its current value and subscribers.
@@ -1065,7 +1065,7 @@ struct PublisherInner {
     on_write_chans: AHashMap<ChanWrap<GPooled<Vec<WriteRequest>>>, (ChanId, IntSet<Id>)>,
     on_event_chans: Vec<UnboundedSender<Event>>,
     on_event_by_id_chans: IntMap<Id, Vec<UnboundedSender<Event>>>,
-    extended_auth: Option<ExtendedAuthWrap>,
+    extended_auth: Option<Arc<ExtendedAuthWrap>>,
     on_write: IntMap<Id, Vec<(ChanId, Sender<GPooled<Vec<WriteRequest>>>)>>,
     resolver: ResolverWrite,
     advertised: AHashMap<Path, AHashSet<Path>>,
@@ -1551,24 +1551,34 @@ impl Publisher {
     /// The extended authorization function is called after all other
     /// authorization steps have been completed.
     ///
+    /// `f` may use the publisher, for example to look up the path of the
+    /// id, or to publish. Give it a [`PublisherWeak`], since a publisher
+    /// that owns itself is never dropped. `f` may be called for several
+    /// clients at once, and the client it was called for waits until it
+    /// returns. It runs on a thread of the async runtime, so if it has to
+    /// wait, for example for a database, it must do that in
+    /// [`tokio::task::block_in_place`].
+    ///
+    /// If the value is dropped while `f` runs then the client is told
+    /// that there is no such value, whatever `f` returns.
+    ///
     /// Only one extended authorization function may be set for a
     /// given publisher. If a new one is set the old one will be
-    /// overwritten.
+    /// overwritten. A call to the old one that is already running still
+    /// decides the subscription it was made for.
     pub fn set_extended_authorization(&self, f: ExtendedAuth) {
-        // CR claude for eric: [bug/medium] The hook runs under the publisher's lock and
-        // gets only an Id, so calling publisher.path(id) in it hangs the publisher.
-        // Replacing or clearing a hook that owns a Val hangs too. Tests (run alone):
-        // an_authorization_can_ask_what_path_it_is_for,
-        // an_authorization_that_owns_a_value_can_be_replaced. The second is fixed by
-        // dropping the old hook outside the lock (tried). For the first, either pass the
-        // path to the hook, which changes the API, or document the rule. I would pass the
-        // path. In 0.32.0. (rv-pub-11)
-        self.0.lock().extended_auth = Some(ExtendedAuthWrap(f));
+        self.replace_extended_authorization(Some(Arc::new(ExtendedAuthWrap(f))))
     }
 
     /// Remove the extended authorization function.
     pub fn clear_extended_authorization(&self) {
-        self.0.lock().extended_auth = None;
+        self.replace_extended_authorization(None)
+    }
+
+    /// The old function may own a `Val`, which takes the lock when it is dropped.
+    fn replace_extended_authorization(&self, new: Option<Arc<ExtendedAuthWrap>>) {
+        let old = mem::replace(&mut self.0.lock().extended_auth, new);
+        drop(old)
     }
 
     /// Perform a clean shutdown of the publisher.
@@ -1999,7 +2009,7 @@ impl Publisher {
     ///
     /// This will always be None if the auth mechanism is Anonymous.
     pub fn user(&self, client: &ClId) -> Option<UserInfo> {
-        self.0.lock().clients.get(client).and_then(|c| c.user.clone())
+        self.0.lock().clients.get(client).and_then(|c| c.user.as_deref().cloned())
     }
 
     /// Get the number of clients subscribed to a published `Val`.

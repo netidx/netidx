@@ -122,6 +122,15 @@
   publisher is upgraded, the publisher gets no user**, so `Publisher::user` returns
   `None` and an extended authorization that needs a user will refuse.
 
+- Fixed: an extended authorization that used its publisher, for example to look up the
+  path of the id it was asked about, hung the publisher, and so did replacing or removing
+  one that owned a `Val`. It is now called with the publisher unlocked, so it may use it
+  freely, and a slow one no longer holds up the other clients. It may now be called for
+  several clients at once.
+
+- Fixed: a publisher could hang if a subscriber connected and another subscribed at the
+  moment that it registered with a resolver.
+
 - Fixed: a parent referral (`"/"`) from a server further down the tree no
   longer overwrites the client's own root (or caches `"/"` from non-default
   servers) in the referral router for either `ResolverRead` or `ResolverWrite`.

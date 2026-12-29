@@ -33,7 +33,7 @@ use futures::{
 };
 use log::{debug, info};
 use nohash::IntMap;
-use parking_lot::RwLock;
+use parking_lot::{MutexGuard, RwLock};
 use poolshark::global::GPooled;
 use protocol::resolver::{AuthChallenge, HashMethod, TOKEN_MAX_AGE, UserInfo};
 use std::{
@@ -59,15 +59,42 @@ const MAX_DEFERRED: usize = 1000000;
 type DeferredSubs =
     Batched<SelectAll<Box<dyn Stream<Item = (Path, Permissions)> + Send + Sync + Unpin>>>;
 
+/// Ask the extended authorization function, if there is one, whether `client` may
+/// subscribe to `id`. It runs with the publisher unlocked, so anything read from `pb`
+/// before this may have changed after it.
+fn extended_auth_allows(
+    pb: &mut MutexGuard<PublisherInner>,
+    client: ClId,
+    id: Id,
+) -> bool {
+    let Some(auth) = pb.extended_auth.clone() else { return true };
+    let Some(cl) = pb.clients.get(&client) else { return false };
+    let user = cl.user.clone();
+    // `auth` may be the last reference to a function that owns a `Val`, so it has to be
+    // dropped in here too
+    MutexGuard::unlocked(pb, move || auth.0(client, id, user.as_deref()))
+}
+
 fn subscribe(
-    t: &mut PublisherInner,
+    pb: &mut MutexGuard<PublisherInner>,
     con: &mut WriteChannel,
     client: ClId,
     path: Path,
     permissions: Permissions,
     deferred_subs: &mut DeferredSubs,
 ) -> Result<()> {
+    let allowed = pb.by_path.get(&path).copied();
+    if let Some(id) = allowed
+        && !extended_auth_allows(pb, client, id)
+    {
+        con.queue_send(&publisher::From::Denied(path))?;
+        return Ok(());
+    }
+    let t = &mut **pb;
     match t.by_path.get(&path) {
+        Some(id) if Some(*id) != allowed => {
+            con.queue_send(&publisher::From::NoSuchValue(path))?
+        }
         None => {
             let mut r = t.default.range_mut::<str, (Bound<&str>, Bound<&str>)>((
                 Bound::Unbounded,
@@ -104,16 +131,6 @@ fn subscribe(
         Some(id) => {
             let id = *id;
             if let Some(ut) = t.by_id.get_mut(&id) {
-                if let Some(eauth) = &t.extended_auth {
-                    let mut res = false;
-                    if let Some(cl) = t.clients.get(&client) {
-                        res = eauth.0(client, id, cl.user.as_ref());
-                    }
-                    if !res {
-                        con.queue_send(&publisher::From::Denied(path))?;
-                        return Ok(());
-                    }
-                }
                 if let Some(cl) = t.clients.get_mut(&client) {
                     // CR claude for claude: [bug/medium] Subscribing through an alias
                     // replaces the permissions held through the first path, so a client
@@ -404,7 +421,8 @@ impl ClientCtx {
 
     fn set_user(&mut self, ifo: Option<UserInfo>) {
         if let Some(ifo) = ifo {
-            if let Some(secret) = self.secrets.read().get(&ifo.resolver).copied() {
+            let secret = self.secrets.read().get(&ifo.resolver).copied();
+            if let Some(secret) = secret {
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -413,7 +431,7 @@ impl ClientCtx {
                     if let Some(pb) = self.publisher.upgrade() {
                         let mut t = pb.0.lock();
                         if let Some(ci) = t.clients.get_mut(&self.client) {
-                            ci.user = Some(ifo);
+                            ci.user = Some(Arc::new(ifo));
                         }
                     }
                 }
@@ -543,7 +561,7 @@ impl ClientCtx {
                             con.queue_send(&m)?
                         } else {
                             subscribe(
-                                &mut *pb,
+                                &mut pb,
                                 con,
                                 self.client,
                                 path,
@@ -563,7 +581,6 @@ impl ClientCtx {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
         let t_st = self.publisher.upgrade().ok_or_else(|| anyhow!("dead publisher"))?;
         let mut pb = t_st.0.lock();
-        let secrets = self.secrets.read();
         let mut gc = false;
         for msg in self.batch.drain(..) {
             match msg {
@@ -571,7 +588,7 @@ impl ClientCtx {
                     gc = true;
                     match self.desired_auth {
                         DesiredAuth::Anonymous => subscribe(
-                            &mut *pb,
+                            &mut pb,
                             con,
                             self.client,
                             path,
@@ -580,35 +597,38 @@ impl ClientCtx {
                         )?,
                         DesiredAuth::Krb5 { .. }
                         | DesiredAuth::Local
-                        | DesiredAuth::Tls { .. } => match secrets.get(&resolver) {
-                            None => {
-                                debug!("denied, no stored secret for {}", resolver);
-                                con.queue_send(&From::Denied(path))?
-                            }
-                            Some(secret) => {
-                                let (valid, permissions) = check_token(
-                                    token,
-                                    now,
-                                    *secret,
-                                    timestamp,
-                                    permissions,
-                                    &path,
-                                )?;
-                                if !valid {
-                                    debug!("subscribe permission denied");
+                        | DesiredAuth::Tls { .. } => {
+                            let secret = self.secrets.read().get(&resolver).copied();
+                            match secret {
+                                None => {
+                                    debug!("denied, no stored secret for {}", resolver);
                                     con.queue_send(&From::Denied(path))?
-                                } else {
-                                    subscribe(
-                                        &mut *pb,
-                                        con,
-                                        self.client,
-                                        path,
+                                }
+                                Some(secret) => {
+                                    let (valid, permissions) = check_token(
+                                        token,
+                                        now,
+                                        secret,
+                                        timestamp,
                                         permissions,
-                                        &mut self.deferred_subs,
-                                    )?
+                                        &path,
+                                    )?;
+                                    if !valid {
+                                        debug!("subscribe permission denied");
+                                        con.queue_send(&From::Denied(path))?
+                                    } else {
+                                        subscribe(
+                                            &mut pb,
+                                            con,
+                                            self.client,
+                                            path,
+                                            permissions,
+                                            &mut self.deferred_subs,
+                                        )?
+                                    }
                                 }
                             }
-                        },
+                        }
                     }
                 }
                 Write(id, r, v, wid) => write(
@@ -861,6 +881,7 @@ pub(super) async fn start(
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::InternalOnly;
     use arcstr::ArcStr;
     use proptest::{collection::vec, prelude::*, sample::Index};
 
@@ -1051,5 +1072,34 @@ mod test {
             eve.token = token.into();
             prop_assert!(!eve.is_signed(1, NOW));
         }
+    }
+
+    /// A batch of subscribes takes the secrets while it has the publisher locked
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hello_leaves_the_secrets_free_while_it_waits() -> Result<()> {
+        let env = InternalOnly::new().await?;
+        let pb = env.publisher().clone();
+        let secrets = pb.0.lock().resolver.secrets();
+        let mut user = user(&["eve", "users"]);
+        secrets.write().insert(user.resolver, SECRET);
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+        user.sign(SECRET, now.as_secs());
+        let mut ctx = ClientCtx::new(
+            ClId::new(),
+            secrets.clone(),
+            pb.downgrade(),
+            DesiredAuth::Local,
+            None,
+        );
+        let locked = pb.0.lock();
+        let hello = std::thread::spawn(move || ctx.set_user(Some(user)));
+        std::thread::sleep(Duration::from_millis(300));
+        let waited = !hello.is_finished();
+        let free = secrets.try_write_for(Duration::from_secs(1)).is_some();
+        drop(locked);
+        hello.join().unwrap();
+        assert!(waited, "the hello did not need the publisher");
+        assert!(free, "the hello has the secrets locked");
+        Ok(())
     }
 }
