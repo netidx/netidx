@@ -575,8 +575,7 @@ impl ResolveStream {
                 inner.router.add_referral(now, &default.path, waiter.from_default, r);
             }
             for (r, paths) in referred.drain() {
-                let from_default =
-                    Arc::ptr_eq(&r, &default) || same_cluster(&r, &default);
+                let from_default = Arc::ptr_eq(&r, &default);
                 let mut to = TOREADPOOL.take();
                 to.extend(
                     paths
