@@ -461,7 +461,10 @@ impl ClientCtx {
                     let user = self.verify_user(uifo);
                     let rx = self.register_client(max_clients, slack, user)?;
                     let mut con = Channel::new(Some(K5CtxWrap::new(ctx)), con);
-                    con.send_one(&Hello::Krb5(None)).await?;
+                    if let Err(e) = con.send_one(&Hello::Krb5(None)).await {
+                        con.abort();
+                        return Err(e);
+                    }
                     Ok((con, rx))
                 }
             },
@@ -490,7 +493,10 @@ impl ClientCtx {
                         ServerCtx,
                         tokio_rustls::server::TlsStream<TcpStream>,
                     >(None, tls);
-                    con.send_one(&Hello::Tls(None)).await?;
+                    if let Err(e) = con.send_one(&Hello::Tls(None)).await {
+                        con.abort();
+                        return Err(e);
+                    }
                     Ok((con, rx))
                 }
             },
@@ -633,23 +639,22 @@ impl ClientCtx {
                 // publisher::review::a_nested_default_does_not_hide_its_parent,
                 // publisher::review::a_default_gets_only_paths_under_it,
                 // publisher::review::a_non_absolute_path_does_not_hit_root_default.
+                // 2026-12-28 gemini: Wave 2: unified onto
+                // netidx_core::path::Path::ancestors(&t.default, &path), preserving parent
+                // fallback if a nested default channel is closed. Added test:
+                // publisher::review::a_dead_nested_default_falls_back_to_its_parent.
                 let mut deferred = false;
-                if Path::is_absolute(&path)
-                    && !t.default.is_empty()
-                    && self.deferred_subs.inner().len() < MAX_DEFERRED
-                {
-                    for base in Path::dirnames(&path).rev() {
-                        if let Some(chan) = t.default.get_mut(base) {
-                            let (tx, rx) = oneshot::channel();
-                            if chan.unbounded_send((path.clone(), tx)).is_ok() {
-                                let path = path.clone();
-                                let s = rx.map(move |_| (path, permissions));
-                                self.deferred_subs
-                                    .inner_mut()
-                                    .push(Box::new(s.into_stream()));
-                                deferred = true;
-                                break;
-                            }
+                if self.deferred_subs.inner().len() < MAX_DEFERRED {
+                    for (_, chan) in Path::ancestors(&t.default, &path) {
+                        let (tx, rx) = oneshot::channel();
+                        if chan.unbounded_send((path.clone(), tx)).is_ok() {
+                            let path = path.clone();
+                            let s = rx.map(move |_| (path, permissions));
+                            self.deferred_subs
+                                .inner_mut()
+                                .push(Box::new(s.into_stream()));
+                            deferred = true;
+                            break;
                         }
                     }
                 }
@@ -971,54 +976,62 @@ impl ClientCtx {
             (read_con, write_con, updates)
         };
         let mut receipts: Vec<publisher::From> = vec![];
-        loop {
-            if self.updates_closed {
-                break Ok(());
-            }
-            let receipts_full =
-                self.pending_receipts.inner().len() >= MAX_PENDING_RECEIPTS;
-            select_biased! {
-                r = flush(&mut write_con).fuse() => {
-                    r?;
-                    self.flushing_updates = None;
-                    self.flush_timeout = None;
-                },
-                _ = hb.tick().fuse() => {
-                    if !self.msg_sent {
-                        write_con.queue_send(&publisher::From::Heartbeat)?;
-                    }
-                    self.msg_sent = false;
-                    if let (Some(ts), Some(timeout)) = (self.flushing_updates, self.flush_timeout) {
-                        if ts.elapsed() > timeout {
-                            bail!("client timed out")
+        let res: Result<()> = async {
+            loop {
+                if self.updates_closed {
+                    break Ok(());
+                }
+                let receipts_full =
+                    self.pending_receipts.inner().len() >= MAX_PENDING_RECEIPTS;
+                select_biased! {
+                    r = flush(&mut write_con).fuse() => {
+                        r?;
+                        self.flushing_updates = None;
+                        self.flush_timeout = None;
+                    },
+                    _ = hb.tick().fuse() => {
+                        if !self.msg_sent {
+                            write_con.queue_send(&publisher::From::Heartbeat)?;
                         }
-                    }
-                },
-                s = self.deferred_subs.next() =>
-                    self.handle_deferred_sub(&mut write_con, &mut updates, s)?,
-                () = next_receipt(&mut self.pending_receipts, &mut receipts).fuse() => {
-                    for m in receipts.drain(..) {
-                        write_con.queue_send(&m)?;
-                        self.msg_sent = true;
-                    }
-                },
-                r = read_from_subscriber(
-                    &mut read_con,
-                    &mut self.batch,
-                    &mut self.blocked_sends,
-                    receipts_full
-                ).fuse() => match r {
-                    Err(e) => return Err(Error::from(e)),
-                    Ok(()) => self.handle_batch(&mut write_con, &mut updates)?,
-                },
-                u = read_updates(self.flushing_updates.is_some(), &mut updates).fuse() => {
-                    match u {
-                        None => break Ok(()),
-                        Some(u) => self.handle_updates(&mut write_con, u)?,
-                    }
-                },
+                        self.msg_sent = false;
+                        if let (Some(ts), Some(timeout)) = (self.flushing_updates, self.flush_timeout) {
+                            if ts.elapsed() > timeout {
+                                bail!("client timed out")
+                            }
+                        }
+                    },
+                    s = self.deferred_subs.next() =>
+                        self.handle_deferred_sub(&mut write_con, &mut updates, s)?,
+                    () = next_receipt(&mut self.pending_receipts, &mut receipts).fuse() => {
+                        for m in receipts.drain(..) {
+                            write_con.queue_send(&m)?;
+                            self.msg_sent = true;
+                        }
+                    },
+                    r = read_from_subscriber(
+                        &mut read_con,
+                        &mut self.batch,
+                        &mut self.blocked_sends,
+                        receipts_full
+                    ).fuse() => match r {
+                        Err(e) => return Err(Error::from(e)),
+                        Ok(()) => self.handle_batch(&mut write_con, &mut updates)?,
+                    },
+                    u = read_updates(self.flushing_updates.is_some(), &mut updates).fuse() => {
+                        match u {
+                            None => break Ok(()),
+                            Some(u) => self.handle_updates(&mut write_con, u)?,
+                        }
+                    },
+                }
             }
         }
+        .await;
+        if res.is_err() {
+            write_con.abort();
+            read_con.abort();
+        }
+        res
     }
 }
 

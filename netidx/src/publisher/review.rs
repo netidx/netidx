@@ -1486,3 +1486,91 @@ async fn dropped_value_during_extended_auth_does_not_invoke_default_and_denied_s
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_nested_default_falls_back_to_its_parent() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher();
+    let mut parent = pb.publish_default(p("/a"))?;
+    let mut child = pb.publish_default(p("/a/b"))?;
+    pb.flushed().await;
+    child.chan.close();
+    let mut con = raw(pb, Hello::Anonymous).await?;
+    con.send_one(&sub("/a/b/x")).await?;
+    let (req_path, _reply) = time::timeout(TO, parent.next()).await?.unwrap();
+    assert_eq!(req_path, p("/a/b/x"));
+    drop(child);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_client_is_aborted_immediately() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher();
+    let v = pb.publish(p("/slow"), 0u64)?;
+    pb.flushed().await;
+    let mut con = TcpStream::connect(pb.addr()).await?;
+    let peer = con.local_addr()?;
+    chan::write_raw(&mut con, &3u64).await?;
+    chan::read_raw::<u64, _, 1024>(&mut con).await?;
+    chan::write_raw(&mut con, &Hello::Anonymous).await?;
+    let _: Hello = chan::read_raw::<_, _, 8124>(&mut con).await?;
+    chan::write_raw(&mut con, &sub("/slow")).await?;
+    time::timeout(TO, pb.wait_client(v.id())).await?;
+
+    let big = Bytes::from(vec![0u8; 8 * 1024 * 1024]);
+    let deadline = time::Instant::now() + Duration::from_secs(30);
+    while pb.clients() > 0 {
+        assert!(time::Instant::now() < deadline, "client was never timed out");
+        let mut batch = pb.start_batch();
+        v.update(&mut batch, big.clone());
+        let commit = batch.commit(Some(Duration::from_millis(100)));
+        let _ = time::timeout(Duration::from_secs(1), commit).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let hex = |a: SocketAddr| match a.ip() {
+            IpAddr::V4(ip) => {
+                format_compact!(
+                    "{:08X}:{:04X}",
+                    u32::from_ne_bytes(ip.octets()),
+                    a.port()
+                )
+            }
+            IpAddr::V6(_) => unreachable!(),
+        };
+        let (local, remote) = (hex(pb.addr()), hex(peer));
+        let close_deadline = time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let tcp = std::fs::read_to_string("/proc/net/tcp")?;
+            let state = tcp.lines().find_map(|l| {
+                let mut f = l.split_whitespace().skip(1);
+                (f.next()? == local.as_str() && f.next()? == remote.as_str())
+                    .then(|| f.next().unwrap())
+            });
+            if state != Some("01") {
+                break;
+            }
+            assert!(
+                time::Instant::now() < close_deadline,
+                "socket still ESTABLISHED 2s after flush_timeout eviction"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let _ = peer;
+
+    let mut scratch = vec![0u8; 64 * 1024];
+    time::timeout(Duration::from_secs(2), async {
+        loop {
+            match con.read(&mut scratch).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+    })
+    .await?;
+    Ok(())
+}
