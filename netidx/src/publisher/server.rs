@@ -188,6 +188,14 @@ async fn read_hello(con: &mut TcpStream) -> Result<protocol::publisher::Hello> {
 type DeferredSubs =
     Batched<SelectAll<Box<dyn Stream<Item = (Path, Permissions)> + Send + Sync + Unpin>>>;
 
+// CR claude for gemini: [bug/low] The time `auth` takes counts against the client. Its
+// updates wait meanwhile, so one committed with a timeout shorter than the call cuts it off,
+// though it isn't slow, and the subscribe fails with "connection died". On 01d03adf it
+// didn't. This is all that is left of (rv-pub-29), which is withdrawn: Eric ruled
+// (2026-12-29) that a timeout is meant to cut off slow clients even if they are still
+// reading. Test: a_waiting_authorization_does_not_cut_off_its_client. Fix (not tried): put
+// off the deadlines that are pending by the time the call took. (rv-pub-30)
+
 /// Ask the extended authorization function, if there is one, whether `client` may
 /// subscribe to `id`. It runs with the publisher unlocked, so anything read from `pb`
 /// before this may have changed after it.
@@ -1115,24 +1123,6 @@ impl ClientCtx {
                         }
                         self.msg_sent = false;
                         let now = Instant::now();
-                        // CR claude for gemini: [bug/high] Cuts off a client that is
-                        // still reading. A deadline ends only once everything queued
-                        // before its commit is on the socket, so a slow first load, or
-                        // one big value, has to fit in the timeout of any commit made
-                        // meanwhile. With 100 values of 100 kB over 1 MB/s and a small
-                        // update each second committed with 5 s, 01d03adf had them all
-                        // after 10.6 s. Now the client is cut off again and again, and
-                        // never has more than 82. The time an extended authorization
-                        // takes counts against the client too. New in this round, from
-                        // (rv-pub-26). Tests:
-                        // a_slow_client_that_keeps_reading_is_not_cut_off,
-                        // a_waiting_authorization_does_not_cut_off_its_client. Fix
-                        // (tried, passes both and all the publisher tests): cut off a
-                        // client only if it has bytes waiting and has taken none for the
-                        // timeout of a commit, and have UpdateBatch::commit stop waiting
-                        // for room at its timeout and cut off that client. Without the
-                        // second part a slow reader made commits with 1 s wait 1.8 s. The
-                        // doc of commit should say this. (rv-pub-29)
                         if let Some(deadline) = deadlines.earliest()
                             && now >= deadline
                         {

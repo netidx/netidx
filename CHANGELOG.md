@@ -280,6 +280,8 @@
   unpublished and `commit` hung whatever its timeout. Dropping a value no
   longer waits for its subscribers, and one that has stopped reading is
   disconnected by the next `commit` with a timeout that has an update for it.
+  So is one that is still reading, if the update and what was queued before it,
+  such as the first values of its subscriptions, can't be sent in that time.
 
 - A connection's buffers start small and grow to fit what is sent, where each
   took 8 to 16 MB in each direction from the start and kept it. Up to ten

@@ -980,9 +980,9 @@ async fn far_publisher(
 }
 
 /// 20 MB of values take the client 4 s to load. Meanwhile a small one is updated by one
-/// commit with a timeout of 1 s.
+/// commit with a timeout of 1 s, and what was queued before that counts.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slow_client_that_keeps_reading_is_not_cut_off() -> Result<()> {
+async fn a_slow_client_is_cut_off_even_if_it_is_still_reading() -> Result<()> {
     let env = crate::InternalOnly::new().await?;
     let pb = far_publisher(&env, Duration::ZERO, 5_000_000).await?;
     let clock = pb.publish(Path::from("/clock"), 0u64)?;
@@ -1004,11 +1004,8 @@ async fn a_slow_client_that_keeps_reading_is_not_cut_off() -> Result<()> {
     };
     let (rows, ()) = tokio::join!(rows, update);
     let loaded = rows.filter(|(_, r)| future::ready(r.is_ok())).count().await;
-    let deadline = Instant::now() + SETTLE;
-    while clock_sub.last() == u(0) && Instant::now() < deadline {
-        time::sleep(Duration::from_millis(10)).await
-    }
-    assert_eq!((loaded, clock_sub.last()), (200, u(1)));
+    assert!(loaded > 0 && loaded < 200, "{loaded} values were loaded");
+    assert_eq!(clock_sub.last(), Event::Unsubscribed);
     Ok(())
 }
 
