@@ -399,8 +399,8 @@ async fn connection(
                         time::sleep_until(min(deadline, Instant::now() + backoff())).await
                     }
                     tries += 1;
-                    let c = match con {
-                        Some((_, ref mut c)) => c,
+                    let (addr, c) = match con {
+                        Some((addr, ref mut c)) => (addr, c),
                         None => {
                             let current = resolver.borrow_and_update().clone();
                             let r = time::timeout_at(
@@ -418,7 +418,8 @@ async fn connection(
                             match r {
                                 Ok(Ok(c)) => {
                                     con = Some(c);
-                                    &mut con.as_mut().unwrap().1
+                                    let (addr, c) = con.as_mut().unwrap();
+                                    (*addr, c)
                                 }
                                 Err(_) => {
                                     con = None;
@@ -499,7 +500,7 @@ async fn connection(
                                     .enumerate()
                                     .map(|(i, m)| (tx_batch[i].0, m)),
                             );
-                            break Ok((publishers, result));
+                            break Ok((addr, publishers, result));
                         }
                     }
                 };

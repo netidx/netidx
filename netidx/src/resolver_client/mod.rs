@@ -16,7 +16,7 @@ use crate::{
     },
     tls,
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Error, Result};
 use arcstr::ArcStr;
 pub use common::DesiredAuth;
@@ -216,7 +216,6 @@ impl Router {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(super) fn entries(&self) -> &BTreeMap<Path, (Option<Instant>, Arc<Referral>)> {
         &self.cached
     }
@@ -282,7 +281,6 @@ impl Router {
         self.cached.retain(|_, (exp, _)| exp.is_none_or(|e| now < e));
     }
 
-    #[allow(dead_code)]
     fn route_paths(
         &mut self,
         batch: impl IntoIterator<Item = Path>,
@@ -355,6 +353,11 @@ impl Router {
 /// its mount point to its parent.
 fn same_cluster(a: &Referral, b: &Referral) -> bool {
     a.addrs.iter().any(|(a, _)| b.addrs.iter().any(|(b, _)| a == b))
+}
+
+fn same_addr_set(a: &Referral, b: &Referral) -> bool {
+    a.addrs.iter().all(|(addr, _)| b.addrs.iter().any(|(o, _)| o == addr))
+        && b.addrs.iter().all(|(addr, _)| a.addrs.iter().any(|(o, _)| o == addr))
 }
 
 #[derive(Debug)]
@@ -471,7 +474,6 @@ fn from_read_to_resolved(path: &str, reply: FromRead) -> Result<Resolved> {
     }
 }
 
-#[allow(dead_code)]
 struct ResolveWaiter {
     from_default: bool,
     hops: usize,
@@ -484,7 +486,6 @@ struct ResolveWaiter {
 /// Returned by [`ResolverRead::resolve_stream`]. A failure on one cluster
 /// fails only the paths routed to that cluster and does not delay answers from
 /// healthy clusters.
-#[allow(dead_code)]
 pub(crate) struct ResolveStream {
     reader: ResolverRead,
     deadline: Instant,
@@ -492,7 +493,6 @@ pub(crate) struct ResolveStream {
 }
 
 impl ResolveStream {
-    #[allow(dead_code)]
     fn handle_waiter_ready(
         &mut self,
         mut waiter: ResolveWaiter,
@@ -501,7 +501,7 @@ impl ResolveStream {
             oneshot::Canceled,
         >,
     ) -> Option<(GPooled<PublisherTable>, GPooled<Vec<(Path, Result<Resolved>)>>)> {
-        let (publishers, mut replies) = match res {
+        let (_addr, publishers, mut replies) = match res {
             Err(_) => {
                 let mut out = RESOLVED_PATH_POOL.take();
                 out.extend(
@@ -717,7 +717,7 @@ impl ResolverRead {
             {
                 // a task that gave up says why; one that died says nothing,
                 // and there is nothing to say about it but that it is gone
-                let (mut p, mut r) = match res {
+                let (_addr, mut p, mut r) = match res {
                     Err(_) => return Err(ResolverError::Unreachable.err()),
                     Ok(Err(e)) => return Err(Error::from(e)),
                     Ok(Ok(v)) => v,
@@ -816,7 +816,6 @@ impl ResolverRead {
     /// A failed cluster fails only the paths routed to it and does not delay
     /// answers from healthy clusters. Referrals are followed immediately per
     /// cluster without waiting on other in-flight clusters.
-    #[allow(dead_code)]
     pub(crate) fn resolve_stream<I>(&self, batch: I) -> ResolveStream
     where
         I: IntoIterator<Item = Path>,
@@ -829,9 +828,7 @@ impl ResolverRead {
             let default = inner.refresh_default();
             let mut routed = inner.router.route_paths(batch);
             for (r, paths) in routed.drain(..) {
-                let from_default = r.as_ref().is_none_or(|r| {
-                    Arc::ptr_eq(r, &default) || same_cluster(r, &default)
-                });
+                let from_default = r.as_ref().is_none_or(|r| Arc::ptr_eq(r, &default));
                 let mut to = TOREADPOOL.take();
                 to.extend(
                     paths
@@ -902,9 +899,18 @@ impl ResolverRead {
         // equality. Regression tests:
         // test::republish::list_matching_names_each_path_once and
         // resolver_client::tests::list_matching_dedups_same_cluster_with_reordered_addrs.
-        let mut done: LPooled<Vec<Arc<Referral>>> = LPooled::take();
+        // 2026-12-28 gemini: Refined send_and_aggregate dedup to track actual answering
+        // SocketAddrs (returned in common::Response from ReadClient) plus same-hop
+        // same_addr_set dedup, so stale default configs whose members moved to child
+        // clusters reach every cluster once without duplicate paths. Regression tests:
+        // test::republish::list_matching_reaches_a_member_it_still_lists,
+        // test::republish::list_matching_names_each_path_once,
+        // resolver_client::tests::list_matching_reaches_moved_members_without_duplicates,
+        // resolver_client::tests::list_matching_dedups_same_cluster_with_reordered_addrs.
+        let mut asked: LPooled<AHashSet<SocketAddr>> = LPooled::take();
         let mut referral_cycles = 0;
         while pending.len() > 0 {
+            let mut in_flight: LPooled<Vec<Arc<Referral>>> = LPooled::take();
             let mut waiters = Vec::new();
             {
                 let mut inner = self.0.lock();
@@ -914,33 +920,37 @@ impl ResolverRead {
                         None => (true, default.clone()),
                         Some((fd, r)) => (fd, r),
                     };
-                    if !done.iter().any(|d| same_cluster(d, &referral)) {
-                        done.push(referral.clone());
-                        let is_default = Arc::ptr_eq(&referral, &default);
-                        let referral = if is_default {
-                            referral
-                        } else {
-                            inner.router.add_referral(
-                                Instant::now(),
-                                &default.path,
-                                from_default,
-                                referral,
-                            )
-                        };
-                        let mut to = TOREADPOOL.take();
-                        to.push((0, message.clone()));
-                        waiters.push((
-                            is_default,
-                            inner.send_to_server(deadline, &default, Some(referral), to),
-                        ));
+                    if referral.addrs.iter().any(|(a, _)| asked.contains(a))
+                        || in_flight.iter().any(|d| same_addr_set(d, &referral))
+                    {
+                        continue;
                     }
+                    in_flight.push(referral.clone());
+                    let is_default = Arc::ptr_eq(&referral, &default);
+                    let referral = if is_default {
+                        referral
+                    } else {
+                        inner.router.add_referral(
+                            Instant::now(),
+                            &default.path,
+                            from_default,
+                            referral,
+                        )
+                    };
+                    let mut to = TOREADPOOL.take();
+                    to.push((0, message.clone()));
+                    waiters.push((
+                        is_default,
+                        inner.send_to_server(deadline, &default, Some(referral), to),
+                    ));
                 }
             }
             for (is_default, fut) in waiters {
-                let (_, mut r) = match fut.await {
+                let (addr, _, mut r) = match fut.await {
                     Err(_) => return Err(ResolverError::Unreachable.err()),
                     Ok(r) => r.map_err(Error::from)?,
                 };
+                asked.insert(addr);
                 for (_, reply) in r.drain(..) {
                     let mut referrals = process_reply(reply)?;
                     for r in referrals.drain(..) {
@@ -1610,5 +1620,141 @@ mod tests {
             .is_err(),
             "unknown key must be rejected"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_matching_reaches_moved_members_without_duplicates() {
+        // 2-member split: stale default lists [eu0, eu1], while eu1 moved to /eu/sub.
+        {
+            let (root, eu0, eu1) = (free_port(), free_port(), free_port());
+            let _root = Server::new(
+                server_cfg(&[root], None, vec![ref_to("/eu", &[eu0], Some(3600))]),
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+            let _e0 = Server::new(
+                server_cfg(
+                    &[eu0],
+                    Some(ref_to("/eu", &[root], Some(3600))),
+                    vec![ref_to("/eu/sub", &[eu1], Some(3600))],
+                ),
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+            let _e1 = Server::new(
+                server_cfg(&[eu1], Some(ref_to("/eu/sub", &[eu0], Some(3600))), vec![]),
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+
+            let mut expected = vec![Path::from("/eu/a"), Path::from("/eu/sub/x")];
+            expected.sort();
+            let w = ResolverWrite::new(
+                client_cfg("/eu", &[local_addr(eu0)]),
+                DesiredAuth::Anonymous,
+                local_addr(1),
+                PublisherPriority::Normal,
+            )
+            .unwrap();
+            w.publish(expected.iter().cloned()).await.unwrap();
+
+            let all = Glob::new(literal!("/eu/**")).unwrap();
+            let all = GlobSet::new(true, std::iter::once(all)).unwrap();
+            let stale_addrs = [local_addr(eu0), local_addr(eu1)];
+            for _ in 0..20 {
+                let r = ResolverRead::new(
+                    client_cfg("/eu", &stale_addrs),
+                    DesiredAuth::Anonymous,
+                );
+                let mut batches = r.list_matching(&all).await.unwrap();
+                let mut found: Vec<Path> = batches
+                    .drain(..)
+                    .flat_map(|mut b| b.drain(..).collect::<Vec<_>>())
+                    .collect();
+                found.sort();
+                assert_eq!(found, expected, "every path must appear exactly once");
+            }
+        }
+
+        // 3-member split: stale default lists [eu0, eu1, eu2], while eu1 serves
+        // /eu/sub1 and eu2 serves /eu/sub2. Regardless of which member answers Hop 0,
+        // all three clusters must be visited exactly once with no duplicate paths.
+        {
+            let (root, eu0, eu1, eu2) =
+                (free_port(), free_port(), free_port(), free_port());
+            let _root = Server::new(
+                server_cfg(&[root], None, vec![ref_to("/eu", &[eu0], Some(3600))]),
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+            let _e0 = Server::new(
+                server_cfg(
+                    &[eu0],
+                    Some(ref_to("/eu", &[root], Some(3600))),
+                    vec![
+                        ref_to("/eu/sub1", &[eu1], Some(3600)),
+                        ref_to("/eu/sub2", &[eu2], Some(3600)),
+                    ],
+                ),
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+            let _e1 = Server::new(
+                server_cfg(&[eu1], Some(ref_to("/eu/sub1", &[eu0], Some(3600))), vec![]),
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+            let _e2 = Server::new(
+                server_cfg(&[eu2], Some(ref_to("/eu/sub2", &[eu0], Some(3600))), vec![]),
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+
+            let mut expected = vec![
+                Path::from("/eu/a"),
+                Path::from("/eu/sub1/x"),
+                Path::from("/eu/sub2/y"),
+            ];
+            expected.sort();
+            let w = ResolverWrite::new(
+                client_cfg("/eu", &[local_addr(eu0)]),
+                DesiredAuth::Anonymous,
+                local_addr(1),
+                PublisherPriority::Normal,
+            )
+            .unwrap();
+            w.publish(expected.iter().cloned()).await.unwrap();
+
+            let all = Glob::new(literal!("/eu/**")).unwrap();
+            let all = GlobSet::new(true, std::iter::once(all)).unwrap();
+            let stale_addrs = [local_addr(eu0), local_addr(eu1), local_addr(eu2)];
+            for _ in 0..24 {
+                let r = ResolverRead::new(
+                    client_cfg("/eu", &stale_addrs),
+                    DesiredAuth::Anonymous,
+                );
+                let mut batches = r.list_matching(&all).await.unwrap();
+                let mut found: Vec<Path> = batches
+                    .drain(..)
+                    .flat_map(|mut b| b.drain(..).collect::<Vec<_>>())
+                    .collect();
+                found.sort();
+                assert_eq!(found, expected, "every path must appear exactly once");
+            }
+        }
     }
 }
