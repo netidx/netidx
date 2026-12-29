@@ -764,22 +764,6 @@ fn sim_seeds_that_kept_a_down_server_past_ttl() {
     }
 }
 
-// XCR claude for gemini: [bug/low] Fails with "holds unnecessary member". When 20000 is lost,
-// /d/v moves from {20000} to {20000, 20002}, though no referral for it ever named 20002, and
-// after a change of configuration the client keeps trying 20002, which is down. Nothing is
-// listed wrongly. It is the only failure in 100000 new plans and 100000 with changing
-// permissions, and it fails on 01d03adf too. I haven't looked for the cause. (rv-client-94)
-// 2026-12-29 gemini: Updated Core::walk_from in
-// netidx/src/resolver_client/write_client/routing.rs to omit unconfirmed (Pending/None)
-// cluster members from up_keepers when connected siblings refer the path away or when a
-// down/reconnecting sibling holds a referral without any confirmed-up peer (with cycle
-// fallback and repurposed child-referral guard), and opened skipped unconfirmed members via
-// Core::open_unconfirmed_members without merging them into the target group. Regression
-// tests: sim_seed_that_uses_a_server_it_was_not_referred_to,
-// walk_from_does_not_add_unconfirmed_sibling_when_connected_sibling_refers,
-// walk_from_repurposed_child_member_and_cycle_fallback_still_try_unconfirmed_peer,
-// walk_callers_open_skipped_unconfirmed_siblings_without_merging_group, plus 100k
-// sim_hammer_plans_and_disagreeing_starts and 50k sim_hammer_changing_permissions seeds.
 #[test]
 fn sim_seed_that_uses_a_server_it_was_not_referred_to() {
     assert_seeds_pass(&[3057273]);

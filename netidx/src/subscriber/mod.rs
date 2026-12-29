@@ -10,7 +10,7 @@ use crate::{
     pack::{Pack, PackError},
     path::Path,
     protocol::{
-        publisher::{From, Id, WriteId},
+        publisher::{From, Id, To, WriteId},
         resolver::{Publisher, Resolved, TargetAuth},
     },
     publisher::PublishFlags,
@@ -349,6 +349,18 @@ struct SubscribeValRequest {
     con: BatchSender<ToCon>,
     deadline: Option<Instant>,
     streams: Streams,
+}
+
+impl SubscribeValRequest {
+    fn message(&self) -> To {
+        To::Subscribe {
+            path: self.path.clone(),
+            resolver: self.resolver,
+            timestamp: self.timestamp,
+            permissions: self.permissions,
+            token: self.token.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]

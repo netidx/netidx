@@ -455,6 +455,18 @@ request that had failed, so a batch with half of its paths under a cluster that 
 took 17 s for 160,000 paths. It now takes 0.4 s, as it did in e384fbdc.
 `bench_write_client_half_is_down` measures it.
 
+### After rv-client-94
+
+Checked on 2026-12-29, on de9ba542. A server that hasn't answered yet used to be given a
+path that the other servers of its cluster refer elsewhere. Now it is only connected to
+(`Core::open_unconfirmed_members`), and gets the path if it turns out not to refer it, or
+if the referrals lead nowhere. In the same way, a cluster counts as [cut off](#words) when
+none of its servers is up and one that is down had referred the path, even if another
+hasn't answered yet.
+
+200,000 new plans pass, half of them with changing permissions, and so do 256 on real
+sockets and the long scenarios. Each part of the change, turned off, fails a unit test.
+
 ### Why Stateright
 
 [Stateright](https://docs.rs/stateright/0.31.0/stateright/trait.Model.html) checks

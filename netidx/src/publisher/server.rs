@@ -130,6 +130,7 @@ impl Deadlines {
         self.pending.lock().front().map(|&(_, d)| d)
     }
 
+    /// Put off every pending deadline.
     fn defer(&self, by: Duration) {
         if by.is_zero() || !self.has_pending.load(Ordering::Acquire) {
             return;
@@ -198,26 +199,12 @@ async fn read_hello(con: &mut TcpStream) -> Result<protocol::publisher::Hello> {
 type DeferredSubs =
     Batched<SelectAll<Box<dyn Stream<Item = (Path, Permissions)> + Send + Sync + Unpin>>>;
 
-// XCR claude for gemini: [bug/low] The time `auth` takes counts against the client. Its
-// updates wait meanwhile, so one committed with a timeout shorter than the call cuts it off,
-// though it isn't slow, and the subscribe fails with "connection died". On 01d03adf it
-// didn't. This is all that is left of (rv-pub-29), which is withdrawn: Eric ruled
-// (2026-12-29) that a timeout is meant to cut off slow clients even if they are still
-// reading. Test: a_waiting_authorization_does_not_cut_off_its_client. Fix (not tried): put
-// off the deadlines that are pending by the time the call took. (rv-pub-30)
-// 2026-12-29 gemini: Deferred pending Deadlines and shutdown_deadline by the elapsed time of
-// extended_auth_allows in netidx/src/publisher/server.rs so time spent awaiting extended
-// authorization does not count against client update deadlines. Regression tests:
-// a_waiting_authorization_does_not_cut_off_its_client,
-// a_slow_client_is_cut_off_even_if_it_is_still_reading.
-
 /// Ask the extended authorization function, if there is one, whether `client` may
 /// subscribe to `id`. It runs with the publisher unlocked, so anything read from `pb`
-/// before this may have changed after it.
+/// before this may have changed after it. The time it takes doesn't count against `client`.
 fn extended_auth_allows(
     pb: &mut MutexGuard<PublisherInner>,
     deadlines: &Deadlines,
-    shutdown_deadline: &mut Option<Instant>,
     client: ClId,
     id: Id,
 ) -> bool {
@@ -228,11 +215,7 @@ fn extended_auth_allows(
     // `auth` may be the last reference to a function that owns a `Val`, so it has to be
     // dropped in here too
     let allowed = MutexGuard::unlocked(pb, move || auth.0(client, id, user.as_deref()));
-    let elapsed = start.elapsed();
-    deadlines.defer(elapsed);
-    if let Some(sd) = shutdown_deadline {
-        *sd += elapsed;
-    }
+    deadlines.defer(start.elapsed());
     allowed
 }
 
@@ -809,13 +792,7 @@ impl ClientCtx {
     ) {
         let allowed = pb.by_path.get(&path).copied();
         if let Some(id) = allowed
-            && !extended_auth_allows(
-                pb,
-                deadlines,
-                &mut self.shutdown_deadline,
-                self.client,
-                id,
-            )
+            && !extended_auth_allows(pb, deadlines, self.client, id)
         {
             self.out.push_back(OutItem::Msg(publisher::From::Denied(path)));
             return;

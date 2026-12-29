@@ -1915,4 +1915,35 @@ fn walk_callers_open_skipped_unconfirmed_siblings_without_merging_group() {
             out.iter().any(|o| matches!(o, Output::Open { addr, .. } if *addr == m1))
         );
     }
+
+    // 5. reconcile_key_list opens unseen default member d1 while failed d0, the only one
+    // that has answered, cuts /a/b/1 off.
+    {
+        let (d0, d1) = (r0, m1);
+        let mut core =
+            Core::new(referral(&[d0, d1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+        let mut out = Vec::new();
+        for m in [d0, c0] {
+            core.ensure_member(now, m, false, &mut out);
+        }
+        core.members.get_mut(&c0).unwrap().unavailable = None;
+        let d = core.members.get_mut(&d0).unwrap();
+        d.unavailable = Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+        d.referred.insert(
+            Path::from("/a/b"),
+            MemberSet::from_slice(&[c0]),
+            Some(now + Duration::from_secs(60)),
+        );
+        let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+        core.desired.insert(key.clone(), DesiredMeta { group: cg, hop_gen: 0 });
+        core.groups.get_mut(&cg).unwrap().insert_published(key.clone(), (1, msg.clone()));
+        out.clear();
+        let mut keys: LPooled<Vec<(GroupId, PubKey, u64, ToWrite)>> = LPooled::take();
+        keys.push((cg, key.clone(), 1, msg.clone()));
+        core.reconcile_key_list(now, keys, &mut out);
+        assert_eq!(core.desired[&key].group, cg);
+        assert!(
+            out.iter().any(|o| matches!(o, Output::Open { addr, .. } if *addr == d1))
+        );
+    }
 }
