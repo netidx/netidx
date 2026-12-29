@@ -65,6 +65,7 @@ const MAX_DEFERRED: usize = 1000000;
 const MAX_HELLO: usize = 64 * 1024;
 const HELLO_LEN_MASK: u32 = 0x7FFF_FFFF;
 const OUT_FLUSH_BYTES: usize = 256 * 1024;
+const MAX_WRITE_BATCH: usize = 0x3FFF_FFFF;
 const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(60);
 
 // XCR claude for gemini: [bug/low] Keeps the first start time with the
@@ -148,8 +149,30 @@ impl Deadlines {
 
 enum OutItem {
     Msg(publisher::From),
-    Msgs { msgs: GPooled<Vec<publisher::From>>, seq: Option<u64> },
+    Msgs { msgs: GPooled<Vec<publisher::From>>, pos: usize, seq: Option<u64> },
     Seq(u64),
+}
+
+fn queue_msg(
+    con: &mut WriteChannel,
+    pending_wire_bytes: &mut u64,
+    flushed_target: &mut u64,
+    msg: &publisher::From,
+) -> Result<()> {
+    if *pending_wire_bytes == 0 {
+        *flushed_target = (*flushed_target).max(con.bytes_written());
+    }
+    let before = con.bytes_queued();
+    con.queue_send(msg)?;
+    let delta = (con.bytes_queued() - before) as u64;
+    if delta > 0 {
+        if *pending_wire_bytes == 0 {
+            *pending_wire_bytes = 4 + delta;
+        } else {
+            *pending_wire_bytes += delta;
+        }
+    }
+    Ok(())
 }
 
 static HELLO_BUF: LazyLock<Pool<Vec<u8>>> = LazyLock::new(|| Pool::new(64, MAX_HELLO));
@@ -616,7 +639,7 @@ impl ClientCtx {
             && !usubs.is_empty()
         {
             if !up.updates.is_empty() {
-                self.out.push_back(OutItem::Msgs { msgs: up.updates, seq: None });
+                self.out.push_back(OutItem::Msgs { msgs: up.updates, pos: 0, seq: None });
             }
             push_writes(&mut self.write_batches, &mut self.blocked_sends);
             if let Some(pb) = pb {
@@ -630,7 +653,11 @@ impl ClientCtx {
             }
             self.out.push_back(OutItem::Seq(seq));
         } else if !up.updates.is_empty() {
-            self.out.push_back(OutItem::Msgs { msgs: up.updates, seq: Some(seq) });
+            self.out.push_back(OutItem::Msgs {
+                msgs: up.updates,
+                pos: 0,
+                seq: Some(seq),
+            });
         } else {
             self.out.push_back(OutItem::Seq(seq));
         }
@@ -648,23 +675,6 @@ impl ClientCtx {
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
-    }
-
-    fn queue_msg(&mut self, con: &mut WriteChannel, msg: &publisher::From) -> Result<()> {
-        if self.pending_wire_bytes == 0 {
-            self.flushed_target = self.flushed_target.max(con.bytes_written());
-        }
-        let before = con.bytes_queued();
-        con.queue_send(msg)?;
-        let delta = (con.bytes_queued() - before) as u64;
-        if delta > 0 {
-            if self.pending_wire_bytes == 0 {
-                self.pending_wire_bytes = 4 + delta;
-            } else {
-                self.pending_wire_bytes += delta;
-            }
-        }
-        Ok(())
     }
 
     fn reap_written(&mut self, written: u64, deadlines: &Deadlines) {
@@ -691,39 +701,82 @@ impl ClientCtx {
         self.reap_written(written, deadlines);
     }
 
+    fn try_flush_before(
+        &mut self,
+        con: &mut WriteChannel,
+        deadlines: &Deadlines,
+    ) -> Result<bool> {
+        if !con.try_flush()? {
+            self.reap_written(con.bytes_written(), deadlines);
+            return Ok(false);
+        }
+        self.on_con_flushed(con.bytes_written(), deadlines);
+        Ok(true)
+    }
+
     fn pump_out(&mut self, con: &mut WriteChannel, deadlines: &Deadlines) -> Result<()> {
         loop {
-            if con.bytes_queued() >= OUT_FLUSH_BYTES {
-                if !con.try_flush()? {
-                    self.reap_written(con.bytes_written(), deadlines);
+            if con.bytes_queued() >= OUT_FLUSH_BYTES
+                && !self.try_flush_before(con, deadlines)?
+            {
+                return Ok(());
+            }
+            if con.bytes_queued() > 0 {
+                let next_len = match self.out.front() {
+                    Some(OutItem::Msg(m)) => Some(m.encoded_len()),
+                    Some(OutItem::Msgs { msgs, pos, .. }) => {
+                        msgs.get(*pos).map(|m| m.encoded_len())
+                    }
+                    Some(OutItem::Seq(_)) | None => None,
+                };
+                if let Some(len) = next_len
+                    && con.bytes_queued().saturating_add(len) > MAX_WRITE_BATCH
+                    && !self.try_flush_before(con, deadlines)?
+                {
                     return Ok(());
                 }
-                self.on_con_flushed(con.bytes_written(), deadlines);
             }
-            let Some(item) = self.out.pop_front() else {
-                if con.bytes_queued() == 0 {
-                    self.on_con_flushed(con.bytes_written(), deadlines);
-                }
-                return Ok(());
-            };
-            match item {
-                OutItem::Msg(m) => {
-                    self.queue_msg(con, &m)?;
-                    self.msg_sent = true;
-                }
-                OutItem::Msgs { mut msgs, seq } => {
-                    for m in msgs.drain(..) {
-                        self.queue_msg(con, &m)?;
+            match self.out.front_mut() {
+                None => {
+                    if con.bytes_queued() == 0 {
+                        self.on_con_flushed(con.bytes_written(), deadlines);
                     }
-                    if con.bytes_queued() > 0 {
+                    return Ok(());
+                }
+                Some(OutItem::Msg(_)) => {
+                    if let Some(OutItem::Msg(m)) = self.out.pop_front() {
+                        queue_msg(
+                            con,
+                            &mut self.pending_wire_bytes,
+                            &mut self.flushed_target,
+                            &m,
+                        )?;
                         self.msg_sent = true;
                     }
-                    if let Some(seq) = seq {
-                        self.queued_seq = self.queued_seq.max(seq);
+                }
+                Some(OutItem::Msgs { msgs, pos, seq }) => {
+                    if *pos < msgs.len() {
+                        queue_msg(
+                            con,
+                            &mut self.pending_wire_bytes,
+                            &mut self.flushed_target,
+                            &msgs[*pos],
+                        )?;
+                        self.msg_sent = true;
+                        *pos += 1;
+                    }
+                    if *pos >= msgs.len() {
+                        let seq = *seq;
+                        self.out.pop_front();
+                        if let Some(seq) = seq {
+                            self.queued_seq = self.queued_seq.max(seq);
+                        }
                     }
                 }
-                OutItem::Seq(seq) => {
-                    self.queued_seq = self.queued_seq.max(seq);
+                Some(OutItem::Seq(_)) => {
+                    if let Some(OutItem::Seq(seq)) = self.out.pop_front() {
+                        self.queued_seq = self.queued_seq.max(seq);
+                    }
                 }
             }
         }
@@ -1077,12 +1130,18 @@ impl ClientCtx {
                     },
                     _ = hb.tick().fuse() => {
                         self.reap_written(write_con.bytes_written(), &deadlines);
+                        let shutting_down = TArc::count(&deadlines) == 1;
                         if !shutting_down
                             && !self.msg_sent
                             && self.out.is_empty()
                             && write_con.bytes_queued() == 0
                         {
-                            self.queue_msg(&mut write_con, &publisher::From::Heartbeat)?;
+                            queue_msg(
+                                &mut write_con,
+                                &mut self.pending_wire_bytes,
+                                &mut self.flushed_target,
+                                &publisher::From::Heartbeat,
+                            )?;
                         }
                         self.msg_sent = false;
                         let now = Instant::now();
@@ -1564,6 +1623,50 @@ mod test {
             "pump_out should leave remaining updates unencoded while write_con is full"
         );
         write_con.abort();
+
+        // Single large Update containing many messages must also chunk at OUT_FLUSH_BYTES
+        // and keep its sequence deadline active until the final message is encoded.
+        let mut ctx2 = ClientCtx::new(
+            ClId::new(),
+            pb.0.lock().resolver.secrets(),
+            pb.downgrade(),
+            DesiredAuth::Anonymous,
+            None,
+        );
+        let (mut tx2, mut rx2) = channel(4);
+        let deadlines2 = Deadlines::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        deadlines2.push(1, deadline);
+        let chunk = Value::from(Bytes::from(vec![0u8; 64 * 1024]));
+        let mut single_batch = Update::new();
+        for _ in 0..400 {
+            single_batch.updates.push(publisher::From::Update(id, chunk.clone()));
+        }
+        tx2.try_send((1, single_batch)).unwrap();
+        let (_peer2, server2) = tokio::try_join!(TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })?;
+        let (_read_con2, mut write_con2) =
+            Channel::new::<ServerCtx, TcpStream>(None, server2).split();
+        {
+            let mut guard = pb.0.lock();
+            ctx2.drain_updates_locked(&mut *guard, &mut rx2, &mut gc);
+            assert_eq!(write_con2.bytes_queued(), 0);
+            assert_eq!(ctx2.out.len(), 1);
+        }
+        ctx2.pump_out(&mut write_con2, &deadlines2)?;
+        assert!(
+            write_con2.bytes_queued() <= OUT_FLUSH_BYTES + 64 * 1024 + 1024,
+            "single large Update buffered {} bytes without chunking",
+            write_con2.bytes_queued()
+        );
+        assert!(
+            matches!(ctx2.out.front(), Some(OutItem::Msgs { pos, msgs, .. }) if *pos > 0 && *pos < msgs.len()),
+            "single large Update did not pause mid-batch"
+        );
+        assert_eq!(ctx2.queued_seq, 0);
+        assert_eq!(deadlines2.earliest(), Some(deadline));
+        write_con2.abort();
         Ok(())
     }
 
