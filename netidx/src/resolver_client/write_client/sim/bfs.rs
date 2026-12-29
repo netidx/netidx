@@ -160,6 +160,13 @@ enum CanonicalRefusedRetry {
     All { op: Option<usize>, rest: usize },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CanonicalPendingCleanup {
+    None,
+    Deferred,
+    Since(Duration),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CanonicalMemberCon {
     auth: CanonicalAuth,
@@ -191,7 +198,7 @@ struct CanonicalMemberCon {
     sent_keys: SentKeys,
     repub_sent_keys: SentKeys,
     repub_unpub_keys: Vec<PubKey>,
-    pending_cleanup_age: Option<Duration>,
+    pending_cleanup: CanonicalPendingCleanup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -935,7 +942,7 @@ impl SimWorld {
                         sent_keys,
                         repub_sent_keys,
                         repub_unpub_keys,
-                        pending_cleanup_since,
+                        pending_cleanup,
                     } = mc;
                     let published_groups: Vec<usize> =
                         groups.iter().map(|gid| group_ranks[gid]).collect();
@@ -1030,8 +1037,15 @@ impl SimWorld {
                             sent_keys: sent_keys.clone(),
                             repub_sent_keys: repub_sent_keys.clone(),
                             repub_unpub_keys: repub_unpub_keys.clone(),
-                            pending_cleanup_age: pending_cleanup_since
-                                .map(|t| cleanup_age(now, t)),
+                            pending_cleanup: match pending_cleanup {
+                                PendingCleanup::None => CanonicalPendingCleanup::None,
+                                PendingCleanup::Deferred => {
+                                    CanonicalPendingCleanup::Deferred
+                                }
+                                PendingCleanup::Since(t) => {
+                                    CanonicalPendingCleanup::Since(cleanup_age(now, *t))
+                                }
+                            },
                         },
                     )
                 })

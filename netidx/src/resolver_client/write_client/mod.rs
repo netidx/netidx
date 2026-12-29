@@ -736,6 +736,13 @@ impl SentKeys {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PendingCleanup {
+    None,
+    Deferred,
+    Since(Instant),
+}
+
 struct MemberCon {
     auth: Auth,
     mount: Option<Path>,
@@ -767,12 +774,32 @@ struct MemberCon {
     sent_keys: SentKeys,
     repub_sent_keys: SentKeys,
     repub_unpub_keys: Vec<PubKey>,
-    pending_cleanup_since: Option<Instant>,
+    pending_cleanup: PendingCleanup,
 }
 
 impl MemberCon {
     fn has_possible_publish(&self) -> bool {
         !self.sent_keys.is_empty() || !self.repub_sent_keys.is_empty()
+    }
+
+    fn pending_cleanup_since(&self) -> Option<Instant> {
+        match self.pending_cleanup {
+            PendingCleanup::Since(t) => Some(t),
+            PendingCleanup::None | PendingCleanup::Deferred => None,
+        }
+    }
+
+    fn arm_cleanup(&mut self, now: Instant, pub_empty: bool) {
+        if !self.has_possible_publish() {
+            return;
+        }
+        if pub_empty {
+            if !matches!(self.pending_cleanup, PendingCleanup::Since(_)) {
+                self.pending_cleanup = PendingCleanup::Since(now);
+            }
+        } else if matches!(self.pending_cleanup, PendingCleanup::None) {
+            self.pending_cleanup = PendingCleanup::Deferred;
+        }
     }
 
     /// How long the resolver keeps our paths after it last hears from us.

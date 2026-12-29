@@ -623,7 +623,7 @@ fn reap_idle_members_drops_dead_member_without_sent_keys() {
     let mut out = Vec::new();
     core.ensure_member(now, c0, true, &mut out);
     core.open_member(c0, &mut out);
-    core.members.get_mut(&c0).unwrap().pending_cleanup_since = Some(now);
+    core.members.get_mut(&c0).unwrap().pending_cleanup = PendingCleanup::Since(now);
     let con_c0 = core.members[&c0].state.active_con().unwrap();
     core.step(
         now,
@@ -1077,7 +1077,7 @@ fn lost_in_flight_publish_for_unheld_key_queues_pending_unpublish() {
         "member with lost in-flight unheld publish must not be reaped before cleanup",
     );
     assert!(con.pending_unpublish.contains_key(&key));
-    assert!(con.pending_cleanup_since.is_some());
+    assert!(con.pending_cleanup_since().is_some());
 }
 
 #[test]
@@ -1091,7 +1091,7 @@ fn lost_partial_republish_reaps_idle_member_without_sent_keys() {
     {
         let con = core.members.get_mut(&h1).unwrap();
         con.pending_unpublish.insert(key.clone(), key.unpublish_msg());
-        con.pending_cleanup_since = Some(now);
+        con.pending_cleanup = PendingCleanup::Since(now);
         con.degraded = true;
     }
     core.open_member(h1, &mut out);
@@ -1662,7 +1662,7 @@ fn finish_wave_key_skips_unpublish_for_never_sent_member() {
         con.sent_keys.insert(old_key);
         con.pending_clear = true;
         con.unavailable = Some(Unavailable::Failed(PublishError::ResolverUnreachable));
-        con.pending_cleanup_since = None;
+        con.pending_cleanup = PendingCleanup::None;
     }
     let mut items: LPooled<Vec<WaveItem>> = LPooled::take();
     items.push(WaveItem {
@@ -1695,7 +1695,7 @@ fn finish_wave_key_skips_unpublish_for_never_sent_member() {
     replies.push(FromWrite::Referral(raw_referral("/a", &[r0])));
     core.step(now, Input::Replies { con: con_c1, op: op_c1, replies }, &mut out);
     assert!(
-        core.members.get(&c0).is_none_or(|c| c.pending_cleanup_since.is_none()),
+        core.members.get(&c0).is_none_or(|c| c.pending_cleanup_since().is_none()),
         "never-sent key must not trigger unpublish or re-arm pending_cleanup_since on dead c0"
     );
 }
@@ -1822,7 +1822,7 @@ fn pending_cleanup_since_waits_until_member_is_empty() {
     core.send_fire_and_forget(now, c0, b3, &mut out);
 
     assert!(
-        core.members[&c0].pending_cleanup_since.is_none(),
+        core.members[&c0].pending_cleanup_since().is_none(),
         "pending_cleanup_since must not start ticking while c0 still holds published keys"
     );
 }
@@ -2240,7 +2240,7 @@ fn handle_lost_during_republish_sets_pending_clear_when_empty_with_sent_keys() {
         "empty member with SentKeys::Many lost during republish must stay for Clear",
     );
     assert!(con.pending_clear);
-    assert!(con.pending_cleanup_since.is_some());
+    assert!(con.pending_cleanup_since().is_some());
 }
 
 #[test]

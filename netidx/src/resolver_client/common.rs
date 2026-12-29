@@ -35,6 +35,9 @@ pub(super) static FROMWRITEPOOL: LazyLock<Pool<Vec<(usize, FromWrite)>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
 pub(super) static RESOLVEDPOOL: LazyLock<Pool<Vec<Result<Resolved>>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
+#[allow(dead_code)]
+pub(super) static RESOLVED_PATH_POOL: LazyLock<Pool<Vec<(Path, Result<Resolved>)>>> =
+    LazyLock::new(|| Pool::new(100, 10_000));
 pub(super) static LISTPOOL: LazyLock<Pool<Vec<GPooled<Vec<Path>>>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
 pub(super) static PATHPOOL: LazyLock<Pool<Vec<Path>>> =

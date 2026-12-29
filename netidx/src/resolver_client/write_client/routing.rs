@@ -756,7 +756,9 @@ impl Core {
                         if g.retry_at.is_none() {
                             g.schedule_retry(now);
                         }
-                    } else if self.key_accepted_by_live_member_in_group(now, key, seq) {
+                    } else if self.key_accepted_by_live_member_in_group(now, key, seq)
+                        || self.target_all_refused_or_failed(&new_target, key)
+                    {
                         self.release_migrating(now, key, seq, extra_unpubs);
                     }
                     (None, false)
@@ -915,7 +917,9 @@ impl Core {
                         if g.retry_at.is_none() {
                             g.schedule_retry(now);
                         }
-                    } else if self.key_accepted_by_live_member_in_group(now, &key, seq) {
+                    } else if self.key_accepted_by_live_member_in_group(now, &key, seq)
+                        || self.target_all_refused_or_failed(&new_target, &key)
+                    {
                         self.release_migrating(now, &key, seq, &mut extra_unpubs);
                     }
                 }
@@ -1050,9 +1054,7 @@ impl Core {
                 continue;
             }
             if prefixes.is_empty()
-                || (g.id == self.default_group
-                    && !default_has_referrals
-                    && self.migrating.is_empty())
+                || (g.id == self.default_group && !default_has_referrals)
                 || !prefixes.iter().any(|p| g.may_match_prefix(p))
             {
                 continue;
@@ -1393,9 +1395,11 @@ impl Core {
                 };
                 if !launched {
                     for &m in self.target_members(&p.probe_target).iter() {
-                        if self.members.get(&m).is_some_and(|c| {
-                            c.unavailable.is_none() && !c.reconnecting && !c.lagged
-                        }) && !self.has_any_reclaim_probe_for_member(m, &p.prefix)
+                        if self
+                            .members
+                            .get(&m)
+                            .is_some_and(|c| c.unavailable.is_none() && !c.reconnecting)
+                            && !self.has_any_reclaim_probe_for_member(m, &p.prefix)
                             && let Some(con) = self.members.get_mut(&m)
                             && con.referred.remove_if_stale(&p.prefix)
                             && !stale_cleared.contains(&p.prefix)

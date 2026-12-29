@@ -284,8 +284,8 @@ impl Core {
                 if con.has_possible_publish() {
                     con.pending_clear = true;
                     con.pending_unpublish.clear();
-                    if has_removal && pub_empty && con.pending_cleanup_since.is_none() {
-                        con.pending_cleanup_since = Some(now);
+                    if has_removal {
+                        con.arm_cleanup(now, pub_empty);
                     }
                 }
                 false
@@ -560,8 +560,8 @@ impl Core {
                 if con.has_possible_publish() {
                     con.pending_clear = true;
                     con.pending_unpublish.clear();
-                    if has_removal && pub_empty && con.pending_cleanup_since.is_none() {
-                        con.pending_cleanup_since = Some(now);
+                    if has_removal {
+                        con.arm_cleanup(now, pub_empty);
                     }
                 }
                 lagged_members.push(addr);
@@ -1228,13 +1228,8 @@ impl Core {
                 && let Some(con) = self.members.get_mut(&member_addr)
             {
                 con.in_flight = con.in_flight.saturating_sub(1);
-                if res.is_err()
-                    && has_removal
-                    && pub_empty
-                    && con.has_possible_publish()
-                    && con.pending_cleanup_since.is_none()
-                {
-                    con.pending_cleanup_since = Some(now);
+                if res.is_err() && has_removal {
+                    con.arm_cleanup(now, pub_empty);
                 }
             }
             self.drain_pending_reclaim_probes(now, out);
@@ -1255,13 +1250,8 @@ impl Core {
         let pub_empty = self.member_published_is_empty(member_addr);
         if let Some(con) = self.members.get_mut(&member_addr) {
             con.in_flight = con.in_flight.saturating_sub(1);
-            if res.is_err()
-                && wave_has_removal
-                && pub_empty
-                && con.has_possible_publish()
-                && con.pending_cleanup_since.is_none()
-            {
-                con.pending_cleanup_since = Some(now);
+            if res.is_err() && wave_has_removal {
+                con.arm_cleanup(now, pub_empty);
             }
         }
 

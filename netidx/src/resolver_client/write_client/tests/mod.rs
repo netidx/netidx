@@ -363,7 +363,7 @@ async fn retired_connection_events_cannot_affect_its_replacement() {
         c.in_flight = 0;
         c.in_flight_op = None;
         c.queued.clear();
-        c.pending_cleanup_since = None;
+        c.pending_cleanup = PendingCleanup::None;
     }
     h.run(|core, now, out| core.reap_idle_members(now, out));
     h.reconcile(&[addr(1), addr(2)]);

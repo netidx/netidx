@@ -143,7 +143,7 @@ impl Core {
                     sent_keys: con.sent_keys.clone(),
                     repub_sent_keys: con.repub_sent_keys.clone(),
                     repub_unpub_keys: con.repub_unpub_keys.clone(),
-                    pending_cleanup_since: con.pending_cleanup_since,
+                    pending_cleanup: con.pending_cleanup,
                 },
             );
         }
@@ -2465,7 +2465,7 @@ impl SimWorld {
                         .get(&addr)
                         .map(|s| s.listed_for(w.write_addr))
                         .unwrap_or_default(),
-                    con.pending_cleanup_since
+                    con.pending_cleanup_since()
                         .map(|t| self.now.saturating_duration_since(t)),
                     con.pending_clear,
                     con.pending_unpublish.keys().collect::<Vec<_>>(),

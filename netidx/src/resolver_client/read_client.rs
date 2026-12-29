@@ -78,6 +78,13 @@ macro_rules! cwt {
     }};
 }
 
+enum SelectedAuth<'a> {
+    Anonymous,
+    Local(&'a str),
+    Krb5 { upn: Option<&'a str>, spn: &'a str },
+    Tls { tls: &'a tls::CachedConnector, name: &'a str },
+}
+
 /// Connect to any one member of `resolver`, returning which one it turned out
 /// to be.
 async fn connect(
@@ -90,6 +97,9 @@ async fn connect(
 ) -> Result<(SocketAddr, Channel)> {
     use ResolverError::{KrbError, TlsError, Unreachable};
     let mut addrs = resolver.addrs.clone();
+    if addrs.is_empty() {
+        bail!("no resolver servers");
+    }
     addrs.as_mut_slice().shuffle(&mut rng());
     let mut n = 0;
     loop {
@@ -112,6 +122,59 @@ async fn connect(
             time::sleep_until(min(deadline, Instant::now() + backoff())).await;
         }
         n += 1;
+        // XCR claude for claude: [bug/low] Ends the whole attempt when the first
+        // member picked has an auth we cannot use, instead of going on to the
+        // next member, so a cluster whose members differ in auth fails at random.
+        // The other two auth mismatches here do the same. Read, not tested. Fix:
+        // record the error and continue. (rv-client-11)
+        // 2026-12-28 gemini: Selected compatible auth before connecting and
+        // recorded KrbError/TlsError/Unreachable while continuing to other
+        // cluster members on all auth mismatches in read_client::connect.
+        // Regression tests:
+        // resolver_client::read_client::tests::connect_records_auth_mismatch_errors_instead_of_aborting
+        // and connect_skips_auth_mismatches_to_reach_compatible_member.
+        let selected_auth = match (desired_auth, auth) {
+            (DesiredAuth::Anonymous, _) => SelectedAuth::Anonymous,
+            (
+                DesiredAuth::Local | DesiredAuth::Krb5 { .. } | DesiredAuth::Tls { .. },
+                Auth::Local { path },
+            ) => SelectedAuth::Local(path),
+            (DesiredAuth::Krb5 { upn, .. }, Auth::Krb5 { spn }) => {
+                SelectedAuth::Krb5 { upn: upn.as_deref(), spn }
+            }
+            (DesiredAuth::Tls { .. }, Auth::Tls { name }) => match tls.as_ref() {
+                Some(tls) => SelectedAuth::Tls { tls, name },
+                None => {
+                    warn!(
+                        "resolver server {addr} requires tls but no tls cache is configured"
+                    );
+                    errors.insert(TlsError);
+                    bad_addrs.insert(addr);
+                    continue;
+                }
+            },
+            (DesiredAuth::Krb5 { .. }, Auth::Anonymous | Auth::Tls { .. }) => {
+                warn!("resolver server {addr} does not support krb5 authentication");
+                errors.insert(KrbError);
+                bad_addrs.insert(addr);
+                continue;
+            }
+            (DesiredAuth::Tls { .. }, Auth::Anonymous | Auth::Krb5 { .. }) => {
+                warn!("resolver server {addr} does not support tls authentication");
+                errors.insert(TlsError);
+                bad_addrs.insert(addr);
+                continue;
+            }
+            (
+                DesiredAuth::Local,
+                Auth::Anonymous | Auth::Krb5 { .. } | Auth::Tls { .. },
+            ) => {
+                warn!("resolver server {addr} does not support local authentication");
+                errors.insert(Unreachable);
+                bad_addrs.insert(addr);
+                continue;
+            }
+        };
         let mut con = match time::timeout(HELLO_TO, TcpStream::connect(&addr)).await {
             Ok(Ok(con)) => con,
             Err(_) => {
@@ -148,8 +211,8 @@ async fn connect(
         {
             continue;
         }
-        let con = match (desired_auth, auth) {
-            (DesiredAuth::Anonymous, _) => {
+        let con = match selected_auth {
+            SelectedAuth::Anonymous => {
                 let mut con = Channel::new::<ClientCtx, TcpStream>(None, con);
                 cwt!(
                     "hello",
@@ -167,23 +230,14 @@ async fn connect(
                 }
                 con
             }
-            (
-                DesiredAuth::Krb5 { .. } | DesiredAuth::Local | DesiredAuth::Tls { .. },
-                Auth::Anonymous,
-            ) => {
-                bail!("requested authentication mechanism not supported")
-            }
-            (
-                DesiredAuth::Local | DesiredAuth::Krb5 { .. } | DesiredAuth::Tls { .. },
-                Auth::Local { path },
-            ) => {
+            SelectedAuth::Local(path) => {
                 let mut con = Channel::new::<ClientCtx, TcpStream>(None, con);
                 let tok = cwt!(
                     "local token",
                     addr,
                     errors,
                     Unreachable,
-                    AuthClient::token(&*path)
+                    AuthClient::token(path)
                 );
                 cwt!(
                     "hello",
@@ -202,19 +256,7 @@ async fn connect(
                 }
                 con
             }
-            (DesiredAuth::Local, Auth::Krb5 { .. } | Auth::Tls { .. }) => {
-                bail!("local auth not supported")
-            }
-            (DesiredAuth::Krb5 { .. }, Auth::Tls { .. }) => {
-                // CR claude for claude: [bug/low] Ends the whole attempt when the first
-                // member picked has an auth we cannot use, instead of going on to the
-                // next member, so a cluster whose members differ in auth fails at random.
-                // The other two auth mismatches here do the same. Read, not tested. Fix:
-                // record the error and continue. (rv-client-11)
-                bail!("krb5 authentication is not supported")
-            }
-            (DesiredAuth::Krb5 { upn, .. }, Auth::Krb5 { spn }) => {
-                let upn = upn.as_ref().map(|s| s.as_str());
+            SelectedAuth::Krb5 { upn, spn } => {
                 let hello = ClientHello::ReadOnly(AuthRead::Krb5);
                 cwt!(
                     "hello",
@@ -228,7 +270,7 @@ async fn connect(
                     addr,
                     errors,
                     KrbError,
-                    krb5_authentication(upn, &*spn, &mut con)
+                    krb5_authentication(upn, spn, &mut con)
                 );
                 match cwt!(
                     "reply",
@@ -243,14 +285,10 @@ async fn connect(
                     }
                 }
             }
-            (DesiredAuth::Tls { .. }, Auth::Krb5 { .. }) => {
-                bail!("tls authentication is not supported")
-            }
-            (DesiredAuth::Tls { .. }, Auth::Tls { name }) => {
-                let tls = tls.as_ref().ok_or_else(|| anyhow!("no tls cache"))?;
+            SelectedAuth::Tls { tls, name } => {
                 let ctx = match task::spawn_blocking({
                     let tls = tls.clone();
-                    let name = name.clone();
+                    let name = name.to_owned();
                     move || tls.load(&name)
                 })
                 .await
@@ -272,7 +310,7 @@ async fn connect(
                     Unreachable,
                     channel::write_raw(&mut con, &hello)
                 );
-                let name = match rustls_pki_types::ServerName::try_from(&**name) {
+                let name = match rustls_pki_types::ServerName::try_from(name) {
                     Ok(n) => n.to_owned(),
                     Err(e) => {
                         warn!("resolver server {addr} has an unusable name: {e}");
@@ -342,9 +380,15 @@ async fn connection(
         match batch {
             None => break,
             Some((deadline, tx_batch, reply)) => {
+                if reply.is_canceled() {
+                    continue 'main;
+                }
                 let mut tries: usize = 0;
                 let mut errors = ResolverErrors::default();
                 let answer = 'batch: loop {
+                    if reply.is_canceled() {
+                        continue 'main;
+                    }
                     if tries > 3 || Instant::now() >= deadline {
                         if errors.is_empty() {
                             errors.insert(ResolverError::Unreachable);
@@ -487,5 +531,181 @@ impl ReadClient {
         let (tx, rx) = oneshot::channel();
         let _ = self.0.unbounded_send((deadline, batch, tx));
         rx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path::Path;
+    use arcstr::literal;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn fake_addr(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    }
+
+    fn make_referral(addrs: Vec<(SocketAddr, Auth)>) -> Referral {
+        Referral {
+            path: Path::from(literal!("/")),
+            ttl: None,
+            addrs: GPooled::orphan(addrs),
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_records_auth_mismatch_errors_instead_of_aborting() {
+        let cases: &[(DesiredAuth, Vec<(SocketAddr, Auth)>, ResolverError)] = &[
+            (
+                DesiredAuth::Krb5 { upn: None, spn: None },
+                vec![
+                    (fake_addr(1), Auth::Tls { name: literal!("a.example") }),
+                    (fake_addr(2), Auth::Anonymous),
+                ],
+                ResolverError::KrbError,
+            ),
+            (
+                DesiredAuth::Tls { identity: None },
+                vec![
+                    (fake_addr(3), Auth::Krb5 { spn: literal!("netidx/a") }),
+                    (fake_addr(4), Auth::Anonymous),
+                ],
+                ResolverError::TlsError,
+            ),
+            (
+                DesiredAuth::Tls { identity: None },
+                vec![(fake_addr(5), Auth::Tls { name: literal!("a.example") })],
+                ResolverError::TlsError,
+            ),
+            (
+                DesiredAuth::Local,
+                vec![
+                    (fake_addr(6), Auth::Krb5 { spn: literal!("netidx/a") }),
+                    (fake_addr(7), Auth::Tls { name: literal!("a.example") }),
+                    (fake_addr(8), Auth::Anonymous),
+                ],
+                ResolverError::Unreachable,
+            ),
+        ];
+
+        for (desired, addrs, expected_err) in cases {
+            let r = make_referral(addrs.clone());
+            let mut bad = AHashSet::default();
+            let mut errors = ResolverErrors::default();
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let res = connect(&mut bad, &r, desired, &None, &mut errors, deadline).await;
+            assert!(res.is_err());
+            assert!(
+                errors.contains(*expected_err),
+                "expected {expected_err:?} for {desired:?}, got {errors:?}"
+            );
+        }
+
+        // Mixed cluster: mismatched auth + unreachable compatible member must
+        // visit both and record both reasons instead of aborting on the mismatch.
+        let closed = crate::testing::free_port();
+        for (desired, mismatch, compat, mismatch_err) in [
+            (
+                DesiredAuth::Krb5 { upn: None, spn: None },
+                Auth::Tls { name: literal!("a.example") },
+                Auth::Krb5 { spn: literal!("netidx/a") },
+                ResolverError::KrbError,
+            ),
+            (
+                DesiredAuth::Tls { identity: None },
+                Auth::Krb5 { spn: literal!("netidx/a") },
+                Auth::Tls { name: literal!("a.example") },
+                ResolverError::TlsError,
+            ),
+        ] {
+            let mut addrs = Vec::new();
+            for i in 0..8u16 {
+                addrs.push((fake_addr(100 + i), mismatch.clone()));
+            }
+            addrs.push((fake_addr(closed), compat));
+            let r = make_referral(addrs);
+            for _ in 0..5 {
+                let mut bad = AHashSet::default();
+                let mut errors = ResolverErrors::default();
+                let deadline = Instant::now() + Duration::from_millis(200);
+                let res =
+                    connect(&mut bad, &r, &desired, &None, &mut errors, deadline).await;
+                assert!(res.is_err());
+                assert!(errors.contains(mismatch_err));
+                // Krb5 compatible member hits TCP ECONNREFUSED (Unreachable);
+                // Tls with tls=None records TlsError for both.
+                if matches!(desired, DesiredAuth::Krb5 { .. }) {
+                    assert!(
+                        errors.contains(ResolverError::Unreachable),
+                        "must continue past auth mismatch to try compatible member: {errors:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_skips_auth_mismatches_to_reach_compatible_member() {
+        use crate::resolver_server::{Server, config::Config as ServerConfig};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_socket = dir.path().join("auth.sock");
+        let auth_path = arcstr::ArcStr::from(auth_socket.to_str().unwrap());
+        let deadline_bind = std::time::Instant::now() + Duration::from_secs(10);
+        let (local_addr, _server) = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let cfg = ServerConfig::parse(&format!(
+                r#"{{
+                "parent": null,
+                "children": [],
+                "member_servers": [{{
+                    "addr": "{addr}",
+                    "bind_addr": "127.0.0.1",
+                    "auth": {{"Local": "{auth_path}"}}
+                }}],
+                "perms": {{}}
+            }}"#
+            ))
+            .unwrap();
+            match Server::new(cfg, false, 0).await {
+                Ok(server) => break (addr, server),
+                Err(e) => assert!(
+                    std::time::Instant::now() < deadline_bind,
+                    "could not start local resolver server: {e}"
+                ),
+            }
+        };
+
+        let mut addrs = Vec::new();
+        for i in 0..5u16 {
+            addrs.push((fake_addr(10 + i), Auth::Anonymous));
+            addrs.push((fake_addr(20 + i), Auth::Krb5 { spn: literal!("netidx/a") }));
+            addrs.push((fake_addr(30 + i), Auth::Tls { name: literal!("a.example") }));
+        }
+        addrs.push((local_addr, Auth::Local { path: auth_path }));
+        let r = make_referral(addrs);
+
+        for desired in [
+            DesiredAuth::Local,
+            DesiredAuth::Krb5 { upn: None, spn: None },
+            DesiredAuth::Tls { identity: None },
+        ] {
+            for _ in 0..10 {
+                let mut bad = AHashSet::default();
+                let mut errors = ResolverErrors::default();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let (connected, _ch) =
+                    connect(&mut bad, &r, &desired, &None, &mut errors, deadline)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("connect failed for {desired:?}: {e} ({errors:?})")
+                        });
+                assert_eq!(connected, local_addr);
+            }
+        }
     }
 }

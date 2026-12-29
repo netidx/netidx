@@ -16,17 +16,21 @@ use crate::{
     },
     tls,
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use anyhow::{Error, Result};
 use arcstr::ArcStr;
 pub use common::DesiredAuth;
 use common::{
     FROMREADPOOL, LISTPOOL, PATHPOOL, PUBLISHERPOOL, RAWFROMREADPOOL, RAWTOREADPOOL,
-    RAWTOWRITEPOOL, RESOLVEDPOOL, ResponseChan, TOREADPOOL,
+    RAWTOWRITEPOOL, RESOLVED_PATH_POOL, RESOLVEDPOOL, ResponseChan, TOREADPOOL,
 };
 use compact_str::format_compact;
 use enumflags2::{BitFlags, bitflags};
-use futures::{channel::mpsc::UnboundedReceiver, future};
+use futures::{
+    Stream,
+    channel::{mpsc::UnboundedReceiver, oneshot},
+    future,
+};
 use log::warn;
 use netidx_netproto::resolver::PublisherPriority;
 use parking_lot::{Mutex, RwLock};
@@ -48,7 +52,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
@@ -274,6 +278,27 @@ impl Router {
         self.cached.remove(path.as_ref());
     }
 
+    pub(super) fn prune_expired(&mut self, now: Instant) {
+        self.cached.retain(|_, (exp, _)| exp.is_none_or(|e| now < e));
+    }
+
+    #[allow(dead_code)]
+    fn route_paths(
+        &mut self,
+        batch: impl IntoIterator<Item = Path>,
+    ) -> LPooled<Vec<(Option<Arc<Referral>>, LPooled<Vec<Path>>)>> {
+        let now = Instant::now();
+        let mut batches: LPooled<AHashMap<Option<Arc<Referral>>, LPooled<Vec<Path>>>> =
+            LPooled::take();
+        let mut gc: LPooled<Vec<(Path, Arc<Referral>)>> = LPooled::take();
+        for path in batch {
+            let target = self.lookup_path(now, &path, &mut gc);
+            batches.entry(target).or_insert_with(LPooled::take).push(path);
+        }
+        self.remove_expired(&gc);
+        batches.drain().collect()
+    }
+
     pub(super) fn live_entries(
         &self,
         now: Instant,
@@ -428,6 +453,176 @@ impl ChangeTracker {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+fn from_read_to_resolved(path: &str, reply: FromRead) -> Result<Resolved> {
+    match reply {
+        FromRead::Resolved(r) => Ok(r),
+        FromRead::Denied => Err(ResolverError::Denied.err()),
+        FromRead::Error(e) => {
+            warn!("resolving {path} failed: {e}");
+            Err(ResolverError::Error.err().context(e))
+        }
+        m => {
+            warn!("unexpected resolve response for {path}: {m:?}");
+            Err(ResolverError::Unexpected.err())
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct ResolveWaiter {
+    from_default: bool,
+    hops: usize,
+    paths: LPooled<Vec<Path>>,
+    rx: ResponseChan<FromRead>,
+}
+
+/// Stream of per-cluster resolve answers yielded as each cluster replies.
+///
+/// Returned by [`ResolverRead::resolve_stream`]. A failure on one cluster
+/// fails only the paths routed to that cluster and does not delay answers from
+/// healthy clusters.
+#[allow(dead_code)]
+pub(crate) struct ResolveStream {
+    reader: ResolverRead,
+    deadline: Instant,
+    waiters: LPooled<Vec<ResolveWaiter>>,
+}
+
+impl ResolveStream {
+    #[allow(dead_code)]
+    fn handle_waiter_ready(
+        &mut self,
+        mut waiter: ResolveWaiter,
+        res: std::result::Result<
+            std::result::Result<common::Response<FromRead>, ResolverErrors>,
+            oneshot::Canceled,
+        >,
+    ) -> Option<(GPooled<PublisherTable>, GPooled<Vec<(Path, Result<Resolved>)>>)> {
+        let (publishers, mut replies) = match res {
+            Err(_) => {
+                let mut out = RESOLVED_PATH_POOL.take();
+                out.extend(
+                    waiter
+                        .paths
+                        .drain(..)
+                        .map(|p| (p, Err(ResolverError::Unreachable.err()))),
+                );
+                return Some((PUBLISHERPOOL.take(), out));
+            }
+            Ok(Err(e)) => {
+                let mut out = RESOLVED_PATH_POOL.take();
+                out.extend(waiter.paths.drain(..).map(|p| (p, Err(Error::from(e)))));
+                return Some((PUBLISHERPOOL.take(), out));
+            }
+            Ok(Ok(v)) => v,
+        };
+        if replies.len() != waiter.paths.len() {
+            let got = replies.len();
+            let expected = waiter.paths.len();
+            let mut out = RESOLVED_PATH_POOL.take();
+            out.extend(waiter.paths.drain(..).map(|p| {
+                (
+                    p,
+                    Err(ResolverError::Unexpected.err().context(format_compact!(
+                        "unexpected number of resolve results {got} expected {expected}"
+                    ))),
+                )
+            }));
+            return Some((PUBLISHERPOOL.take(), out));
+        }
+        let mut out = RESOLVED_PATH_POOL.take();
+        let mut batch_refs: LPooled<Vec<Arc<Referral>>> = LPooled::take();
+        let mut referred: LPooled<AHashMap<Arc<Referral>, LPooled<Vec<Path>>>> =
+            LPooled::take();
+        let next_hops = waiter.hops + 1;
+        for (path, (_, reply)) in waiter.paths.drain(..).zip(replies.drain(..)) {
+            match reply {
+                FromRead::Referral(r) => {
+                    if next_hops > MAX_REFERRALS {
+                        out.push((
+                            path,
+                            Err(ResolverError::ReferralLimit.err().context(
+                                format_compact!("giving up after {MAX_REFERRALS}"),
+                            )),
+                        ));
+                    } else {
+                        let r = match batch_refs.iter().find(|prev| ***prev == r) {
+                            Some(prev) => prev.clone(),
+                            None => {
+                                let r = Arc::new(r);
+                                batch_refs.push(r.clone());
+                                r
+                            }
+                        };
+                        referred.entry(r).or_insert_with(LPooled::take).push(path);
+                    }
+                }
+                m => {
+                    let res = from_read_to_resolved(&path, m);
+                    out.push((path, res));
+                }
+            }
+        }
+        if !batch_refs.is_empty() {
+            let now = Instant::now();
+            let mut inner = self.reader.0.lock();
+            let inner = &mut *inner;
+            let default = inner.refresh_default();
+            for r in batch_refs.drain(..) {
+                inner.router.add_referral(now, &default.path, waiter.from_default, r);
+            }
+            for (r, paths) in referred.drain() {
+                let from_default =
+                    Arc::ptr_eq(&r, &default) || same_cluster(&r, &default);
+                let mut to = TOREADPOOL.take();
+                to.extend(
+                    paths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (i, ToRead::Resolve(p.clone()))),
+                );
+                let rx = inner.send_to_server(self.deadline, &default, Some(r), to);
+                self.waiters.push(ResolveWaiter {
+                    from_default,
+                    hops: next_hops,
+                    paths,
+                    rx,
+                });
+            }
+        }
+        if out.is_empty() { None } else { Some((publishers, out)) }
+    }
+}
+
+impl Stream for ResolveStream {
+    type Item = (GPooled<PublisherTable>, GPooled<Vec<(Path, Result<Resolved>)>>);
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        loop {
+            if self.waiters.is_empty() {
+                return Poll::Ready(None);
+            }
+            let mut ready = None;
+            for (i, w) in self.waiters.iter_mut().enumerate() {
+                if let Poll::Ready(res) = Pin::new(&mut w.rx).poll(cx) {
+                    ready = Some((i, res));
+                    break;
+                }
+            }
+            let Some((idx, res)) = ready else {
+                return Poll::Pending;
+            };
+            let waiter = self.waiters.swap_remove(idx);
+            if let Some(item) = self.handle_waiter_ready(waiter, res) {
+                return Poll::Ready(Some(item));
+            }
+        }
     }
 }
 
@@ -609,20 +804,46 @@ impl ResolverRead {
         let mut out = RESOLVEDPOOL.take();
         out.extend(result.drain(..).zip(to.iter()).map(|(r, t)| {
             let path = read_path(t).map(|p| &**p).unwrap_or("");
-            match r {
-                FromRead::Resolved(r) => Ok(r),
-                FromRead::Denied => Err(ResolverError::Denied.err()),
-                FromRead::Error(e) => {
-                    warn!("resolving {path} failed: {e}");
-                    Err(ResolverError::Error.err().context(e))
-                }
-                m => {
-                    warn!("unexpected resolve response for {path}: {m:?}");
-                    Err(ResolverError::Unexpected.err())
-                }
-            }
+            from_read_to_resolved(path, r)
         }));
         Ok((publishers, out))
+    }
+
+    /// Resolve `batch` across clusters with per-cluster error isolation,
+    /// yielding each cluster's answers as soon as that cluster replies.
+    ///
+    /// Every input path is yielded once if the stream is polled to completion.
+    /// A failed cluster fails only the paths routed to it and does not delay
+    /// answers from healthy clusters. Referrals are followed immediately per
+    /// cluster without waiting on other in-flight clusters.
+    #[allow(dead_code)]
+    pub(crate) fn resolve_stream<I>(&self, batch: I) -> ResolveStream
+    where
+        I: IntoIterator<Item = Path>,
+    {
+        let deadline = Instant::now() + MAX_REQUEST;
+        let mut waiters: LPooled<Vec<ResolveWaiter>> = LPooled::take();
+        {
+            let mut inner = self.0.lock();
+            let inner = &mut *inner;
+            let default = inner.refresh_default();
+            let mut routed = inner.router.route_paths(batch);
+            for (r, paths) in routed.drain(..) {
+                let from_default = r.as_ref().is_none_or(|r| {
+                    Arc::ptr_eq(r, &default) || same_cluster(r, &default)
+                });
+                let mut to = TOREADPOOL.take();
+                to.extend(
+                    paths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (i, ToRead::Resolve(p.clone()))),
+                );
+                let rx = inner.send_to_server(deadline, &default, r, to);
+                waiters.push(ResolveWaiter { from_default, hops: 0, paths, rx });
+            }
+        }
+        ResolveStream { reader: self.clone(), deadline, waiters }
     }
 
     /// List immediate children of the specified path.
@@ -640,11 +861,18 @@ impl ResolverRead {
                 m => bail!("unexpected result from list {:?}", m),
             };
             from_server.sort();
-            // CR claude for claude: [bug/low] Includes referrals whose ttl has passed,
+            // XCR claude for claude: [bug/low] Includes referrals whose ttl has passed,
             // which are only dropped when something under them is asked for, so a child
             // cluster that was removed can stay in list and table. Read, not tested. Fix:
             // skip the expired ones here, in list_matching and in table. (rv-client-12)
-            for p in self.0.lock().router.cached.keys() {
+            // 2026-12-28 gemini: Pruned expired router entries and iterated
+            // Router::live_entries(now) in ResolverRead::{list, list_matching, table}.
+            // Regression test:
+            // resolver_client::tests::expired_referrals_are_skipped_in_list_list_matching_and_table.
+            let now = Instant::now();
+            let mut inner = self.0.lock();
+            inner.router.prune_expired(now);
+            for (p, _) in inner.router.live_entries(now) {
                 if Path::is_immediate_parent(&path, p) {
                     if let Err(i) = from_server.binary_search(p) {
                         from_server.insert(i, p.clone())
@@ -664,12 +892,17 @@ impl ResolverRead {
         let deadline = Instant::now() + MAX_REQUEST;
         let mut pending: LPooled<Vec<Option<(bool, Arc<Referral>)>>> = LPooled::take();
         pending.push(None);
-        // CR claude for claude: [bug/medium] Two referrals to one cluster are equal here
+        // XCR claude for claude: [bug/medium] Two referrals to one cluster are equal here
         // only if they list the same members in the same order with the same auth, so
         // list_matching asks our own cluster twice and returns its paths twice. Test:
         // list_matching_names_each_path_once. Fix (tried): same_cluster. In 0.32.0.
         // (rv-client-10)
-        let mut done: LPooled<AHashSet<Arc<Referral>>> = LPooled::take();
+        // 2026-12-28 gemini: Deduplicated visited clusters in
+        // ResolverRead::send_and_aggregate using same_cluster instead of Referral
+        // equality. Regression tests:
+        // test::republish::list_matching_names_each_path_once and
+        // resolver_client::tests::list_matching_dedups_same_cluster_with_reordered_addrs.
+        let mut done: LPooled<Vec<Arc<Referral>>> = LPooled::take();
         let mut referral_cycles = 0;
         while pending.len() > 0 {
             let mut waiters = Vec::new();
@@ -681,8 +914,8 @@ impl ResolverRead {
                         None => (true, default.clone()),
                         Some((fd, r)) => (fd, r),
                     };
-                    if !done.contains(&referral) {
-                        done.insert(referral.clone());
+                    if !done.iter().any(|d| same_cluster(d, &referral)) {
+                        done.push(referral.clone());
                         let is_default = Arc::ptr_eq(&referral, &default);
                         let referral = if is_default {
                             referral
@@ -745,7 +978,10 @@ impl ResolverRead {
         .await?;
         if !globset.published_only() {
             let mut refs = PATHPOOL.take();
-            for p in self.0.lock().router.cached.keys() {
+            let now = Instant::now();
+            let mut inner = self.0.lock();
+            inner.router.prune_expired(now);
+            for (p, _) in inner.router.live_entries(now) {
                 if globset.is_match(p) {
                     refs.push(p.clone());
                 }
@@ -835,12 +1071,15 @@ impl ResolverRead {
                 FromRead::Table(mut table) => {
                     let skip = Path::levels(&path) + 1;
                     table.rows.sort();
-                    for p in self.0.lock().router.cached.keys() {
+                    let now = Instant::now();
+                    let mut inner = self.0.lock();
+                    inner.router.prune_expired(now);
+                    for (p, _) in inner.router.live_entries(now) {
                         if Path::is_immediate_parent(&path, p) {
                             if let Some(part) = Path::dirnames(p).skip(skip).next() {
                                 let part = Path::from(ArcStr::from(part));
                                 if let Err(i) = table.rows.binary_search(&part) {
-                                    table.rows.insert(i, Path::from(part));
+                                    table.rows.insert(i, part);
                                 }
                             }
                         }
@@ -1005,5 +1244,310 @@ impl ResolverWrite {
 
     pub(crate) fn secrets(&self) -> Arc<RwLock<AHashMap<SocketAddr, u128>>> {
         self.inner.secrets()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{DefaultAuthMech, file as cfile},
+        protocol::resolver::Auth,
+        resolver_server::{
+            Server,
+            config::{Config as ServerConfig, file as sfile},
+        },
+        testing::free_port,
+    };
+    use arcstr::literal;
+    use futures::StreamExt;
+    use std::{
+        iter,
+        net::{IpAddr, Ipv4Addr},
+    };
+    use tokio::time;
+
+    fn local_addr(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    }
+
+    fn server_cfg(
+        ports: &[u16],
+        parent: Option<sfile::Referral>,
+        children: Vec<sfile::Referral>,
+    ) -> ServerConfig {
+        let members = ports
+            .iter()
+            .map(|port| {
+                sfile::MemberServerBuilder::default()
+                    .addr(local_addr(*port))
+                    .bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .auth(sfile::Auth::Anonymous)
+                    .writer_ttl(120)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let mut b = sfile::ConfigBuilder::default();
+        b.member_servers(members).children(children);
+        if let Some(parent) = parent {
+            b.parent(parent);
+        }
+        let file = b.build().unwrap();
+        ServerConfig::from_file(file).unwrap()
+    }
+
+    fn ref_to(path: &str, ports: &[u16], ttl: Option<u16>) -> sfile::Referral {
+        sfile::Referral {
+            path: ArcStr::from(path),
+            ttl,
+            addrs: ports
+                .iter()
+                .map(|port| (local_addr(*port), sfile::RefAuth::Anonymous))
+                .collect(),
+        }
+    }
+
+    fn client_cfg(base: &str, addrs: &[SocketAddr]) -> Config {
+        let file = cfile::ConfigBuilder::default()
+            .base(base)
+            .addrs(addrs.iter().map(|a| (*a, cfile::Auth::Anonymous)).collect::<Vec<_>>())
+            .default_auth(DefaultAuthMech::Anonymous)
+            .build()
+            .unwrap();
+        Config::from_file(file).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_referrals_are_skipped_in_list_list_matching_and_table() {
+        let port = free_port();
+        let _server =
+            Server::new(server_cfg(&[port], None, vec![]), false, 0).await.unwrap();
+        let addr = local_addr(port);
+        let w = ResolverWrite::new(
+            client_cfg("/", &[addr]),
+            DesiredAuth::Anonymous,
+            local_addr(1),
+            PublisherPriority::Normal,
+        )
+        .unwrap();
+        w.publish([Path::from("/row_a/c1"), Path::from("/row_a/c2")]).await.unwrap();
+
+        let r = ResolverRead::new(client_cfg("/", &[addr]), DesiredAuth::Anonymous);
+        let expired_ref = Arc::new(Referral {
+            path: Path::from("/expired_child"),
+            ttl: Some(1),
+            addrs: GPooled::orphan(vec![(local_addr(2), Auth::Anonymous)]),
+        });
+        let live_ref = Arc::new(Referral {
+            path: Path::from("/live_child"),
+            ttl: Some(3600),
+            addrs: GPooled::orphan(vec![(local_addr(3), Auth::Anonymous)]),
+        });
+        let seed_router = |r: &ResolverRead| {
+            let now = Instant::now();
+            let past = now - Duration::from_secs(10);
+            let mut inner = r.0.lock();
+            let def_path = inner.default.borrow().path.clone();
+            inner.router.add_referral(past, &def_path, true, expired_ref.clone());
+            inner.router.add_referral(now, &def_path, true, live_ref.clone());
+        };
+
+        // 1. list()
+        seed_router(&r);
+        let listed = r.list(Path::from("/")).await.unwrap();
+        assert!(listed.contains(&Path::from("/live_child")));
+        assert!(!listed.contains(&Path::from("/expired_child")));
+
+        // 2. list_matching() with published_only = false
+        seed_router(&r);
+        let glob = Glob::new(literal!("/**")).unwrap();
+        let set = GlobSet::new(false, iter::once(glob)).unwrap();
+        let mut matched = r.list_matching(&set).await.unwrap();
+        let all: Vec<Path> =
+            matched.drain(..).flat_map(|mut b| b.drain(..).collect::<Vec<_>>()).collect();
+        assert!(all.contains(&Path::from("/live_child")));
+        assert!(!all.contains(&Path::from("/expired_child")));
+
+        // 3. table()
+        seed_router(&r);
+        let tbl = r.table(Path::from("/")).await.unwrap();
+        assert!(tbl.rows.contains(&Path::from("/live_child")));
+        assert!(!tbl.rows.contains(&Path::from("/expired_child")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_matching_dedups_same_cluster_with_reordered_addrs() {
+        let (root, eu0, eu1) = (free_port(), free_port(), free_port());
+        let _root = Server::new(
+            server_cfg(&[root], None, vec![ref_to("/eu", &[eu1, eu0], Some(3600))]),
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let eu_cfg =
+            server_cfg(&[eu0, eu1], Some(ref_to("/eu", &[root], Some(3600))), vec![]);
+        let _e0 = Server::new(eu_cfg.clone(), false, 0).await.unwrap();
+        let _e1 = Server::new(eu_cfg, false, 1).await.unwrap();
+
+        let eu_addrs = [local_addr(eu0), local_addr(eu1)];
+        let w = ResolverWrite::new(
+            client_cfg("/eu", &eu_addrs),
+            DesiredAuth::Anonymous,
+            local_addr(1),
+            PublisherPriority::Normal,
+        )
+        .unwrap();
+        w.publish([Path::from("/eu/x")]).await.unwrap();
+
+        let r = ResolverRead::new(client_cfg("/eu", &eu_addrs), DesiredAuth::Anonymous);
+        let all =
+            GlobSet::new(true, iter::once(Glob::new(literal!("/**")).unwrap())).unwrap();
+        let mut batches = r.list_matching(&all).await.unwrap();
+        let found: Vec<Path> =
+            batches.drain(..).flat_map(|mut b| b.drain(..).collect::<Vec<_>>()).collect();
+        assert_eq!(found, vec![Path::from("/eu/x")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolve_stream_isolates_dead_cluster_and_delivers_healthy_immediately() {
+        let (root, healthy, mid, leaf, dead) =
+            (free_port(), free_port(), free_port(), free_port(), free_port());
+        let _root = Server::new(
+            server_cfg(
+                &[root],
+                None,
+                vec![
+                    ref_to("/healthy", &[healthy], Some(3600)),
+                    ref_to("/deep", &[mid], Some(3600)),
+                    ref_to("/dead", &[dead], Some(3600)),
+                ],
+            ),
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let _healthy = Server::new(
+            server_cfg(&[healthy], Some(ref_to("/healthy", &[root], Some(3600))), vec![]),
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let _mid = Server::new(
+            server_cfg(
+                &[mid],
+                Some(ref_to("/deep", &[root], Some(3600))),
+                vec![ref_to("/deep/leaf", &[leaf], Some(3600))],
+            ),
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let _leaf = Server::new(
+            server_cfg(&[leaf], Some(ref_to("/deep/leaf", &[mid], Some(3600))), vec![]),
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+
+        let pub_addr = local_addr(4444);
+        let w = ResolverWrite::new(
+            client_cfg("/", &[local_addr(root)]),
+            DesiredAuth::Anonymous,
+            pub_addr,
+            PublisherPriority::Normal,
+        )
+        .unwrap();
+        let p_healthy = Path::from("/healthy/x");
+        let p_deep = Path::from("/deep/leaf/z");
+        let p_dead = Path::from("/dead/y");
+        w.publish([p_healthy.clone(), p_deep.clone()]).await.unwrap();
+
+        // Hold dead port open and silent (blackholed) so it stalls until deadline.
+        let dead_listener =
+            tokio::net::TcpListener::bind(local_addr(dead)).await.unwrap();
+        let dead_accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = dead_listener.accept().await {
+                held.push(s);
+            }
+        });
+
+        let r = ResolverRead::new(
+            client_cfg("/", &[local_addr(root)]),
+            DesiredAuth::Anonymous,
+        );
+
+        // Cold cache: healthy path must arrive immediately without waiting on dead cluster.
+        let mut stream = r.resolve_stream([p_healthy.clone(), p_dead.clone()]);
+        let (pubs, mut first) = time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("healthy cluster must not wait on dead cluster")
+            .expect("stream must yield healthy batch");
+        assert_eq!(first.len(), 1);
+        let (got_path, got_res) = first.pop().unwrap();
+        assert_eq!(got_path, p_healthy);
+        let resolved = got_res.expect("healthy path must resolve");
+        assert_eq!(resolved.publishers.len(), 1);
+        assert_eq!(
+            pubs[&PublisherKey::new(resolved.resolver, resolved.publishers[0].id)].addr,
+            pub_addr
+        );
+        // Dropping the stream cancels waiting on dead cluster cleanly.
+        drop(stream);
+
+        // Warm cache for /dead + uncached 2-hop /deep/leaf/z: multi-hop referral
+        // must still finish immediately without waiting on the cached dead waiter.
+        let mut stream2 = r.resolve_stream([p_deep.clone(), p_dead.clone()]);
+        let (pubs2, mut first2) = time::timeout(Duration::from_secs(3), stream2.next())
+            .await
+            .expect("multi-hop healthy cluster must not wait on cached dead cluster")
+            .expect("stream must yield multi-hop healthy batch");
+        assert_eq!(first2.len(), 1);
+        let (got_path2, got_res2) = first2.pop().unwrap();
+        assert_eq!(got_path2, p_deep);
+        let resolved2 = got_res2.expect("deep path must resolve");
+        assert_eq!(resolved2.publishers.len(), 1);
+        assert_eq!(
+            pubs2[&PublisherKey::new(resolved2.resolver, resolved2.publishers[0].id)]
+                .addr,
+            pub_addr
+        );
+        drop(stream2);
+
+        // Now abort the blackhole listener so dead cluster fails with ECONNREFUSED,
+        // and verify full stream completion isolates the error to /dead/y only.
+        dead_accept.abort();
+        let _ = dead_accept.await;
+        let r_err = ResolverRead::new(
+            client_cfg("/", &[local_addr(root)]),
+            DesiredAuth::Anonymous,
+        );
+        let mut stream3 = r_err.resolve_stream([p_healthy.clone(), p_dead.clone()]);
+        let mut got_healthy = false;
+        let mut got_dead_err = false;
+        while let Some((_pubs, mut chunk)) = stream3.next().await {
+            for (path, res) in chunk.drain(..) {
+                if path == p_healthy {
+                    assert!(res.is_ok());
+                    got_healthy = true;
+                } else if path == p_dead {
+                    let err = res.expect_err("dead cluster path must error");
+                    let errs = err
+                        .downcast_ref::<ResolverErrors>()
+                        .expect("error must carry ResolverErrors");
+                    assert!(errs.contains(ResolverError::Unreachable));
+                    got_dead_err = true;
+                } else {
+                    panic!("unexpected path {path}");
+                }
+            }
+        }
+        assert!(got_healthy && got_dead_err);
     }
 }

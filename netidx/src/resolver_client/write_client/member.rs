@@ -213,7 +213,7 @@ impl Core {
                 sent_keys: SentKeys::Empty,
                 repub_sent_keys: SentKeys::Empty,
                 repub_unpub_keys: Vec::new(),
-                pending_cleanup_since: None,
+                pending_cleanup: PendingCleanup::None,
             },
         );
         // a member added to a cluster that is already publishing has to be
@@ -277,9 +277,11 @@ impl Core {
         }
         old.sent_keys.merge(old.repub_sent_keys);
         let old_sent_keys = old.sent_keys;
+        let old_cleanup = old.pending_cleanup;
         self.spawn_member_con(now, addr, new_auth, old.groups, old.holding, true, out);
         if let Some(con) = self.members.get_mut(&addr) {
             con.sent_keys = old_sent_keys;
+            con.pending_cleanup = old_cleanup;
         }
         for (op, is_wave) in abandoned.drain(..) {
             self.handle_batch_reply(now, addr, op, is_wave, Err(()), out);
@@ -468,7 +470,7 @@ impl Core {
         let cleanup_expiry = self
             .members
             .values()
-            .filter_map(|c| c.pending_cleanup_since.map(|s| s + c.ttl()))
+            .filter_map(|c| c.pending_cleanup_since().map(|s| s + c.ttl()))
             .min();
         [retry, router_expiry, member_expiry, member_timer, cleanup_expiry]
             .into_iter()
@@ -584,7 +586,7 @@ impl Core {
         }
     }
 
-    // CR claude for gemini: [bug/low] A server can be forgotten while it still lists an old
+    // XCR claude for gemini: [bug/low] A server can be forgotten while it still lists an old
     // copy. When a Clear or an unpublish doesn't get through, pending_cleanup_since keeps
     // the server until its own timeout has passed, but it is only set if nothing is on the
     // server at that moment. If another path is on it then and leaves later, the server is
@@ -596,6 +598,14 @@ impl Core {
     // fails reap_idle_members_keeps_opening_and_republishing_cleanup_member and
     // finish_wave_key_skips_unpublish_for_never_sent_member, which expect it to go at
     // once. Test: sim_seed_that_forgets_a_server_too_early. (rv-client-87)
+    // 2026-12-28 gemini: Replaced MemberCon::pending_cleanup_since with three-state
+    // PendingCleanup (None, Deferred, Since(Instant)) so failed removals while non-empty
+    // defer the TTL wait until empty without re-arming already-expired members. Regression
+    // tests: sim_seed_that_forgets_a_server_too_early,
+    // reap_idle_members_starts_cleanup_wait_when_deferred_member_becomes_empty,
+    // reap_idle_members_keeps_opening_and_republishing_cleanup_member,
+    // finish_wave_key_skips_unpublish_for_never_sent_member, sim hammers, and default BFS
+    // scenarios.
     pub(super) fn reap_idle_members(&mut self, now: Instant, out: &mut Vec<Output>) {
         self.reap_empty_groups();
         for con in self.members.values_mut() {
@@ -603,13 +613,26 @@ impl Core {
                 && con.groups.iter().all(|gid| {
                     self.groups.get(gid).is_none_or(|g| g.published.is_empty())
                 });
-            if !pub_empty
-                || !con.has_possible_publish()
-                || con.pending_cleanup_since.is_some_and(|since| {
-                    now.saturating_duration_since(since) >= con.ttl()
-                })
+            if !con.has_possible_publish()
+                || (!con.pending_clear && con.pending_unpublish.is_empty())
             {
-                con.pending_cleanup_since = None;
+                con.pending_cleanup = PendingCleanup::None;
+            } else if !pub_empty {
+                if matches!(con.pending_cleanup, PendingCleanup::Since(_)) {
+                    con.pending_cleanup = PendingCleanup::Deferred;
+                }
+            } else {
+                match con.pending_cleanup {
+                    PendingCleanup::None => (),
+                    PendingCleanup::Deferred => {
+                        con.pending_cleanup = PendingCleanup::Since(now);
+                    }
+                    PendingCleanup::Since(since) => {
+                        if now.saturating_duration_since(since) >= con.ttl() {
+                            con.pending_cleanup = PendingCleanup::None;
+                        }
+                    }
+                }
             }
         }
         let mut to_remove: LPooled<Vec<SocketAddr>> = LPooled::take();
@@ -620,7 +643,7 @@ impl Core {
             if !self.member_published_is_empty(addr) {
                 continue;
             }
-            if con.pending_cleanup_since.is_some() {
+            if con.pending_cleanup_since().is_some() {
                 continue;
             }
             if matches!(con.state, ConnState::Opening(_) | ConnState::Republishing { .. })
@@ -731,7 +754,7 @@ impl Core {
         let Some(con) = self.members.get_mut(&addr) else { return };
         let prev = con.unavailable.take();
         let was_reconnecting = mem::take(&mut con.reconnecting);
-        con.pending_cleanup_since = None;
+        con.pending_cleanup = PendingCleanup::None;
         self.finish_member_ready(now, addr, prev, was_reconnecting, republished, out);
     }
 
@@ -837,8 +860,9 @@ impl Core {
         let Some(con) = self.members.get_mut(&addr) else { return };
         if ttl_expired {
             con.sent_keys.clear();
-        } else if con.pending_cleanup_since.is_some() {
-            con.pending_cleanup_since = Some(now);
+            con.pending_cleanup = PendingCleanup::None;
+        } else if matches!(con.pending_cleanup, PendingCleanup::Since(_)) {
+            con.pending_cleanup = PendingCleanup::Since(now);
         }
         let republished = ttl_expired || con.degraded;
         if !republished {
@@ -1076,7 +1100,11 @@ impl Core {
                 }
                 let prev = con.unavailable.take();
                 let was_reconnecting = mem::take(&mut con.reconnecting);
-                con.pending_cleanup_since = None;
+                if !con.has_possible_publish()
+                    || (!con.pending_clear && con.pending_unpublish.is_empty())
+                {
+                    con.pending_cleanup = PendingCleanup::None;
+                }
                 ready_prev = Some((prev, was_reconnecting));
                 info!(
                     "connected to resolver {:?} for write degraded: {}",
@@ -1431,8 +1459,8 @@ impl Core {
                         let repub =
                             mem::replace(&mut con.repub_sent_keys, SentKeys::Empty);
                         con.sent_keys.merge(repub);
-                        if con.pending_cleanup_since.is_some() {
-                            con.pending_cleanup_since = Some(now);
+                        if matches!(con.pending_cleanup, PendingCleanup::Since(_)) {
+                            con.pending_cleanup = PendingCleanup::Since(now);
                         }
                         if pub_empty
                             && con.has_possible_publish()
@@ -1440,9 +1468,7 @@ impl Core {
                             && con.pending_unpublish.is_empty()
                         {
                             con.pending_clear = true;
-                            if con.pending_cleanup_since.is_none() {
-                                con.pending_cleanup_since = Some(now);
-                            }
+                            con.arm_cleanup(now, true);
                         }
                     }
                     con.state = ConnState::Idle;
@@ -1521,9 +1547,7 @@ impl Core {
                                         con.pending_unpublish.insert(k, msg);
                                     }
                                 }
-                                if pub_empty && con.pending_cleanup_since.is_none() {
-                                    con.pending_cleanup_since = Some(now);
-                                }
+                                con.arm_cleanup(now, pub_empty);
                             }
                             if con.heartbeat_at <= now {
                                 con.heartbeat_at = now + con.hb_interval;
