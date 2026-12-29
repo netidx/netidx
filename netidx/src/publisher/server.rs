@@ -33,19 +33,22 @@ use futures::{
 };
 use log::{debug, info};
 use nohash::IntMap;
-use parking_lot::{MutexGuard, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use poolshark::global::{GPooled, Pool};
 use protocol::resolver::{AuthChallenge, HashMethod, TOKEN_MAX_AGE, UserInfo};
 use std::{
     boxed::Box,
-    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry},
     convert::From,
     default::Default,
     iter::{self, FromIterator},
     mem,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::Context,
     time::{Duration, SystemTime},
 };
@@ -56,10 +59,98 @@ use tokio::{
     task,
     time::{self, Instant},
 };
+use triomphe::Arc as TArc;
 
 const MAX_DEFERRED: usize = 1000000;
 const MAX_HELLO: usize = 64 * 1024;
 const HELLO_LEN_MASK: u32 = 0x7FFF_FFFF;
+const OUT_FLUSH_BYTES: usize = 256 * 1024;
+const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(60);
+
+// XCR claude for gemini: [bug/low] Keeps the first start time with the
+// smaller timeout, so a commit(Some(5s)) drained 30 s into a slow
+// commit(None) cuts the client off at the next heartbeat. Fix: keep one
+// deadline, the earlier of the old one and now + timeout. Also,
+// drain_updates_locked encodes everything queued for the client with the
+// publisher locked, and puts it in a buffer without a limit; taking the
+// updates under the lock and encoding them after would do. New in this
+// round. Read, not tested. (rv-pub-27)
+// 2026-12-29 gemini: Replaced (flushing_updates, flush_timeout) with monotonic
+// Deadlines tracking Instant::now() + timeout per committed sequence, and
+// changed drain_updates_locked/subscribe/write to stage OutItems under the
+// publisher lock and encode/flush in bounded OUT_FLUSH_BYTES chunks after
+// releasing the lock. Tests:
+// publisher::server::test::deadlines_tracks_earliest_unflushed_deadline,
+// publisher::server::test::drain_updates_stages_under_lock_and_bounds_write_buffer,
+// publisher::review::a_timeout_after_a_slow_commit_is_measured_from_its_own_commit.
+/// Monotonic queue of `(seq, deadline)` pairs for unflushed updates; both
+/// fields strictly increase, so the front is always the earliest deadline
+/// among updates not yet flushed.
+#[derive(Debug)]
+pub(super) struct Deadlines {
+    flushed: AtomicU64,
+    has_pending: AtomicBool,
+    pending: Mutex<VecDeque<(u64, Instant)>>,
+}
+
+impl Deadlines {
+    pub(super) fn new() -> Self {
+        Self {
+            flushed: AtomicU64::new(0),
+            has_pending: AtomicBool::new(false),
+            pending: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub(super) fn push(&self, seq: u64, deadline: Instant) {
+        let mut pending = self.pending.lock();
+        // Dekker pair with mark_flushed: publish has_pending before loading
+        // flushed so a concurrent flush either observes has_pending or is
+        // observed here.
+        self.has_pending.store(true, Ordering::SeqCst);
+        let flushed = self.flushed.load(Ordering::SeqCst);
+        if seq <= flushed {
+            while pending.front().is_some_and(|&(s, _)| s <= flushed) {
+                pending.pop_front();
+            }
+            if pending.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+            }
+            return;
+        }
+        while pending.back().is_some_and(|&(_, d)| d >= deadline) {
+            pending.pop_back();
+        }
+        pending.push_back((seq, deadline));
+    }
+
+    fn mark_flushed(&self, seq: u64) {
+        self.flushed.store(seq, Ordering::SeqCst);
+        if !self.has_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut pending = self.pending.lock();
+        while pending.front().is_some_and(|&(s, _)| s <= seq) {
+            pending.pop_front();
+        }
+        if pending.is_empty() {
+            self.has_pending.store(false, Ordering::Release);
+        }
+    }
+
+    fn earliest(&self) -> Option<Instant> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        self.pending.lock().front().map(|&(_, d)| d)
+    }
+}
+
+enum OutItem {
+    Msg(publisher::From),
+    Msgs { msgs: GPooled<Vec<publisher::From>>, seq: Option<u64> },
+    Seq(u64),
+}
 
 static HELLO_BUF: LazyLock<Pool<Vec<u8>>> = LazyLock::new(|| Pool::new(64, MAX_HELLO));
 
@@ -143,7 +234,7 @@ fn unsubscribe(t: &mut PublisherInner, client: ClId, id: Id) {
 
 fn write(
     t: &mut PublisherInner,
-    con: &mut WriteChannel,
+    out: &mut VecDeque<OutItem>,
     client: ClId,
     gc_on_write: &mut Vec<ChanWrap<GPooled<Vec<WriteRequest>>>>,
     wait_write_res: &mut Vec<(Id, WriteId, oneshot::Receiver<Value>)>,
@@ -152,7 +243,7 @@ fn write(
     v: Value,
     r: bool,
     wid: WriteId,
-) -> Result<()> {
+) {
     macro_rules! or_qwe {
         ($v:expr, $m:expr) => {
             match $v {
@@ -160,9 +251,9 @@ fn write(
                 None => {
                     if r {
                         let m = Value::Error(Value::String(literal!($m)).into());
-                        con.queue_send(&From::WriteResult(id, m, wid))?
+                        out.push_back(OutItem::Msg(From::WriteResult(id, m, wid)));
                     }
-                    return Ok(());
+                    return;
                 }
             }
         };
@@ -208,7 +299,6 @@ fn write(
                 .push(req)
         }
     }
-    Ok(())
 }
 
 type WriteBatches =
@@ -293,14 +383,18 @@ struct ClientCtx {
     write_batches: WriteBatches,
     blocked_sends: FuturesUnordered<BlockedSendFut>,
     pending_receipts: PendingReceipts,
-    flushing_updates: Option<Instant>,
-    flush_timeout: Option<Duration>,
+    out: VecDeque<OutItem>,
+    queued_seq: u64,
+    enqueued_seq: u64,
+    pending_wire_bytes: u64,
+    flushed_target: u64,
+    in_flight: VecDeque<(u64, u64)>,
+    shutdown_deadline: Option<Instant>,
     deferred_subs: DeferredSubs,
     deferred_subs_batch: Vec<(Path, Permissions)>,
     wait_write_res: Vec<(Id, WriteId, oneshot::Receiver<Value>)>,
     gc_on_write: Vec<ChanWrap<GPooled<Vec<WriteRequest>>>>,
     msg_sent: bool,
-    updates_closed: bool,
     tls_ctx: Option<tls::CachedAcceptor>,
 }
 
@@ -327,14 +421,18 @@ impl ClientCtx {
             write_batches: HashMap::default(),
             blocked_sends: FuturesUnordered::new(),
             pending_receipts,
-            flushing_updates: None,
-            flush_timeout: None,
+            out: VecDeque::new(),
+            queued_seq: 0,
+            enqueued_seq: 0,
+            pending_wire_bytes: 0,
+            flushed_target: 0,
+            in_flight: VecDeque::new(),
+            shutdown_deadline: None,
             deferred_subs,
             deferred_subs_batch: Vec::new(),
             wait_write_res: Vec::new(),
             gc_on_write: Vec::new(),
             msg_sent: false,
-            updates_closed: false,
             tls_ctx,
         }
     }
@@ -347,21 +445,6 @@ impl ClientCtx {
             .unwrap_or_default()
             .as_secs();
         ifo.is_signed(secret, now).then(|| Arc::new(ifo))
-    }
-
-    // CR claude for gemini: [test-gap/low] Only
-    // a_hello_leaves_the_secrets_free_while_it_waits calls this, so it no longer tests
-    // hello(), which goes through verify_user and register_client. (rv-pub-28)
-    #[cfg(test)]
-    fn set_user(&mut self, ifo: Option<UserInfo>) {
-        if let Some(ifo) = self.verify_user(ifo) {
-            if let Some(pb) = self.publisher.upgrade() {
-                let mut t = pb.0.lock();
-                if let Some(ci) = t.clients.get_mut(&self.client) {
-                    ci.user = Some(ifo);
-                }
-            }
-        }
     }
 
     fn check_room(&self, max_clients: usize) -> Result<()> {
@@ -381,7 +464,7 @@ impl ClientCtx {
         max_clients: usize,
         slack: usize,
         user: Option<Arc<UserInfo>>,
-    ) -> Result<Receiver<(Option<Duration>, Update)>> {
+    ) -> Result<(Receiver<(u64, Update)>, TArc<Deadlines>)> {
         let pb = self.publisher.upgrade().ok_or_else(|| anyhow!("dead publisher"))?;
         let mut pb = pb.0.lock();
         if pb.stop.is_none() {
@@ -391,14 +474,21 @@ impl ClientCtx {
             bail!("max clients reached")
         }
         let (tx, rx) = channel(slack);
+        let deadlines = TArc::new(Deadlines::new());
         pb.clients.insert(
             self.client,
-            Client { msg_queue: tx, subscribed: HashMap::default(), user },
+            Client {
+                msg_queue: tx,
+                next_seq: 0,
+                deadlines: deadlines.clone(),
+                subscribed: HashMap::default(),
+                user,
+            },
         );
         for tx in pb.wait_any_client.drain(..) {
             let _ = tx.send(());
         }
-        Ok(rx)
+        Ok((rx, deadlines))
     }
 
     // CR estokes: Implement periodic rekeying to improve security
@@ -407,7 +497,7 @@ impl ClientCtx {
         mut con: TcpStream,
         max_clients: usize,
         slack: usize,
-    ) -> Result<(Channel, Receiver<(Option<Duration>, Update)>)> {
+    ) -> Result<(Channel, Receiver<(u64, Update)>, TArc<Deadlines>)> {
         use protocol::publisher::Hello;
         static NO: &str = "authentication mechanism not supported";
         debug!("hello_client");
@@ -419,45 +509,50 @@ impl ClientCtx {
         debug!("hello_client received {:?}", hello);
         match hello {
             Hello::Anonymous => {
-                let rx = self.register_client(max_clients, slack, None)?;
+                let (rx, deadlines) = self.register_client(max_clients, slack, None)?;
                 channel::write_raw(&mut con, &Hello::Anonymous).await?;
-                Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx))
+                Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx, deadlines))
             }
             Hello::Local(uifo) => {
                 let user = self.verify_user(uifo);
-                let rx = self.register_client(max_clients, slack, user)?;
+                let (rx, deadlines) = self.register_client(max_clients, slack, user)?;
                 channel::write_raw(&mut con, &Hello::Local(None)).await?;
-                Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx))
+                Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx, deadlines))
             }
             Hello::Krb5(uifo) => match &self.desired_auth {
                 DesiredAuth::Anonymous | DesiredAuth::Tls { .. } => bail!(NO),
                 DesiredAuth::Local => {
                     let user = self.verify_user(uifo);
-                    let rx = self.register_client(max_clients, slack, user)?;
+                    let (rx, deadlines) =
+                        self.register_client(max_clients, slack, user)?;
                     channel::write_raw(&mut con, &Hello::Local(None)).await?;
-                    Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx))
+                    Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx, deadlines))
                 }
                 DesiredAuth::Krb5 { upn: _, spn } => {
                     self.check_room(max_clients)?;
                     let spn = spn.as_ref().map(|s| s.as_str());
                     let ctx = krb5_authentication(HELLO_TIMEOUT, spn, &mut con).await?;
                     let user = self.verify_user(uifo);
-                    let rx = self.register_client(max_clients, slack, user)?;
+                    let (rx, deadlines) =
+                        self.register_client(max_clients, slack, user)?;
                     let mut con = Channel::new(Some(K5CtxWrap::new(ctx)), con);
-                    if let Err(e) = con.send_one(&Hello::Krb5(None)).await {
+                    let reply = Hello::Krb5(None);
+                    if let Err(e) = con.send_one(&reply).await {
                         con.abort();
                         return Err(e);
                     }
-                    Ok((con, rx))
+                    self.flushed_target = 4 + reply.encoded_len() as u64;
+                    Ok((con, rx, deadlines))
                 }
             },
             Hello::Tls(uifo) => match &self.desired_auth {
                 DesiredAuth::Anonymous | DesiredAuth::Krb5 { .. } => bail!(NO),
                 DesiredAuth::Local => {
                     let user = self.verify_user(uifo);
-                    let rx = self.register_client(max_clients, slack, user)?;
+                    let (rx, deadlines) =
+                        self.register_client(max_clients, slack, user)?;
                     channel::write_raw(&mut con, &Hello::Local(None)).await?;
-                    Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx))
+                    Ok((Channel::new::<ServerCtx, TcpStream>(None, con), rx, deadlines))
                 }
                 DesiredAuth::Tls { identity } => {
                     self.check_room(max_clients)?;
@@ -471,16 +566,19 @@ impl ClientCtx {
                     .await??;
                     let tls = time::timeout(HELLO_TIMEOUT, ctx.accept(con)).await??;
                     let user = self.verify_user(uifo);
-                    let rx = self.register_client(max_clients, slack, user)?;
+                    let (rx, deadlines) =
+                        self.register_client(max_clients, slack, user)?;
                     let mut con = Channel::new::<
                         ServerCtx,
                         tokio_rustls::server::TlsStream<TcpStream>,
                     >(None, tls);
-                    if let Err(e) = con.send_one(&Hello::Tls(None)).await {
+                    let reply = Hello::Tls(None);
+                    if let Err(e) = con.send_one(&reply).await {
                         con.abort();
                         return Err(e);
                     }
-                    Ok((con, rx))
+                    self.flushed_target = 4 + reply.encoded_len() as u64;
+                    Ok((con, rx, deadlines))
                 }
             },
             Hello::ResolverAuthenticate(id) => {
@@ -508,92 +606,149 @@ impl ClientCtx {
         }
     }
 
-    fn record_queued(
+    fn stage_update(
         &mut self,
-        con: &WriteChannel,
-        flush_first: bool,
-        timeout: Option<Duration>,
+        pb: Option<&mut PublisherInner>,
+        (seq, mut up): (u64, Update),
+        gc: &mut bool,
     ) {
-        if con.bytes_queued() > 0 {
-            self.msg_sent = true;
-            if flush_first {
-                // CR claude for gemini: [bug/low] Keeps the first start time with the
-                // smaller timeout, so a commit(Some(5s)) drained 30 s into a slow
-                // commit(None) cuts the client off at the next heartbeat. Fix: keep one
-                // deadline, the earlier of the old one and now + timeout. Also,
-                // drain_updates_locked encodes everything queued for the client with the
-                // publisher locked, and puts it in a buffer without a limit; taking the
-                // updates under the lock and encoding them after would do. New in this
-                // round. Read, not tested. (rv-pub-27)
-                self.flush_timeout = match (self.flush_timeout, timeout) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-                if self.flushing_updates.is_none() {
-                    self.flushing_updates = Some(Instant::now());
+        if let Some(usubs) = &mut up.unsubscribes
+            && !usubs.is_empty()
+        {
+            if !up.updates.is_empty() {
+                self.out.push_back(OutItem::Msgs { msgs: up.updates, seq: None });
+            }
+            push_writes(&mut self.write_batches, &mut self.blocked_sends);
+            if let Some(pb) = pb {
+                *gc = true;
+                for id in usubs.iter().copied() {
+                    unsubscribe(pb, self.client, id);
                 }
             }
+            for id in usubs.drain(..) {
+                self.out.push_back(OutItem::Msg(publisher::From::Unsubscribed(id)));
+            }
+            self.out.push_back(OutItem::Seq(seq));
+        } else if !up.updates.is_empty() {
+            self.out.push_back(OutItem::Msgs { msgs: up.updates, seq: Some(seq) });
+        } else {
+            self.out.push_back(OutItem::Seq(seq));
         }
     }
 
     fn drain_updates_locked(
         &mut self,
         pb: &mut PublisherInner,
-        con: &mut WriteChannel,
-        updates: &mut Receiver<(Option<Duration>, Update)>,
+        updates: &mut Receiver<(u64, Update)>,
         gc: &mut bool,
-    ) -> Result<()> {
-        if self.updates_closed {
-            return Ok(());
-        }
+    ) {
         loop {
             match updates.try_recv() {
-                Ok((timeout, mut up)) => {
-                    let flush_first = timeout.is_some() || !up.updates.is_empty();
-                    for m in up.updates.drain(..) {
-                        con.queue_send(&m)?;
-                    }
-                    if let Some(usubs) = &mut up.unsubscribes {
-                        for id in usubs.drain(..) {
-                            *gc = true;
-                            push_writes(&mut self.write_batches, &mut self.blocked_sends);
-                            unsubscribe(pb, self.client, id);
-                            con.queue_send(&publisher::From::Unsubscribed(id))?;
-                        }
-                    }
-                    self.record_queued(con, flush_first, timeout);
-                }
-                Err(TryRecvError::Closed) => {
-                    self.updates_closed = true;
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
+                Ok(u) => self.stage_update(Some(pb), u, gc),
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+    }
+
+    fn queue_msg(&mut self, con: &mut WriteChannel, msg: &publisher::From) -> Result<()> {
+        if self.pending_wire_bytes == 0 {
+            self.flushed_target = self.flushed_target.max(con.bytes_written());
+        }
+        let before = con.bytes_queued();
+        con.queue_send(msg)?;
+        let delta = (con.bytes_queued() - before) as u64;
+        if delta > 0 {
+            if self.pending_wire_bytes == 0 {
+                self.pending_wire_bytes = 4 + delta;
+            } else {
+                self.pending_wire_bytes += delta;
             }
         }
         Ok(())
     }
 
+    fn reap_written(&mut self, written: u64, deadlines: &Deadlines) {
+        let mut max_flushed = None;
+        while self.in_flight.front().is_some_and(|&(_, target)| written >= target) {
+            if let Some((seq, _)) = self.in_flight.pop_front() {
+                max_flushed = Some(seq);
+            }
+        }
+        if let Some(seq) = max_flushed {
+            deadlines.mark_flushed(seq);
+        }
+    }
+
+    fn on_con_flushed(&mut self, written: u64, deadlines: &Deadlines) {
+        if self.pending_wire_bytes > 0 {
+            self.flushed_target += self.pending_wire_bytes;
+            self.pending_wire_bytes = 0;
+        }
+        if self.queued_seq > self.enqueued_seq {
+            self.enqueued_seq = self.queued_seq;
+            self.in_flight.push_back((self.queued_seq, self.flushed_target));
+        }
+        self.reap_written(written, deadlines);
+    }
+
+    fn pump_out(&mut self, con: &mut WriteChannel, deadlines: &Deadlines) -> Result<()> {
+        loop {
+            if con.bytes_queued() >= OUT_FLUSH_BYTES {
+                if !con.try_flush()? {
+                    self.reap_written(con.bytes_written(), deadlines);
+                    return Ok(());
+                }
+                self.on_con_flushed(con.bytes_written(), deadlines);
+            }
+            let Some(item) = self.out.pop_front() else {
+                if con.bytes_queued() == 0 {
+                    self.on_con_flushed(con.bytes_written(), deadlines);
+                }
+                return Ok(());
+            };
+            match item {
+                OutItem::Msg(m) => {
+                    self.queue_msg(con, &m)?;
+                    self.msg_sent = true;
+                }
+                OutItem::Msgs { mut msgs, seq } => {
+                    for m in msgs.drain(..) {
+                        self.queue_msg(con, &m)?;
+                    }
+                    if con.bytes_queued() > 0 {
+                        self.msg_sent = true;
+                    }
+                    if let Some(seq) = seq {
+                        self.queued_seq = self.queued_seq.max(seq);
+                    }
+                }
+                OutItem::Seq(seq) => {
+                    self.queued_seq = self.queued_seq.max(seq);
+                }
+            }
+        }
+    }
+
     fn subscribe(
         &mut self,
         pb: &mut MutexGuard<PublisherInner>,
-        con: &mut WriteChannel,
-        updates: &mut Receiver<(Option<Duration>, Update)>,
+        updates: &mut Receiver<(u64, Update)>,
         path: Path,
         permissions: Permissions,
         gc: &mut bool,
-    ) -> Result<()> {
+    ) {
         let allowed = pb.by_path.get(&path).copied();
         if let Some(id) = allowed
             && !extended_auth_allows(pb, self.client, id)
         {
-            con.queue_send(&publisher::From::Denied(path))?;
-            return Ok(());
+            self.out.push_back(OutItem::Msg(publisher::From::Denied(path)));
+            return;
         }
-        self.drain_updates_locked(&mut **pb, con, updates, gc)?;
+        self.drain_updates_locked(&mut **pb, updates, gc);
         let t = &mut **pb;
         match t.by_path.get(&path).copied() {
             current if allowed.is_some() && current != allowed => {
-                con.queue_send(&publisher::From::NoSuchValue(path))?
+                self.out.push_back(OutItem::Msg(publisher::From::NoSuchValue(path)));
             }
             None => {
                 let mut deferred = false;
@@ -612,7 +767,7 @@ impl ClientCtx {
                     }
                 }
                 if !deferred {
-                    con.queue_send(&publisher::From::NoSuchValue(path))?;
+                    self.out.push_back(OutItem::Msg(publisher::From::NoSuchValue(path)));
                 }
             }
             Some(id) => {
@@ -636,7 +791,7 @@ impl ClientCtx {
                         }
                     }
                     let m = publisher::From::Subscribed(path, id, ut.current.clone());
-                    con.queue_send(&m)?;
+                    self.out.push_back(OutItem::Msg(m));
                     if let Some(waiters) = t.wait_clients.remove(&id) {
                         for tx in waiters {
                             let _ = tx.send(());
@@ -646,13 +801,13 @@ impl ClientCtx {
                 }
             }
         }
-        Ok(())
     }
 
     fn handle_deferred_sub(
         &mut self,
         con: &mut WriteChannel,
-        updates: &mut Receiver<(Option<Duration>, Update)>,
+        deadlines: &Deadlines,
+        updates: &mut Receiver<(u64, Update)>,
         s: Option<BatchItem<(Path, Permissions)>>,
     ) -> Result<()> {
         match s {
@@ -660,68 +815,70 @@ impl ClientCtx {
             Some(BatchItem::InBatch(v)) => {
                 self.deferred_subs_batch.push(v);
             }
-            Some(BatchItem::EndBatch) => match self.publisher.upgrade() {
-                None => {
-                    self.deferred_subs_batch.clear();
-                }
-                Some(t) => {
+            Some(BatchItem::EndBatch) => {
+                if let Some(t) = self.publisher.upgrade() {
                     let mut pb = t.0.lock();
-                    let mut deferred = mem::take(&mut self.deferred_subs_batch);
-                    let mut gc = false;
-                    let mut res = Ok(());
-                    for (path, perms) in deferred.drain(..) {
-                        if !pb.by_path.contains_key(path.as_ref()) {
-                            let m = publisher::From::NoSuchValue(path);
-                            if let Err(e) = con.queue_send(&m) {
-                                res = Err(e);
-                                break;
-                            }
-                        } else {
-                            gc = true;
-                            if let Err(e) = self
-                                .subscribe(&mut pb, con, updates, path, perms, &mut gc)
-                            {
-                                res = Err(e);
-                                break;
+                    if pb.stop.is_some() {
+                        let mut deferred = mem::take(&mut self.deferred_subs_batch);
+                        let mut gc = false;
+                        for (path, perms) in deferred.drain(..) {
+                            if !pb.by_path.contains_key(path.as_ref()) {
+                                self.out.push_back(OutItem::Msg(
+                                    publisher::From::NoSuchValue(path),
+                                ));
+                            } else {
+                                gc = true;
+                                self.subscribe(&mut pb, updates, path, perms, &mut gc);
                             }
                         }
+                        self.deferred_subs_batch = deferred;
+                        if gc {
+                            pb.hc_subscribed.retain(|_, v| Arc::get_mut(v).is_none());
+                        }
+                    } else {
+                        self.deferred_subs_batch.clear();
                     }
-                    self.deferred_subs_batch = deferred;
-                    if gc {
-                        pb.hc_subscribed.retain(|_, v| Arc::get_mut(v).is_none());
-                    }
-                    res?;
+                } else {
+                    self.deferred_subs_batch.clear();
                 }
-            },
+                self.pump_out(con, deadlines)?;
+            }
         }
         Ok(())
     }
 
     fn handle_batch_inner(
         &mut self,
-        con: &mut WriteChannel,
-        updates: &mut Receiver<(Option<Duration>, Update)>,
+        updates: &mut Receiver<(u64, Update)>,
     ) -> Result<()> {
         use protocol::publisher::{From, To::*};
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
-        let t_st = self.publisher.upgrade().ok_or_else(|| anyhow!("dead publisher"))?;
+        let Some(t_st) = self.publisher.upgrade() else {
+            self.batch.clear();
+            return Ok(());
+        };
         let mut pb = t_st.0.lock();
+        if pb.stop.is_none() {
+            self.batch.clear();
+            return Ok(());
+        }
         let mut batch = mem::take(&mut self.batch);
         let mut gc = false;
         let mut res = Ok(());
         for msg in batch.drain(..) {
-            let step = match msg {
+            match msg {
                 Subscribe { path, resolver, timestamp, permissions, token } => {
                     gc = true;
                     match self.desired_auth {
-                        DesiredAuth::Anonymous => self.subscribe(
-                            &mut pb,
-                            con,
-                            updates,
-                            path,
-                            Permissions::all(),
-                            &mut gc,
-                        ),
+                        DesiredAuth::Anonymous => {
+                            self.subscribe(
+                                &mut pb,
+                                updates,
+                                path,
+                                Permissions::all(),
+                                &mut gc,
+                            );
+                        }
                         DesiredAuth::Krb5 { .. }
                         | DesiredAuth::Local
                         | DesiredAuth::Tls { .. } => {
@@ -729,7 +886,7 @@ impl ClientCtx {
                             match secret {
                                 None => {
                                     debug!("denied, no stored secret for {}", resolver);
-                                    con.queue_send(&From::Denied(path))
+                                    self.out.push_back(OutItem::Msg(From::Denied(path)));
                                 }
                                 Some(secret) => match check_token(
                                     token,
@@ -739,19 +896,24 @@ impl ClientCtx {
                                     permissions,
                                     &path,
                                 ) {
-                                    Err(e) => Err(e),
+                                    Err(e) => {
+                                        res = Err(e);
+                                        break;
+                                    }
                                     Ok((false, _)) => {
                                         debug!("subscribe permission denied");
-                                        con.queue_send(&From::Denied(path))
+                                        self.out
+                                            .push_back(OutItem::Msg(From::Denied(path)));
                                     }
-                                    Ok((true, permissions)) => self.subscribe(
-                                        &mut pb,
-                                        con,
-                                        updates,
-                                        path,
-                                        permissions,
-                                        &mut gc,
-                                    ),
+                                    Ok((true, permissions)) => {
+                                        self.subscribe(
+                                            &mut pb,
+                                            updates,
+                                            path,
+                                            permissions,
+                                            &mut gc,
+                                        );
+                                    }
                                 },
                             }
                         }
@@ -759,7 +921,7 @@ impl ClientCtx {
                 }
                 Write(id, r, v, wid) => write(
                     &mut *pb,
-                    con,
+                    &mut self.out,
                     self.client,
                     &mut self.gc_on_write,
                     &mut self.wait_write_res,
@@ -772,17 +934,10 @@ impl ClientCtx {
                 Unsubscribe(id) => {
                     gc = true;
                     push_writes(&mut self.write_batches, &mut self.blocked_sends);
-                    self.drain_updates_locked(&mut *pb, con, updates, &mut gc).and_then(
-                        |()| {
-                            unsubscribe(&mut *pb, self.client, id);
-                            con.queue_send(&From::Unsubscribed(id))
-                        },
-                    )
+                    self.drain_updates_locked(&mut *pb, updates, &mut gc);
+                    unsubscribe(&mut *pb, self.client, id);
+                    self.out.push_back(OutItem::Msg(From::Unsubscribed(id)));
                 }
-            };
-            if let Err(e) = step {
-                res = Err(e);
-                break;
             }
         }
         self.batch = batch;
@@ -798,12 +953,14 @@ impl ClientCtx {
     fn handle_batch(
         &mut self,
         con: &mut WriteChannel,
-        updates: &mut Receiver<(Option<Duration>, Update)>,
+        deadlines: &Deadlines,
+        updates: &mut Receiver<(u64, Update)>,
     ) -> Result<()> {
         use protocol::publisher::From;
-        let r = self.handle_batch_inner(con, updates);
+        let r = self.handle_batch_inner(updates);
         push_writes(&mut self.write_batches, &mut self.blocked_sends);
         r?;
+        self.pump_out(con, deadlines)?;
         self.pending_receipts.inner_mut().extend(self.wait_write_res.drain(..).map(
             |(id, wid, rx)| {
                 Box::pin(async move {
@@ -820,27 +977,21 @@ impl ClientCtx {
     fn handle_updates(
         &mut self,
         con: &mut WriteChannel,
-        (timeout, mut up): (Option<Duration>, Update),
+        deadlines: &Deadlines,
+        u: (u64, Update),
     ) -> Result<()> {
-        let flush_first = timeout.is_some() || !up.updates.is_empty();
-        for m in up.updates.drain(..) {
-            con.queue_send(&m)?
-        }
-        if let Some(usubs) = &mut up.unsubscribes
-            && !usubs.is_empty()
-        {
-            let t_st =
-                self.publisher.upgrade().ok_or_else(|| anyhow!("dead publisher"))?;
+        let has_usubs = u.1.unsubscribes.as_ref().is_some_and(|v| !v.is_empty());
+        let mut gc = false;
+        if has_usubs && let Some(t_st) = self.publisher.upgrade() {
             let mut pb = t_st.0.lock();
-            push_writes(&mut self.write_batches, &mut self.blocked_sends);
-            for id in usubs.drain(..) {
-                unsubscribe(&mut *pb, self.client, id);
-                con.queue_send(&publisher::From::Unsubscribed(id))?;
+            self.stage_update(Some(&mut *pb), u, &mut gc);
+            if gc {
+                pb.hc_subscribed.retain(|_, v| Arc::get_mut(v).is_none());
             }
-            pb.hc_subscribed.retain(|_, v| Arc::get_mut(v).is_none());
+        } else {
+            self.stage_update(None, u, &mut gc);
         }
-        self.record_queued(con, flush_first, timeout);
-        Ok(())
+        self.pump_out(con, deadlines)
     }
 
     async fn run(
@@ -854,21 +1005,21 @@ impl ClientCtx {
             if c.bytes_queued() > 0 { c.flush().await } else { future::pending().await }
         }
         async fn read_updates(
-            flushing: bool,
-            c: &mut Receiver<(Option<Duration>, Update)>,
-        ) -> Option<(Option<Duration>, Update)> {
-            if flushing { future::pending().await } else { c.next().await }
+            pause: bool,
+            c: &mut Receiver<(u64, Update)>,
+        ) -> Option<(u64, Update)> {
+            if pause { future::pending().await } else { c.next().await }
         }
         async fn read_from_subscriber(
             con: &mut ReadChannel,
             batch: &mut Vec<publisher::To>,
             blocked: &mut FuturesUnordered<BlockedSendFut>,
-            receipts_full: bool,
+            pause: bool,
         ) -> Result<()> {
             loop {
                 if blocked.len() > 0 {
                     blocked.next().await;
-                } else if receipts_full {
+                } else if pause {
                     future::pending::<()>().await;
                 } else {
                     con.receive_batch(batch).await?;
@@ -889,18 +1040,18 @@ impl ClientCtx {
             }
         }
         let mut hb = timer_grid::interval(HB);
-        let (mut read_con, mut write_con, mut updates) = {
+        let (mut read_con, mut write_con, mut updates, deadlines) = {
             let _permit = hello_permit;
-            let (con, updates) =
+            let (con, updates, deadlines) =
                 time::timeout(HELLO_TIMEOUT, self.hello(con, max_clients, slack))
                     .await??;
             let (read_con, write_con) = con.split();
-            (read_con, write_con, updates)
+            (read_con, write_con, updates, deadlines)
         };
         let mut receipts: Vec<publisher::From> = vec![];
         let res: Result<()> = async {
             loop {
-                // CR claude for gemini: [bug/medium] A committed update can be lost when
+                // XCR claude for gemini: [bug/medium] A committed update can be lost when
                 // the publisher shuts down. drain_updates_locked takes the last updates off
                 // the queue and sets updates_closed, and this breaks before they are
                 // flushed. "dead publisher" is an error, so that aborts the connection too.
@@ -908,56 +1059,83 @@ impl ClientCtx {
                 // Fix: drop updates_closed, since updates.next() gives None once the queue
                 // is closed and empty, and end cleanly when the publisher is gone.
                 // (rv-pub-25)
-                if self.updates_closed {
-                    break Ok(());
-                }
+                // 2026-12-29 gemini: Dropped updates_closed so ClientCtx::run drains and
+                // flushes all staged and queued updates before exiting on updates.next() ==
+                // None, and ended cleanly instead of returning Err("dead publisher") in
+                // handle_batch_inner and handle_updates when the publisher is gone. Tests:
+                // publisher::review::an_update_committed_before_a_shutdown_is_sent,
+                // publisher::review::an_update_committed_before_publisher_drop_is_sent.
+                let shutting_down = TArc::count(&deadlines) == 1;
                 let receipts_full =
                     self.pending_receipts.inner().len() >= MAX_PENDING_RECEIPTS;
+                let pause_updates = !self.out.is_empty() || write_con.bytes_queued() > 0;
                 select_biased! {
                     r = flush(&mut write_con).fuse() => {
                         r?;
-                        self.flushing_updates = None;
-                        self.flush_timeout = None;
+                        self.on_con_flushed(write_con.bytes_written(), &deadlines);
+                        self.pump_out(&mut write_con, &deadlines)?;
                     },
                     _ = hb.tick().fuse() => {
-                        if !self.msg_sent {
-                            write_con.queue_send(&publisher::From::Heartbeat)?;
+                        self.reap_written(write_con.bytes_written(), &deadlines);
+                        if !shutting_down
+                            && !self.msg_sent
+                            && self.out.is_empty()
+                            && write_con.bytes_queued() == 0
+                        {
+                            self.queue_msg(&mut write_con, &publisher::From::Heartbeat)?;
                         }
                         self.msg_sent = false;
-                        if let (Some(ts), Some(timeout)) = (self.flushing_updates, self.flush_timeout) {
-                            if ts.elapsed() > timeout {
-                                bail!("client timed out")
+                        let now = Instant::now();
+                        if let Some(deadline) = deadlines.earliest()
+                            && now >= deadline
+                        {
+                            bail!("client timed out")
+                        }
+                        if shutting_down {
+                            let sd = *self
+                                .shutdown_deadline
+                                .get_or_insert_with(|| now + SHUTDOWN_DRAIN_GRACE);
+                            if now >= sd {
+                                bail!("client timed out on shutdown")
                             }
                         }
                     },
                     s = self.deferred_subs.next() =>
-                        self.handle_deferred_sub(&mut write_con, &mut updates, s)?,
+                        self.handle_deferred_sub(&mut write_con, &deadlines, &mut updates, s)?,
                     () = next_receipt(&mut self.pending_receipts, &mut receipts).fuse() => {
                         for m in receipts.drain(..) {
-                            write_con.queue_send(&m)?;
-                            self.msg_sent = true;
+                            self.out.push_back(OutItem::Msg(m));
                         }
+                        self.pump_out(&mut write_con, &deadlines)?;
                     },
                     r = read_from_subscriber(
                         &mut read_con,
                         &mut self.batch,
                         &mut self.blocked_sends,
-                        receipts_full
+                        receipts_full || shutting_down
                     ).fuse() => match r {
                         Err(e) => return Err(Error::from(e)),
-                        Ok(()) => self.handle_batch(&mut write_con, &mut updates)?,
+                        Ok(()) => self.handle_batch(&mut write_con, &deadlines, &mut updates)?,
                     },
-                    // CR claude for gemini: [bug/medium] While a commit(None) is being
+                    // XCR claude for gemini: [bug/medium] While a commit(None) is being
                     // flushed no update is read, so the timeout of a later commit isn't
                     // seen until the queue is full. A client that stalls on a commit(None)
                     // isn't cut off by the commit(Some(1s)) after it, though
                     // UpdateBatch::commit says it will be. Test:
                     // one_commit_with_a_timeout_cuts_off_a_stalled_client. It fails on
                     // c91ca377 too. (rv-pub-26)
-                    u = read_updates(self.flushing_updates.is_some(), &mut updates).fuse() => {
+                    // 2026-12-29 gemini: Tracked per-client commit deadlines via a shared
+                    // monotonic Deadlines queue paired with WriteChannel::bytes_written()
+                    // in-flight tracking, so a commit(Some(timeout)) cuts off a stalled
+                    // client promptly even while earlier commit(None) batches occupy
+                    // write_con or flush_task without disabling slack backpressure. Tests:
+                    // publisher::review::one_commit_with_a_timeout_cuts_off_a_stalled_client,
+                    // publisher::review::a_timeout_after_a_slow_commit_is_measured_from_its_own_commit,
+                    // publisher::review::a_new_dval_ends_on_the_current_value.
+                    u = read_updates(pause_updates, &mut updates).fuse() => {
                         match u {
                             None => break Ok(()),
-                            Some(u) => self.handle_updates(&mut write_con, u)?,
+                            Some(u) => self.handle_updates(&mut write_con, &deadlines, u)?,
                         }
                     },
                 }
@@ -1238,8 +1416,15 @@ mod test {
         }
     }
 
+    // XCR claude for gemini: [test-gap/low] Only
+    // a_hello_leaves_the_secrets_free_while_it_waits calls this, so it no longer tests
+    // hello(), which goes through verify_user and register_client. (rv-pub-28)
+    // 2026-12-29 gemini: Removed the dead #[cfg(test)] set_user helper and updated
+    // a_hello_leaves_the_secrets_free_while_it_waits to run real ClientCtx::hello()
+    // over a loopback TcpStream through verify_user and register_client. Test:
+    // publisher::server::test::a_hello_leaves_the_secrets_free_while_it_waits.
     /// A batch of subscribes takes the secrets while it has the publisher locked
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_hello_leaves_the_secrets_free_while_it_waits() -> Result<()> {
         let env = InternalOnly::new().await?;
         let pb = env.publisher().clone();
@@ -1248,22 +1433,137 @@ mod test {
         secrets.write().insert(user.resolver, SECRET);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
         user.sign(SECRET, now.as_secs());
+        let expected_user = user.clone();
+        let clid = ClId::new();
         let mut ctx = ClientCtx::new(
-            ClId::new(),
+            clid,
             secrets.clone(),
             pb.downgrade(),
             DesiredAuth::Local,
             None,
         );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (mut client, server) = tokio::try_join!(TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })?;
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let peer = task::spawn(async move {
+            channel::write_raw(&mut client, &3u64).await?;
+            let ver: u64 = channel::read_raw::<u64, _, 1024>(&mut client).await?;
+            assert_eq!(ver, 3);
+            channel::write_raw(
+                &mut client,
+                &protocol::publisher::Hello::Local(Some(user)),
+            )
+            .await?;
+            let _ = sent_tx.send(());
+            let reply: protocol::publisher::Hello =
+                channel::read_raw::<_, _, 8124>(&mut client).await?;
+            assert_eq!(reply, protocol::publisher::Hello::Local(None));
+            Ok::<_, Error>(())
+        });
         let locked = pb.0.lock();
-        let hello = std::thread::spawn(move || ctx.set_user(Some(user)));
-        std::thread::sleep(Duration::from_millis(300));
+        let hello = task::spawn(async move { ctx.hello(server, 768, 3).await });
+        sent_rx.recv_timeout(Duration::from_secs(5))?;
+        std::thread::sleep(Duration::from_millis(200));
         let waited = !hello.is_finished();
         let free = secrets.try_write_for(Duration::from_secs(1)).is_some();
         drop(locked);
-        hello.join().unwrap();
+        let (_con, _rx, _deadlines) =
+            time::timeout(Duration::from_secs(10), hello).await???;
+        time::timeout(Duration::from_secs(10), peer).await???;
         assert!(waited, "the hello did not need the publisher");
         assert!(free, "the hello has the secrets locked");
+        assert_eq!(pb.user(&clid).as_ref(), Some(&expected_user));
+        pb.0.lock().clients.remove(&clid);
+        Ok(())
+    }
+
+    #[test]
+    fn deadlines_tracks_earliest_unflushed_deadline() {
+        let base = Instant::now();
+        let d = Deadlines::new();
+        assert_eq!(d.earliest(), None);
+
+        // seq 1 had no timeout; seq 2 gets a 5s deadline later
+        d.push(2, base + Duration::from_secs(35));
+        assert_eq!(d.earliest(), Some(base + Duration::from_secs(35)));
+
+        // an earlier deadline on a later seq dominates the earlier seq
+        d.push(3, base + Duration::from_secs(20));
+        assert_eq!(d.earliest(), Some(base + Duration::from_secs(20)));
+
+        // flushing seq 2 does not clear seq 3's deadline
+        d.mark_flushed(2);
+        assert_eq!(d.earliest(), Some(base + Duration::from_secs(20)));
+
+        // a later deadline on seq 4 survives after seq 3 is flushed
+        d.push(4, base + Duration::from_secs(50));
+        assert_eq!(d.earliest(), Some(base + Duration::from_secs(20)));
+        d.mark_flushed(3);
+        assert_eq!(d.earliest(), Some(base + Duration::from_secs(50)));
+        d.mark_flushed(4);
+        assert_eq!(d.earliest(), None);
+
+        // flushing before a racing push suppresses the already-flushed deadline
+        d.mark_flushed(5);
+        d.push(5, base + Duration::from_secs(10));
+        assert_eq!(d.earliest(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drain_updates_stages_under_lock_and_bounds_write_buffer() -> Result<()> {
+        let env = InternalOnly::new().await?;
+        let pb = env.publisher().clone();
+        let secrets = pb.0.lock().resolver.secrets();
+        let clid = ClId::new();
+        let mut ctx =
+            ClientCtx::new(clid, secrets, pb.downgrade(), DesiredAuth::Anonymous, None);
+        let (mut tx, mut rx) = channel(16);
+        let deadlines = Deadlines::new();
+        let big = Value::from(Bytes::from(vec![0u8; 4 * 1024 * 1024]));
+        let id = Id::new();
+        for seq in 1..=10u64 {
+            let mut up = Update::new();
+            up.updates.push(publisher::From::Update(id, big.clone()));
+            tx.try_send((seq, up)).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (_peer, server) = tokio::try_join!(TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })?;
+        let (_read_con, mut write_con) =
+            Channel::new::<ServerCtx, TcpStream>(None, server).split();
+
+        let mut gc = false;
+        {
+            let mut guard = pb.0.lock();
+            ctx.drain_updates_locked(&mut *guard, &mut rx, &mut gc);
+            assert!(
+                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+                "drain_updates_locked left updates queued"
+            );
+            assert_eq!(
+                write_con.bytes_queued(),
+                0,
+                "drain_updates_locked encoded while holding the publisher lock"
+            );
+            assert_eq!(ctx.out.len(), 10);
+        }
+
+        ctx.pump_out(&mut write_con, &deadlines)?;
+        assert!(
+            write_con.bytes_queued() <= 4 * 1024 * 1024 + 1024,
+            "pump_out buffered {} bytes without bound",
+            write_con.bytes_queued()
+        );
+        assert!(
+            !ctx.out.is_empty(),
+            "pump_out should leave remaining updates unencoded while write_con is full"
+        );
+        write_con.abort();
         Ok(())
     }
 

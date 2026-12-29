@@ -41,6 +41,7 @@ use poolshark::{
     local::LPooled,
 };
 use rand::{self, RngExt};
+use server::Deadlines;
 use std::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet, hash_map::Entry},
@@ -55,7 +56,8 @@ use std::{
     task::Context,
     time::Duration,
 };
-use tokio::{net::TcpListener, task};
+use tokio::{net::TcpListener, task, time::Instant};
+use triomphe::Arc as TArc;
 
 /// Control how the publisher picks a bind address.
 ///
@@ -624,7 +626,7 @@ impl Update {
     }
 }
 
-type MsgQ = Sender<(Option<Duration>, Update)>;
+type MsgQ = Sender<(u64, Update)>;
 
 // The set of clients subscribed to a given value is hashconsed.
 // Instead of having a seperate hash table for each published value,
@@ -1013,14 +1015,13 @@ impl UpdateBatch {
                 }
             }
             let cx = &mut Context::from_waker(noop_waker_ref());
+            let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
             for (cl, batch) in batch.drain() {
-                if let Some(cl) = pb.clients.get(&cl) {
-                    let mut q = cl.msg_queue.clone();
-                    if q.try_send((timeout, batch)).is_ok()
-                        && q.poll_ready(cx).is_pending()
-                    {
-                        blocked.push(q);
-                    }
+                if let Some(cl) = pb.clients.get_mut(&cl)
+                    && let Some(mut q) = cl.queue_update(deadline, batch)
+                    && q.poll_ready(cx).is_pending()
+                {
+                    blocked.push(q);
                 }
             }
         }
@@ -1033,8 +1034,30 @@ impl UpdateBatch {
 #[derive(Debug)]
 struct Client {
     msg_queue: MsgQ,
+    next_seq: u64,
+    deadlines: TArc<Deadlines>,
     subscribed: IntMap<Id, Permissions>,
     user: Option<Arc<UserInfo>>,
+}
+
+impl Client {
+    fn queue_update(
+        &mut self,
+        deadline: Option<Instant>,
+        update: Update,
+    ) -> Option<MsgQ> {
+        let mut q = self.msg_queue.clone();
+        let seq = self.next_seq + 1;
+        if q.try_send((seq, update)).is_ok() {
+            self.next_seq = seq;
+            if let Some(deadline) = deadline {
+                self.deadlines.push(seq, deadline);
+            }
+            Some(q)
+        } else {
+            None
+        }
+    }
 }
 
 /// Information about a published value including its current value and subscribers.
@@ -2307,12 +2330,12 @@ async fn publish_loop(
                     }
                 }
                 if let Some(publisher) = publisher.upgrade() {
-                    let pb = publisher.0.lock();
+                    let mut pb = publisher.0.lock();
                     for (cl, update) in batch.drain() {
-                        if let Some(cl) = pb.clients.get(&cl) {
+                        if let Some(cl) = pb.clients.get_mut(&cl) {
                             // A new clone always has room for one message, so this only
                             // fails if the client is gone.
-                            let _ = cl.msg_queue.clone().try_send((None, update));
+                            let _ = cl.queue_update(None, update);
                         }
                     }
                 }

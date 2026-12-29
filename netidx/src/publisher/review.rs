@@ -1627,7 +1627,7 @@ async fn one_commit_with_a_timeout_cuts_off_a_stalled_client() -> Result<()> {
     assert!(matches!(next(&mut con).await?, F::Subscribed(..)));
     let big = Value::from(Bytes::from(vec![0u8; 8 * 1024 * 1024]));
     for timeout in
-        [None, None, None, None, None, None, None, Some(Duration::from_secs(1))]
+        iter::repeat_n(None, 11).chain(iter::once(Some(Duration::from_secs(1))))
     {
         let mut batch = pb.start_batch();
         v.update(&mut batch, big.clone());
@@ -1640,5 +1640,88 @@ async fn one_commit_with_a_timeout_cuts_off_a_stalled_client() -> Result<()> {
         0,
         "a client is stalled 5 s after a commit with a 1 s timeout"
     );
+    Ok(())
+}
+
+/// A commit with a timeout queued after a slow commit(None) gets its full
+/// timeout from when it was committed rather than from when the slow flush began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_after_a_slow_commit_is_measured_from_its_own_commit() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher();
+    let v = pb.publish(p("/v"), 0)?;
+    let _w = pb.publish(p("/w"), 0)?;
+    pb.flushed().await;
+    let mut con = raw(pb, Hello::Anonymous).await?;
+    con.send_one(&sub("/v")).await?;
+    assert!(matches!(next(&mut con).await?, F::Subscribed(..)));
+    let big = Value::from(Bytes::from(vec![0u8; 8 * 1024 * 1024]));
+    for _ in 0..12 {
+        let mut batch = pb.start_batch();
+        v.update(&mut batch, big.clone());
+        task::spawn(batch.commit(None));
+        time::sleep(Duration::from_millis(150)).await;
+    }
+    time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(pb.clients(), 1, "client disappeared during commit(None)");
+    let mut batch = pb.start_batch();
+    v.update(&mut batch, big);
+    task::spawn(batch.commit(Some(Duration::from_secs(3))));
+    con.send_one(&sub("/w")).await?;
+    time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(pb.clients(), 1, "client was cut off before the 3 s timeout elapsed");
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    while pb.clients() > 0 {
+        assert!(
+            time::Instant::now() < deadline,
+            "stalled client was not cut off after the 3 s timeout elapsed"
+        );
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// Dropping the last Publisher handle after committing an update (including a
+/// batch with an unsubscribe) delivers the update cleanly instead of aborting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_committed_before_publisher_drop_is_sent() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = PublisherBuilder::new(env.cfg()).slack(16).build().await?;
+    let v = pb.publish(p("/v"), 0)?;
+    let v_id = v.id();
+    pb.flushed().await;
+    let mut con = raw(&pb, Hello::Anonymous).await?;
+    con.send_one(&sub("/v")).await?;
+    assert!(matches!(next(&mut con).await?, F::Subscribed(_, id, _) if id == v_id));
+    let clid = *pb.subscribed(&v_id).first().unwrap();
+    let big = Value::from(Bytes::from(vec![0u8; 8 * 1024 * 1024]));
+    for _ in 0..11 {
+        let mut batch = pb.start_batch();
+        v.update(&mut batch, big.clone());
+        batch.commit(None).await;
+    }
+    let mut batch = pb.start_batch();
+    v.update(&mut batch, 999i32);
+    v.unsubscribe(&mut batch, clid);
+    batch.commit(None).await;
+    let weak = pb.downgrade();
+    drop((v, pb));
+    time::timeout(TO, async {
+        while weak.upgrade().is_some() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let mut got_update = false;
+    let mut got_unsub = false;
+    while let Ok(m) = next(&mut con).await {
+        match m {
+            F::Update(id, Value::I32(999)) if id == v_id => got_update = true,
+            F::Unsubscribed(id) if id == v_id => got_unsub = true,
+            _ => (),
+        }
+    }
+    assert!(got_update, "client missed final update committed before publisher drop");
+    assert!(got_unsub, "client missed final unsubscribe committed before publisher drop");
     Ok(())
 }
