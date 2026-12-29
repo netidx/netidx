@@ -388,6 +388,7 @@ pub(super) struct ConnectionCtx {
     by_receiver: AHashMap<WUpdateChan, ChanId>,
     by_chan: ByChan,
     gc_chan: IntSet<ChanId>,
+    blocked_chan_ids: IntSet<ChanId>,
     blocked_channels: FuturesUnordered<BlockedChannelFut>,
     timed_out: Vec<Path>,
 }
@@ -420,6 +421,7 @@ impl ConnectionCtx {
             by_receiver: AHashMap::default(),
             by_chan: IntMap::default(),
             gc_chan: IntSet::default(),
+            blocked_chan_ids: IntSet::default(),
             blocked_channels: FuturesUnordered::<BlockedChannelFut>::new(),
             timed_out: Vec::new(),
         }
@@ -869,10 +871,22 @@ impl ConnectionCtx {
                 continue;
             }
             let batch = mem::replace(&mut entry.batch, BATCHES.take());
+            if entry.tx.0.is_closed() {
+                self.gc_chan.insert(*id);
+                continue;
+            }
+            if self.blocked_chan_ids.contains(id) {
+                let mut c = entry.tx.clone();
+                self.blocked_channels.push(Box::pin(async move {
+                    let _ = c.0.send(batch).await;
+                }));
+                continue;
+            }
             if let Err(e) = entry.tx.0.try_send(batch) {
                 if e.is_full() {
                     let batch = e.into_inner();
                     let mut c = entry.tx.clone();
+                    self.blocked_chan_ids.insert(*id);
                     self.blocked_channels.push(Box::pin(async move {
                         let _ = c.0.send(batch).await;
                     }))
@@ -1023,6 +1037,7 @@ impl ConnectionCtx {
                     &mut self.blocked_channels
                 ).fuse() => match r {
                     ReadStep::Unblocked => {
+                        self.blocked_chan_ids.clear();
                         self.msg_recvd = true;
                     }
                     ReadStep::Batch(Some(Ok((batch, true)))) => {
@@ -1146,6 +1161,7 @@ impl ConnectionCtx {
                 .context("connection died")));
         }
         let mut unsub_blocked = mem::take(&mut self.blocked_channels);
+        self.blocked_chan_ids.clear();
         if !prev_blocked.is_empty() || !unsub_blocked.is_empty() {
             task::spawn(async move {
                 while prev_blocked.next().await.is_some() {}
@@ -1508,6 +1524,66 @@ mod review {
         let id = Id::new();
         c.from_publisher([From::Update(id, Value::I64(1))]);
         assert_eq!(c.sent().await, vec![]);
+        Ok(())
+    }
+
+    /// rv-sub-08: even if the consumer frees a slot in a channel that has an
+    /// unpolled Update in prev_blocked right before shutdown's send_updates(),
+    /// Unsubscribed must not jump ahead of the queued Update via try_send.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_unsubscribed_does_not_overtake_prev_blocked_update() -> Result<()> {
+        let env = crate::InternalOnly::new().await?;
+        let mut c = Ctx::new(env.subscriber());
+        let sub = c.subscribe("/ord", Duration::from_secs(100));
+        let id = Id::new();
+        c.from_publisher([From::Subscribed(Path::from("/ord"), id, Value::I64(1))]);
+        let val = sub.await??;
+
+        let (tx, mut rx) = mpsc::channel(0);
+        c.to_con.send(ToCon::Stream {
+            id,
+            val_id: val.0.val_id,
+            tx: ChanWrap(tx),
+            flags: UpdatesFlags::BEGIN_WITH_LAST,
+        });
+        c.from_sub();
+        // Update(1) occupies the 0-cap channel's slot; Update(2) goes into blocked_channels.
+        c.from_publisher([From::Update(id, Value::I64(2))]);
+        assert!(!c.ctx.blocked_channels.is_empty());
+        assert!(!c.ctx.blocked_chan_ids.is_empty());
+
+        // Simulate shutdown taking prev_blocked, then the consumer draining slot 1
+        // before shutdown's Unsubscribed send_updates runs.
+        let mut prev_blocked = mem::take(&mut c.ctx.blocked_channels);
+        let b1 = rx.next().await.unwrap();
+        assert_eq!(b1[0].1, Event::Update(Value::I64(1)));
+
+        for (_, subs) in c.ctx.subscriptions.drain() {
+            for mut sub in subs {
+                unsubscribe_detached(
+                    &mut c.ctx.by_chan,
+                    &mut c.ctx.gc_chan,
+                    &mut sub,
+                    SubscribeError::ConnectionLost,
+                );
+            }
+        }
+        c.ctx.send_updates();
+        let mut unsub_blocked = mem::take(&mut c.ctx.blocked_channels);
+        c.ctx.blocked_chan_ids.clear();
+        assert!(!unsub_blocked.is_empty());
+
+        let drain = task::spawn(async move {
+            while prev_blocked.next().await.is_some() {}
+            while unsub_blocked.next().await.is_some() {}
+        });
+
+        let b2 = rx.next().await.unwrap();
+        let b3 = rx.next().await.unwrap();
+        assert_eq!(b2[0].1, Event::Update(Value::I64(2)));
+        assert_eq!(b3[0].1, Event::Unsubscribed);
+        drain.await?;
+        drop(val);
         Ok(())
     }
 }

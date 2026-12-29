@@ -213,6 +213,7 @@ async fn dropping_subscriber_marks_nondurable_val_and_dval_dead() -> Result<()> 
 
     let (tx_d, mut rx_d) = mpsc::channel::<Batch>(10);
     let (tx_n, mut rx_n) = mpsc::channel::<Batch>(10);
+    let (tx_s, mut rx_s) = mpsc::channel::<Batch>(10);
     let dv = sub.subscribe_updates(
         Path::from("/rv16/d"),
         [(UpdatesFlags::BEGIN_WITH_LAST, tx_d)],
@@ -225,11 +226,17 @@ async fn dropping_subscriber_marks_nondurable_val_and_dval_dead() -> Result<()> 
             Some(TO),
         )
         .await?;
+    let v3 = pb.publish(Path::from("/rv16/stop"), 3u64)?;
+    pb.flushed().await;
+    let val_stop = sub
+        .subscribe_nondurable_one_updates(
+            Path::from("/rv16/stop"),
+            [(UpdatesFlags::STOP_COLLECTING_LAST, tx_s)],
+            Some(TO),
+        )
+        .await?;
 
     drop(sub);
-
-    assert_eq!(dv.last(), Event::Unsubscribed);
-    assert!(!dv.write(Value::U64(9)));
 
     let mut d_seen = vec![];
     time::timeout(TO, async {
@@ -248,9 +255,23 @@ async fn dropping_subscriber_marks_nondurable_val_and_dval_dead() -> Result<()> 
     })
     .await?;
     assert!(n_seen.iter().any(|(_, e)| *e == Event::Unsubscribed));
+
+    let mut s_seen = vec![];
+    time::timeout(TO, async {
+        while let Some(mut b) = rx_s.next().await {
+            s_seen.extend(b.drain(..));
+        }
+    })
+    .await?;
+    assert!(s_seen.iter().any(|(_, e)| *e == Event::Unsubscribed));
+
+    assert_eq!(dv.last(), Event::Unsubscribed);
+    assert!(!dv.write(Value::U64(9)));
     assert_eq!(val.last(), Event::Unsubscribed);
     assert!(val.is_dead());
-    drop((v1, v2));
+    assert_eq!(val_stop.last(), Event::Unsubscribed);
+    assert!(val_stop.is_dead());
+    drop((v1, v2, v3));
     Ok(())
 }
 
@@ -285,6 +306,39 @@ fn backoff_resets_only_after_long_lived_subscription() {
     dv.subscribed_at = Some(start);
     let wait = backoff(&mut dv, start + BACKOFF_RESET);
     assert_eq!(dv.tries, 1);
+    assert_eq!(wait, Duration::ZERO);
+}
+
+/// rv-sub-17: writing to a Dval whose Val was just marked dead before
+/// unsubscribe runs must not clear subscribed_at and suppress the backoff reset.
+#[test]
+fn write_on_just_died_dval_preserves_subscribed_at_for_backoff_reset() {
+    let start = Instant::now();
+    let (con, _rx) = batch_channel::channel();
+    let val = Val(Arc::new(ValInner {
+        val_id: ValId::new(),
+        sub_id: SubId::new(),
+        id: Id::new(),
+        dead: AtomicU64::new(0),
+        connection: con,
+        last: TArc::new(Mutex::new(Event::Update(Value::U64(1)))),
+    }));
+    let dv = Dval(Arc::new(Mutex::new(DvalInner {
+        sub_id: val.id(),
+        sub: DvState::Subscribed(val.clone()),
+        streams: SmallVec::new(),
+        tries: 5,
+        subscribed_at: Some(start),
+        resub_gen: 1,
+    })));
+
+    val.mark_dead(SubscribeError::Unpublished);
+    assert!(!dv.write(Value::U64(99)));
+    assert_eq!(dv.queued_writes(), 1);
+
+    let mut inner = dv.0.lock();
+    let wait = backoff(&mut inner, start + BACKOFF_RESET);
+    assert_eq!(inner.tries, 1);
     assert_eq!(wait, Duration::ZERO);
 }
 

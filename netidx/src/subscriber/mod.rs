@@ -462,7 +462,7 @@ impl Val {
 
     /// Get the last event value.
     pub fn last(&self) -> Event {
-        self.0.last.lock().clone()
+        if self.is_dead() { Event::Unsubscribed } else { self.0.last.lock().clone() }
     }
 
     /// Register a channel to receive updates to this subscription.
@@ -677,7 +677,6 @@ impl Dval {
             match &mut t.sub {
                 DvState::Subscribed(val) if !val.is_dead() => return Ok(()),
                 DvState::Subscribed(_) => {
-                    t.subscribed_at = None;
                     t.sub = DvState::Dead(Box::new(DvDead {
                         queued_writes: Vec::new(),
                         waiting: vec![tx],
@@ -708,7 +707,6 @@ impl Dval {
                 true
             }
             DvState::Subscribed(_) => {
-                t.subscribed_at = None;
                 t.sub = DvState::Dead(Box::new(DvDead {
                     queued_writes: vec![(v, None)],
                     waiting: Vec::new(),
@@ -751,7 +749,6 @@ impl Dval {
                 ));
             }
             DvState::Subscribed(_) => {
-                t.subscribed_at = None;
                 t.sub = DvState::Dead(Box::new(DvDead {
                     queued_writes: vec![(v, Some(tx))],
                     waiting: Vec::new(),
