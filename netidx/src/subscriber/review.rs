@@ -407,13 +407,8 @@ async fn full_channel_receives_unsubscribed_in_order() -> Result<()> {
     Ok(())
 }
 
-/// rv-sub-01: in a mixed nondurable batch containing a healthy cluster path and
-/// a dead child cluster path, the healthy path yields immediately without
-/// waiting for the dead cluster's request budget, and dropping the remaining
-/// stream cancels the dead path cleanly.
-#[tokio::test(flavor = "multi_thread")]
-async fn healthy_path_in_mixed_nondurable_batch_returns_before_dead_cluster() -> Result<()>
-{
+async fn root_of_a_dead_child()
+-> Result<(crate::resolver_server::Server, crate::config::Config)> {
     use crate::{
         config::{Config, DefaultAuthMech, file as cfile},
         resolver_server::{
@@ -437,13 +432,23 @@ async fn healthy_path_in_mixed_nondurable_batch_returns_before_dead_cluster() ->
             addrs: vec![(eu, sfile::RefAuth::Anonymous)],
         }])
         .build()?;
-    let _server = Server::new(ServerConfig::from_file(server_cfg)?, false, 0).await?;
+    let server = Server::new(ServerConfig::from_file(server_cfg)?, false, 0).await?;
     let client_cfg = cfile::ConfigBuilder::default()
-        .addrs(vec![(*_server.local_addr(), cfile::Auth::Anonymous)])
+        .addrs(vec![(*server.local_addr(), cfile::Auth::Anonymous)])
         .default_auth(DefaultAuthMech::Anonymous)
         .default_bind_config("local")
         .build()?;
-    let cfg = Config::from_file(client_cfg)?;
+    Ok((server, Config::from_file(client_cfg)?))
+}
+
+/// rv-sub-01: in a mixed nondurable batch containing a healthy cluster path and
+/// a dead child cluster path, the healthy path yields immediately without
+/// waiting for the dead cluster's request budget, and dropping the remaining
+/// stream cancels the dead path cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn healthy_path_in_mixed_nondurable_batch_returns_before_dead_cluster() -> Result<()>
+{
+    let (_server, cfg) = root_of_a_dead_child().await?;
     let pb = PublisherBuilder::new(cfg.clone()).build().await?;
     let _v = pb.publish(Path::from("/app/x"), 42u64)?;
     pb.flushed().await;
@@ -470,5 +475,47 @@ async fn healthy_path_in_mixed_nondurable_batch_returns_before_dead_cluster() ->
     // Dropping the remaining future cleans up /eu/x's Pending entry.
     drop(futs);
     assert!(!sub.is_subscribed_or_pending(&Path::from("/eu/x")));
+    Ok(())
+}
+
+/// rv-sub-01 + rv-sub-16: dropping the last Subscriber while staggered Dvals
+/// are resolving a dead cluster must immediately drop SubscriberInner and
+/// unsubscribe live healthy Dvals (no reference cycle through PendingGuard or
+/// resub_task futures).
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_subscriber_with_staggered_dead_cluster_dvals_shuts_down_immediately()
+-> Result<()> {
+    let (_server, cfg) = root_of_a_dead_child().await?;
+    let pb = PublisherBuilder::new(cfg.clone()).build().await?;
+    let _v = pb.publish(Path::from("/app/live"), 7u64)?;
+    pb.flushed().await;
+
+    let sub = SubscriberBuilder::new(cfg).build()?;
+    let sub_weak = sub.downgrade();
+    let (tx, mut rx) = mpsc::channel::<Batch>(10);
+    let dv_live = sub.subscribe_updates(
+        Path::from("/app/live"),
+        [(UpdatesFlags::BEGIN_WITH_LAST, tx)],
+    );
+    time::timeout(TO, dv_live.wait_subscribed()).await??;
+
+    let _eu_a = sub.subscribe(Path::from("/eu/a"));
+    time::sleep(Duration::from_millis(100)).await;
+    let _eu_b = sub.subscribe(Path::from("/eu/b"));
+    time::sleep(Duration::from_millis(100)).await;
+
+    drop(sub);
+
+    let mut seen = vec![];
+    time::timeout(Duration::from_secs(2), async {
+        while let Some(mut b) = rx.next().await {
+            seen.extend(b.drain(..));
+        }
+    })
+    .await?;
+    assert!(sub_weak.upgrade().is_none(), "SubscriberInner leaked");
+    assert!(seen.iter().any(|(_, e)| *e == Event::Unsubscribed));
+    assert_eq!(dv_live.last(), Event::Unsubscribed);
+    assert!(!dv_live.write(Value::U64(1)));
     Ok(())
 }
