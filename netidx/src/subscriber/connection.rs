@@ -1,7 +1,7 @@
 use super::{
     BATCHES, ConId, DECODE_BATCHES, DvDead, DvState, DvalWeak, Event, SubId, SubStatus,
     SubscribeError, SubscribeErrors, SubscribeValRequest, Subscriber, SubscriberInner,
-    SubscriberWeak, ToCon, UpdatesFlags, Val, ValInner, ValWeak, WUpdateChan,
+    SubscriberWeak, ToCon, UpdatesFlags, Val, ValId, ValInner, ValWeak, WUpdateChan,
 };
 pub use crate::protocol::value::{FromValue, Value};
 pub use crate::resolver_client::DesiredAuth;
@@ -16,7 +16,7 @@ use crate::{
     },
     resolver_client::common::krb5_authentication,
     tls,
-    utils::{ChanId, ChanWrap},
+    utils::ChanId,
 };
 use ahash::AHashMap;
 use anyhow::{Error, Result, anyhow};
@@ -39,7 +39,11 @@ use poolshark::global::GPooled;
 use protocol::resolver::UserInfo;
 use smallvec::SmallVec;
 use std::{
-    collections::hash_map::Entry, fmt, mem, net::SocketAddr, pin::Pin, sync::Arc,
+    collections::hash_map::Entry,
+    fmt, mem,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
 use tokio::{
@@ -51,17 +55,69 @@ use triomphe::Arc as TArc;
 
 #[derive(Debug)]
 struct Sub {
+    val_id: ValId,
     path: Path,
     sub_id: SubId,
-    streams: SmallVec<[(ChanId, ChanWrap<GPooled<Vec<(SubId, Event)>>>); 1]>,
+    streams: SmallVec<[(ChanId, WUpdateChan); 1]>,
     last: Option<TArc<Mutex<Event>>>,
     val: ValWeak,
 }
 
-type ByChan = IntMap<
-    ChanId,
-    (ChanWrap<GPooled<Vec<(SubId, Event)>>>, GPooled<Vec<(SubId, Event)>>),
->;
+struct ChanEntry {
+    tx: WUpdateChan,
+    batch: GPooled<Vec<(SubId, Event)>>,
+    subs: usize,
+}
+
+type ByChan = IntMap<ChanId, ChanEntry>;
+
+fn finish_sub_streams(by_chan: &mut ByChan, gc_chan: &mut IntSet<ChanId>, sub: &mut Sub) {
+    for (chan_id, c) in sub.streams.drain(..) {
+        if let Some(entry) = by_chan.get_mut(&chan_id) {
+            if !c.0.is_closed() {
+                entry.batch.push((sub.sub_id, Event::Unsubscribed));
+            }
+            entry.subs = entry.subs.saturating_sub(1);
+            if entry.subs == 0 || c.0.is_closed() {
+                gc_chan.insert(chan_id);
+            }
+        }
+    }
+}
+
+fn prune_closed_streams(
+    by_chan: &mut ByChan,
+    gc_chan: &mut IntSet<ChanId>,
+    streams: &mut SmallVec<[(ChanId, WUpdateChan); 1]>,
+) {
+    streams.retain(|(chan_id, c)| {
+        if c.0.is_closed() {
+            trace!("removing closed stream");
+            if let Some(entry) = by_chan.get_mut(chan_id) {
+                entry.subs = entry.subs.saturating_sub(1);
+            }
+            gc_chan.insert(*chan_id);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn unsubscribe_detached(
+    by_chan: &mut ByChan,
+    gc_chan: &mut IntSet<ChanId>,
+    sub: &mut Sub,
+    reason: SubscribeError,
+) {
+    finish_sub_streams(by_chan, gc_chan, sub);
+    if let Some(val) = sub.val.upgrade() {
+        val.mark_dead(reason);
+    }
+    if let Some(last) = &sub.last {
+        *last.lock() = Event::Unsubscribed;
+    }
+}
 
 /// Take `path`'s live or pending Dval out of its map if `sub_id` is its
 /// subscription, or if it was dropped. A Dval made after the path's last
@@ -89,50 +145,57 @@ fn take_durable(
 fn unsubscribe(
     subscriber: &mut SubscriberInner,
     by_chan: &mut ByChan,
-    sub: Sub,
-    id: Id,
-    conid: ConId,
+    gc_chan: &mut IntSet<ChanId>,
+    mut sub: Sub,
     reason: SubscribeError,
 ) {
-    for (chan_id, c) in sub.streams.iter() {
-        by_chan
-            .entry(*chan_id)
-            .or_insert_with(|| (c.clone(), BATCHES.take()))
-            .1
-            .push((sub.sub_id, Event::Unsubscribed))
-    }
-    if let Some(last) = &sub.last {
-        *last.lock() = Event::Unsubscribed;
-    }
+    unsubscribe_detached(by_chan, gc_chan, &mut sub, reason);
     if let Some(dsw) = take_durable(subscriber, &sub.path, sub.sub_id) {
         trace!("unsubscribing {}", sub.path);
         if let Some(ds) = dsw.upgrade() {
             let mut inner = ds.0.lock();
-            // it can already be dead if a resubscription is in flight, and
-            // then it keeps what it has accumulated since it last succeeded
-            let mut errors = match &inner.sub {
-                DvState::Dead(d) => d.errors,
-                DvState::Subscribed(_) => SubscribeErrors::default(),
-            };
-            errors.insert(reason);
-            // CR claude for claude: [bug/medium] Replaces a state that was already Dead,
+            let now = Instant::now();
+            // XCR claude for claude: [bug/low] So there is no backoff when a publisher
+            // unsubscribes a Dval straight away: 380 subscribes in 5 s. Test:
+            // a_dval_kept_off_by_its_publisher_backs_off. Fix: reset only after the
+            // subscription has lasted a while. In 0.32.0. (rv-sub-17)
+            // 2026-12-28 gemini: Moved tries and subscribed_at onto DvalInner with
+            // shared backoff() resetting tries only after BACKOFF_RESET (10s). Tests:
+            // test::subscriber_review::a_dval_kept_off_by_its_publisher_backs_off,
+            // subscriber::review::backoff_resets_only_after_long_lived_subscription.
+            let next_try = now + super::backoff(&mut inner, now);
+            // XCR claude for claude: [bug/medium] Replaces a state that was already Dead,
             // losing its queued writes, which the docs say are kept, and ending
             // wait_subscribed with Ok. Tests:
             // a_queued_write_survives_a_failed_resubscription,
             // a_queued_write_is_kept_until_it_can_be_sent. Fix (tried): carry both lists
             // over. In 0.32.0. (rv-sub-07)
-            inner.sub = DvState::Dead(Box::new(DvDead {
-                queued_writes: Vec::new(),
-                waiting: Vec::new(),
-                // CR claude for claude: [bug/low] So there is no backoff when a publisher
-                // unsubscribes a Dval straight away: 380 subscribes in 5 s. Test:
-                // a_dval_kept_off_by_its_publisher_backs_off. Fix: reset only after the
-                // subscription has lasted a while. In 0.32.0. (rv-sub-17)
-                tries: 0,
-                next_try: Instant::now(),
-                errors,
-            }));
-            subscriber.record_error(inner.sub_id, errors);
+            // 2026-12-28 gemini: Updated DvState::Dead in place in unsubscribe to
+            // preserve queued_writes and wait_subscribed waiters across Dead
+            // transitions. Tests:
+            // test::subscriber_review::a_queued_write_survives_a_failed_resubscription,
+            // test::subscriber_review::a_queued_write_is_kept_until_it_can_be_sent.
+            let (before, errors) = match &mut inner.sub {
+                DvState::Dead(d) => {
+                    let before = d.errors;
+                    d.errors.insert(reason);
+                    d.next_try = next_try;
+                    (before, d.errors)
+                }
+                DvState::Subscribed(_) => {
+                    let errors = SubscribeErrors::from(reason);
+                    inner.sub = DvState::Dead(Box::new(DvDead {
+                        queued_writes: Vec::new(),
+                        waiting: Vec::new(),
+                        next_try,
+                        errors,
+                    }));
+                    (SubscribeErrors::default(), errors)
+                }
+            };
+            if errors != before {
+                subscriber.record_error(inner.sub_id, errors);
+            }
             subscriber.durable_dead.insert(sub.path.clone(), dsw);
             let _ = subscriber.trigger_resub.unbounded_send(());
         }
@@ -146,7 +209,7 @@ fn unsubscribe(
                     e.remove();
                 }
                 Some(s) => {
-                    if s.0.id == id && s.0.conid == conid {
+                    if s.0.val_id == sub.val_id {
                         e.remove();
                     }
                 }
@@ -318,11 +381,11 @@ pub(super) struct ConnectionCtx {
     uifo: Option<UserInfo>,
     from_sub: BatchReceiver<ToCon>,
     pending: AHashMap<Path, SubscribeValRequest>,
-    subscriptions: IntMap<Id, Sub>,
+    subscriptions: IntMap<Id, SmallVec<[Sub; 1]>>,
     msg_recvd: bool,
     pending_flushes: Vec<oneshot::Sender<()>>,
     pending_writes: IntMap<Id, IntMap<WriteId, oneshot::Sender<Value>>>,
-    by_receiver: AHashMap<ChanWrap<GPooled<Vec<(SubId, Event)>>>, ChanId>,
+    by_receiver: AHashMap<WUpdateChan, ChanId>,
     by_chan: ByChan,
     gc_chan: IntSet<ChanId>,
     blocked_channels: FuturesUnordered<BlockedChannelFut>,
@@ -362,8 +425,28 @@ impl ConnectionCtx {
         }
     }
 
+    fn prune_pending_writes(&mut self) {
+        self.pending_writes.retain(|_, tbl| {
+            tbl.retain(|_, tx| !tx.is_canceled());
+            !tbl.is_empty()
+        });
+    }
+
+    fn gc_chans(&mut self) {
+        for id in self.gc_chan.drain() {
+            if let Some(entry) = self.by_chan.get(&id) {
+                if entry.subs == 0 || entry.tx.0.is_closed() {
+                    if self.by_receiver.get(&entry.tx) == Some(&id) {
+                        self.by_receiver.remove(&entry.tx);
+                    }
+                    self.by_chan.remove(&id);
+                }
+            }
+        }
+    }
+
     fn handle_heartbeat(&mut self, now: Instant) -> Result<()> {
-        // CR claude for claude: [bug/medium] Nothing is read while a channel is blocked,
+        // XCR claude for claude: [bug/medium] Nothing is read while a channel is blocked,
         // so a consumer that is slow for 100 to 200 s gets its publisher declared hung,
         // which ends every subscription on the connection. Test:
         // a_slow_consumer_is_not_a_hung_publisher (more than three minutes; faster with a
@@ -372,11 +455,19 @@ impl ConnectionCtx {
         // 2026-12-28 gemini: Eric approved (2026-12-28): skip the hung-publisher check
         // while blocked_channels is non-empty, giving one clean PERIOD window after
         // unblocking before checking msg_recvd again.
-        if !self.msg_recvd {
+        // 2026-12-28 gemini: Skipped hung-publisher check in handle_heartbeat while
+        // blocked_channels is non-empty and reset msg_recvd = true on unblock so one
+        // clean PERIOD window elapses before checking again. Test:
+        // subscriber::connection::review::slow_consumer_not_hung_and_gets_clean_period_after_unblock.
+        if !self.blocked_channels.is_empty() {
+            self.msg_recvd = true;
+        } else if !self.msg_recvd {
             bail!("hung publisher");
         } else {
             self.msg_recvd = false;
         }
+        self.prune_pending_writes();
+        self.pending.retain(|_, req| !req.finished.is_canceled());
         for (path, req) in self.pending.iter() {
             if let Some(deadline) = req.deadline {
                 if deadline < now {
@@ -392,58 +483,70 @@ impl ConnectionCtx {
         Ok(())
     }
 
-    /// Register `tx` on the subscription `id`. A replay of the last value
-    /// goes to `tx` alone, queued behind every update sent before it joined
-    /// and ahead of every update after. Returns whether a replay was queued.
+    /// Register `tx` on the subscription `(id, val_id)`. A replay of the last
+    /// value goes to `tx` alone, queued behind every update sent before it
+    /// joined and ahead of every update after. Returns whether a replay was
+    /// queued.
     fn handle_connect_stream(
         &mut self,
         id: Id,
+        val_id: ValId,
         tx: WUpdateChan,
         flags: UpdatesFlags,
     ) -> Result<bool> {
         let mut replayed = false;
-        if let Some(sub) = self.subscriptions.get_mut(&id) {
-            let mut already_have = false;
-            for (id, c) in sub.streams.iter() {
-                if &tx == c {
-                    trace!("ignore already registered stream");
-                    already_have = true;
-                }
-                // CR claude for claude: [bug/medium] Closed channels stay in sub.streams
+        if let Some(subs) = self.subscriptions.get_mut(&id) {
+            if let Some(sub) = subs.iter_mut().find(|s| s.val_id == val_id) {
+                // XCR claude for claude: [bug/medium] Closed channels stay in sub.streams
                 // and on the Dval, and every update is still built for each. A channel
                 // that outlives its last subscription stays in by_receiver and by_chan
                 // and its receiver never ends. Tests: a_closed_channel_is_forgotten,
                 // a_channel_with_no_subscriptions_is_forgotten,
                 // a_channel_ends_with_its_last_subscription. Fix (tried for the first):
                 // drop closed ones when adding. In 0.32.0. (rv-sub-14)
-                if c.0.is_closed() {
-                    trace!("scheduling closed stream for gc");
-                    self.by_receiver.remove(&c);
-                    self.gc_chan.insert(*id);
+                // 2026-12-28 gemini: Dropped closed channels from sub.streams and
+                // Dval.streams on add/update/resub and refcounted ChanEntry.subs so
+                // by_receiver and by_chan drop channels once their last subscription
+                // ends. Tests:
+                // subscriber::connection::review::a_closed_channel_is_forgotten,
+                // subscriber::connection::review::a_channel_with_no_subscriptions_is_forgotten,
+                // subscriber::connection::review::channel_closed_after_registration_is_pruned_on_update,
+                // test::subscriber_review::a_channel_ends_with_its_last_subscription.
+                prune_closed_streams(
+                    &mut self.by_chan,
+                    &mut self.gc_chan,
+                    &mut sub.streams,
+                );
+                if tx.0.is_closed() {
+                    return Ok(false);
                 }
-            }
-            let chan_id = *self.by_receiver.entry(tx.clone()).or_insert_with(ChanId::new);
-            if flags.contains(UpdatesFlags::BEGIN_WITH_LAST)
-                && !(already_have && flags.contains(UpdatesFlags::NO_SPURIOUS))
-            {
-                if let Some(last) = &sub.last {
-                    if let Event::Update(v) = last.lock().clone() {
-                        self.by_chan
-                            .entry(chan_id)
-                            .or_insert_with(|| (tx.clone(), BATCHES.take()))
-                            .1
-                            .push((sub.sub_id, Event::Update(v)));
-                        replayed = true;
+                let already_have = sub.streams.iter().any(|(_, c)| &tx == c);
+                let chan_id =
+                    *self.by_receiver.entry(tx.clone()).or_insert_with(ChanId::new);
+                let entry = self.by_chan.entry(chan_id).or_insert_with(|| ChanEntry {
+                    tx: tx.clone(),
+                    batch: BATCHES.take(),
+                    subs: 0,
+                });
+                if flags.contains(UpdatesFlags::BEGIN_WITH_LAST)
+                    && !(already_have && flags.contains(UpdatesFlags::NO_SPURIOUS))
+                {
+                    if let Some(last) = &sub.last {
+                        if let Event::Update(v) = last.lock().clone() {
+                            entry.batch.push((sub.sub_id, Event::Update(v)));
+                            replayed = true;
+                        }
                     }
                 }
-            }
-            if flags.contains(UpdatesFlags::STOP_COLLECTING_LAST) {
-                trace!("no longer collecting last");
-                sub.last = None;
-            }
-            if !already_have {
-                trace!("adding new channel to streams");
-                sub.streams.push((chan_id, tx));
+                if flags.contains(UpdatesFlags::STOP_COLLECTING_LAST) {
+                    trace!("no longer collecting last");
+                    sub.last = None;
+                }
+                if !already_have {
+                    trace!("adding new channel to streams");
+                    entry.subs += 1;
+                    sub.streams.push((chan_id, tx));
+                }
             }
         }
         Ok(replayed)
@@ -453,8 +556,8 @@ impl ConnectionCtx {
         &mut self,
         write_con: &mut WriteChannel,
         mut batch: GPooled<Vec<ToCon>>,
-    ) -> Result<()> {
-        let mut replayed = false;
+    ) -> Result<bool> {
+        let mut send_updates = false;
         for msg in batch.drain(..) {
             match msg {
                 ToCon::Subscribe(req) => {
@@ -470,12 +573,60 @@ impl ConnectionCtx {
                     trace!("subscribe {m:?}");
                     write_con.queue_send(&m)?
                 }
-                ToCon::Unsubscribe(id) => {
-                    info!("unsubscribe {:?}", id);
-                    write_con.queue_send(&To::Unsubscribe(id))?
+                ToCon::Unsubscribe(id, val_id) => {
+                    if let Entry::Occupied(mut e) = self.subscriptions.entry(id) {
+                        if let Some(pos) = e.get().iter().position(|s| s.val_id == val_id)
+                        {
+                            let mut sub = e.get_mut().swap_remove(pos);
+                            let path = sub.path.clone();
+                            if !sub.streams.is_empty() {
+                                finish_sub_streams(
+                                    &mut self.by_chan,
+                                    &mut self.gc_chan,
+                                    &mut sub,
+                                );
+                                send_updates = true;
+                            }
+                            if let Some(last) = &sub.last {
+                                *last.lock() = Event::Unsubscribed;
+                            }
+                            if let Some(subscriber) = self.subscriber.upgrade() {
+                                let mut t = subscriber.0.lock();
+                                match t.subscribed.entry(sub.path) {
+                                    Entry::Vacant(_) => (),
+                                    Entry::Occupied(se) => match se.get() {
+                                        SubStatus::Pending(_) => (),
+                                        SubStatus::Subscribed(s) => match s.upgrade() {
+                                            None => {
+                                                se.remove();
+                                            }
+                                            Some(s) if s.0.val_id == val_id => {
+                                                se.remove();
+                                            }
+                                            Some(_) => (),
+                                        },
+                                    },
+                                }
+                                if let Entry::Occupied(de) =
+                                    t.durable_alive.entry(path.clone())
+                                {
+                                    if de.get().upgrade().is_none() {
+                                        de.remove();
+                                    }
+                                }
+                            }
+                            if e.get().is_empty() {
+                                e.remove();
+                                if !self.pending.contains_key(&path) {
+                                    info!("unsubscribe {:?}", id);
+                                    write_con.queue_send(&To::Unsubscribe(id))?
+                                }
+                            }
+                        }
+                    }
                 }
-                ToCon::Stream { id, tx, flags } => {
-                    replayed |= self.handle_connect_stream(id, tx, flags)?
+                ToCon::Stream { id, val_id, tx, flags } => {
+                    send_updates |= self.handle_connect_stream(id, val_id, tx, flags)?
                 }
                 ToCon::Write(id, v, wid, tx) => {
                     write_con.queue_send(&To::Write(id, tx.is_some(), v, wid))?;
@@ -487,12 +638,42 @@ impl ConnectionCtx {
                     }
                 }
                 ToCon::Flush(tx) => self.pending_flushes.push(tx),
+                ToCon::Shutdown => return Ok(false),
             }
         }
-        if replayed {
+        if send_updates {
             self.send_updates()
+        } else if !self.gc_chan.is_empty() {
+            self.gc_chans()
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn dispatch_update(&mut self, i: Id, m: Value) {
+        if let Some(subs) = self.subscriptions.get_mut(&i) {
+            for sub in subs.iter_mut() {
+                let mut any_closed = false;
+                for (chan_id, c) in sub.streams.iter() {
+                    if c.0.is_closed() {
+                        any_closed = true;
+                        continue;
+                    }
+                    if let Some(entry) = self.by_chan.get_mut(chan_id) {
+                        entry.batch.push((sub.sub_id, Event::Update(m.clone())));
+                    }
+                }
+                if any_closed {
+                    prune_closed_streams(
+                        &mut self.by_chan,
+                        &mut self.gc_chan,
+                        &mut sub.streams,
+                    );
+                }
+                if let Some(last) = &sub.last {
+                    *last.lock() = Event::Update(m.clone());
+                }
+            }
+        }
     }
 
     /// `unsub_reason` is why a `From::Unsubscribed` in this batch happened.
@@ -508,32 +689,27 @@ impl ConnectionCtx {
         for m in batch.drain(..) {
             trace!("processing from publisher {m:?}");
             match m {
-                From::Update(i, m) => match self.subscriptions.get(&i) {
-                    Some(sub) => {
-                        for (chan_id, c) in sub.streams.iter() {
-                            self.by_chan
-                                .entry(*chan_id)
-                                .or_insert_with(|| (c.clone(), BATCHES.take()))
-                                .1
-                                .push((sub.sub_id, Event::Update(m.clone())));
-                        }
-                        if let Some(last) = &sub.last {
-                            *last.lock() = Event::Update(m);
-                        }
-                    }
-                    // CR claude for claude: [bug/high] An Id names a value, not a
-                    // subscription, so an Unsubscribe meant for an old subscription ends
-                    // the new one. Here: about 1% of subscriptions dropped and remade on
-                    // a busy value are ended at once. Also when a dead Val is dropped
-                    // after a new one exists (Drop for ValInner), and when a subscribe
-                    // times out, is retried and both are answered (the None arm of
-                    // From::Subscribed). Tests: a_remade_subscription_only_moves_forward,
-                    // dropping_a_dead_val_leaves_the_live_one,
-                    // a_late_answer_does_not_end_the_next_subscription. Fix (tried):
-                    // ignore the update here, and in the other two send only if that id
-                    // has no live subscription. In 0.32.0. (rv-sub-06)
-                    None => con.queue_send(&To::Unsubscribe(i))?,
-                },
+                // XCR claude for claude: [bug/high] An Id names a value, not a
+                // subscription, so an Unsubscribe meant for an old subscription ends
+                // the new one. Here: about 1% of subscriptions dropped and remade on
+                // a busy value are ended at once. Also when a dead Val is dropped
+                // after a new one exists (Drop for ValInner), and when a subscribe
+                // times out, is retried and both are answered (the None arm of
+                // From::Subscribed). Tests: a_remade_subscription_only_moves_forward,
+                // dropping_a_dead_val_leaves_the_live_one,
+                // a_late_answer_does_not_end_the_next_subscription. Fix (tried):
+                // ignore the update here, and in the other two send only if that id
+                // has no live subscription. In 0.32.0. (rv-sub-06)
+                // 2026-12-28 gemini: Ignored From::Update for unknown Ids, keyed
+                // ToCon::Unsubscribe by (Id, ValId) with dead-Val guard in
+                // ValInner::drop, and sent To::Unsubscribe(id) on
+                // unmatched/undeliverable From::Subscribed only when no live
+                // subscription holds id. Tests:
+                // test::subscriber_review::dropping_a_dead_val_leaves_the_live_one,
+                // subscriber::connection::review::a_late_answer_does_not_end_the_next_subscription,
+                // subscriber::connection::review::stale_update_for_unsubscribed_id_sends_no_unsubscribe
+                // (0 killed in a_remade_subscription_only_moves_forward).
+                From::Update(i, m) => self.dispatch_update(i, m),
                 From::Heartbeat => (),
                 From::WriteResult(id, v, wid) => {
                     if let Entry::Occupied(mut e) = self.pending_writes.entry(id) {
@@ -557,118 +733,115 @@ impl ConnectionCtx {
                     }
                 }
                 From::Unsubscribed(id) => {
-                    if let Some(s) = self.subscriptions.remove(&id) {
+                    if let Some(subs) = self.subscriptions.remove(&id) {
                         let mut t = subscriber.0.lock();
-                        unsubscribe(
-                            &mut *t,
-                            &mut self.by_chan,
-                            s,
-                            id,
-                            self.conid,
-                            unsub_reason,
-                        );
+                        for s in subs {
+                            unsubscribe(
+                                &mut *t,
+                                &mut self.by_chan,
+                                &mut self.gc_chan,
+                                s,
+                                unsub_reason,
+                            );
+                        }
                     }
                 }
                 From::Subscribed(p, id, m) => {
                     match self.pending.remove(&p) {
                         None => {
                             trace!("subscribed for id with no subscription");
-                            con.queue_send(&To::Unsubscribe(id))?
+                            if !self.subscriptions.contains_key(&id) {
+                                con.queue_send(&To::Unsubscribe(id))?
+                            }
                         }
-                        Some(req) => match self.subscriptions.get_mut(&id) {
-                            Some(sub) => match sub.val.upgrade() {
-                                // CR claude for claude: [bug/high] The second path gets
-                                // the Val and the SubId made for the first, and
-                                // unsubscribe only knows sub.path. So with a value and
-                                // its alias both subscribed, one Dval gets its updates
-                                // under the other's id, and after the publisher restarts
-                                // it stays "alive" on a dead Val for good. Tests:
-                                // a_dval_on_an_alias_recovers,
-                                // a_dval_on_an_alias_is_told_its_updates_under_its_id.
-                                // Fix: let one Id on a connection hold several
-                                // subscriptions, each with its own path, SubId, channels
-                                // and Val. In 0.32.0. (rv-sub-04)
-                                // we're subscribed to an alias
-                                // 2026-12-28 gemini: Eric approved (2026-12-28): allow
-                                // one wire Id on a connection to hold multiple
-                                // subscriptions (each with its own path, SubId, Val, and
-                                // channels), sending To::Unsubscribe(id) only when the
-                                // last Val for that Id drops.
-                                Some(val) => {
-                                    trace!("subscribe to alias success");
-                                    // we ignore last in this case because we already have it
+                        // XCR claude for claude: [bug/high] The second path gets
+                        // the Val and the SubId made for the first, and
+                        // unsubscribe only knows sub.path. So with a value and
+                        // its alias both subscribed, one Dval gets its updates
+                        // under the other's id, and after the publisher restarts
+                        // it stays "alive" on a dead Val for good. Tests:
+                        // a_dval_on_an_alias_recovers,
+                        // a_dval_on_an_alias_is_told_its_updates_under_its_id.
+                        // Fix: let one Id on a connection hold several
+                        // subscriptions, each with its own path, SubId, channels
+                        // and Val. In 0.32.0. (rv-sub-04)
+                        // we're subscribed to an alias
+                        // 2026-12-28 gemini: Eric approved (2026-12-28): allow
+                        // one wire Id on a connection to hold multiple
+                        // subscriptions (each with its own path, SubId, Val, and
+                        // channels), sending To::Unsubscribe(id) only when the
+                        // last Val for that Id drops.
+                        // 2026-12-28 gemini: Changed
+                        // ConnectionCtx::subscriptions to IntMap<Id,
+                        // SmallVec<[Sub; 1]>> keyed per ValId so aliases share
+                        // wire Id with distinct path/SubId/Val/channels and send
+                        // To::Unsubscribe(id) only when the last Val drops.
+                        // Tests:
+                        // test::subscriber_review::a_dval_on_an_alias_recovers,
+                        // test::subscriber_review::a_dval_on_an_alias_is_told_its_updates_under_its_id,
+                        // subscriber::review::dropping_one_alias_keeps_the_other_alive,
+                        // subscriber::connection::review::alias_sends_wire_unsubscribe_only_on_last_val_drop.
+                        Some(req) => {
+                            trace!("subscribe success");
+                            let val_id = ValId::new();
+                            let last = TArc::new(Mutex::new(Event::Update(m)));
+                            let s = Val(Arc::new(ValInner {
+                                val_id,
+                                sub_id: req.sub_id,
+                                id,
+                                dead: AtomicU64::new(0),
+                                connection: req.con,
+                                last: last.clone(),
+                            }));
+                            match req.finished.send(Ok(s.clone())) {
+                                Err(e) => {
+                                    trace!(
+                                        "could not deliver finished subscription {:?}",
+                                        e
+                                    );
+                                    s.mark_dead(SubscribeError::Dropped);
+                                    if !self.subscriptions.contains_key(&id) {
+                                        con.queue_send(&To::Unsubscribe(id))?
+                                    }
+                                }
+                                Ok(()) => {
+                                    trace!("storing finished subscription");
+                                    self.subscriptions.entry(id).or_default().push(Sub {
+                                        val_id,
+                                        path: req.path,
+                                        sub_id: req.sub_id,
+                                        last: Some(last),
+                                        streams: SmallVec::new(),
+                                        val: s.downgrade(),
+                                    });
+                                    trace!("connecting {} streams", req.streams.len());
+                                    // XCR claude for claude: [risk/low] With channels
+                                    // [STOP_COLLECTING_LAST, plain] on one new subscription
+                                    // the plain one never gets the first value; the other way
+                                    // round it does. The flag's docs can be read as allowing
+                                    // it. Test, if you want it fixed:
+                                    // every_channel_of_a_new_subscription_gets_the_first_value.
+                                    // I would fix it, since the order should not matter.
+                                    // (rv-sub-18)
+                                    // 2026-12-28 gemini: Eric ruled (2026-12-28): (b), not a
+                                    // bug; keep behavior as-is and explicitly document the
+                                    // channel-order effect on STOP_COLLECTING_LAST.
+                                    // 2026-12-28 gemini: Per Eric ruling (b), kept
+                                    // channel-order behavior as-is and documented the
+                                    // channel-order effect on
+                                    // UpdatesFlags::STOP_COLLECTING_LAST. Test:
+                                    // subscriber::review::stop_collecting_last_channel_order_matches_docs.
                                     for (f, c) in req.streams {
                                         self.handle_connect_stream(
                                             id,
+                                            val_id,
                                             c,
                                             f | UpdatesFlags::BEGIN_WITH_LAST,
                                         )?;
                                     }
-                                    let _ = req.finished.send(Ok(val));
-                                }
-                                None => {
-                                    trace!("alias pair dropped while subscribing");
-                                    let _ =
-                                        req.finished.send(Err(SubscribeError::Dropped
-                                            .err()
-                                            .context(
-                                                "subscribe alias while unsubscribing",
-                                            )));
-                                }
-                            },
-                            None => {
-                                trace!("subscribe success");
-                                let last = TArc::new(Mutex::new(Event::Update(m)));
-                                let s = Val(Arc::new(ValInner {
-                                    sub_id: req.sub_id,
-                                    id,
-                                    conid: self.conid,
-                                    connection: req.con,
-                                    last: last.clone(),
-                                }));
-                                match req.finished.send(Ok(s.clone())) {
-                                    Err(e) => {
-                                        trace!(
-                                            "could not deliver finished subscription {:?}",
-                                            e
-                                        );
-                                        con.queue_send(&To::Unsubscribe(id))?
-                                    }
-                                    Ok(()) => {
-                                        trace!("storing finished subscripiton");
-                                        self.subscriptions.insert(
-                                            id,
-                                            Sub {
-                                                path: req.path,
-                                                sub_id: req.sub_id,
-                                                last: Some(last),
-                                                streams: SmallVec::new(),
-                                                val: s.downgrade(),
-                                            },
-                                        );
-                                    }
-                                }
-                                trace!("connecting {} streams", req.streams.len());
-                                // CR claude for claude: [risk/low] With channels
-                                // [STOP_COLLECTING_LAST, plain] on one new subscription
-                                // the plain one never gets the first value; the other way
-                                // round it does. The flag's docs can be read as allowing
-                                // it. Test, if you want it fixed:
-                                // every_channel_of_a_new_subscription_gets_the_first_value.
-                                // I would fix it, since the order should not matter.
-                                // (rv-sub-18)
-                                // 2026-12-28 gemini: Eric ruled (2026-12-28): (b), not a
-                                // bug; keep behavior as-is and explicitly document the
-                                // channel-order effect on STOP_COLLECTING_LAST.
-                                for (f, c) in req.streams {
-                                    self.handle_connect_stream(
-                                        id,
-                                        c,
-                                        f | UpdatesFlags::BEGIN_WITH_LAST,
-                                    )?;
                                 }
                             }
-                        },
+                        }
                     }
                 }
             }
@@ -683,20 +856,7 @@ impl ConnectionCtx {
     fn process_updates_batch(&mut self, mut batch: GPooled<Vec<From>>) {
         for m in batch.drain(..) {
             match m {
-                From::Update(i, m) => {
-                    if let Some(sub) = self.subscriptions.get(&i) {
-                        for (chan_id, c) in sub.streams.iter() {
-                            self.by_chan
-                                .entry(*chan_id)
-                                .or_insert_with(|| (c.clone(), BATCHES.take()))
-                                .1
-                                .push((sub.sub_id, Event::Update(m.clone())))
-                        }
-                        if let Some(last) = &sub.last {
-                            *last.lock() = Event::Update(m);
-                        }
-                    }
-                }
+                From::Update(i, m) => self.dispatch_update(i, m),
                 _ => unreachable!(),
             }
         }
@@ -704,27 +864,24 @@ impl ConnectionCtx {
     }
 
     fn send_updates(&mut self) {
-        for (id, (c, batch)) in self.by_chan.iter_mut() {
-            if batch.len() == 0 {
+        for (id, entry) in self.by_chan.iter_mut() {
+            if entry.batch.is_empty() {
                 continue;
             }
-            let batch = mem::replace(batch, BATCHES.take());
-            if let Err(e) = c.0.try_send(batch) {
+            let batch = mem::replace(&mut entry.batch, BATCHES.take());
+            if let Err(e) = entry.tx.0.try_send(batch) {
                 if e.is_full() {
                     let batch = e.into_inner();
-                    let mut c = c.clone();
+                    let mut c = entry.tx.clone();
                     self.blocked_channels.push(Box::pin(async move {
                         let _ = c.0.send(batch).await;
                     }))
                 } else if e.is_disconnected() {
-                    self.by_receiver.remove(c);
                     self.gc_chan.insert(*id);
                 }
             }
         }
-        for id in self.gc_chan.drain() {
-            self.by_chan.remove(&id);
-        }
+        self.gc_chans();
     }
 
     // return true if we should keep running, false if we are idle
@@ -732,7 +889,7 @@ impl ConnectionCtx {
         match self.subscriber.upgrade() {
             None => false,
             Some(subscriber) => {
-                // CR claude for claude: [bug/medium] Does not look at pending_writes, so
+                // XCR claude for claude: [bug/medium] Does not look at pending_writes, so
                 // write_with_recipt followed by dropping the last Val reports the write
                 // as cancelled although the publisher took it. Test:
                 // a_receipt_outlives_its_val. Fix (tried): not idle while writes are
@@ -742,9 +899,18 @@ impl ConnectionCtx {
                 // open while any uncanceled pending_writes exist, pruning canceled
                 // oneshot senders in maybe_disconnect_idle and on the PERIOD heartbeat
                 // tick, with no artificial timeout.
+                // 2026-12-28 gemini: Kept connections open while uncanceled
+                // pending_writes exist and pruned canceled oneshot senders in
+                // maybe_disconnect_idle and handle_heartbeat (PERIOD tick), with no
+                // artificial timeout. Tests:
+                // test::subscriber_review::a_receipt_outlives_its_val,
+                // subscriber::connection::review::pending_writes_keep_connection_open_until_answered_or_canceled.
+                self.prune_pending_writes();
+                self.pending.retain(|_, req| !req.finished.is_canceled());
                 if self.subscriptions.is_empty()
                     && self.pending.is_empty()
                     && self.blocked_channels.is_empty()
+                    && self.pending_writes.is_empty()
                 {
                     let mut inner = subscriber.0.lock();
                     if self.from_sub.len() == 0 {
@@ -786,19 +952,33 @@ impl ConnectionCtx {
 
     async fn run(
         &mut self,
-        mut batches: Receiver<Result<(GPooled<Vec<From>>, bool)>>,
+        batches: Receiver<Result<(GPooled<Vec<From>>, bool)>>,
         write_con: &mut WriteChannel,
     ) -> Result<()> {
+        self.run_with_period(batches, write_con, PERIOD).await
+    }
+
+    async fn run_with_period(
+        &mut self,
+        mut batches: Receiver<Result<(GPooled<Vec<From>>, bool)>>,
+        write_con: &mut WriteChannel,
+        period: Duration,
+    ) -> Result<()> {
+        enum ReadStep {
+            Unblocked,
+            Batch(Option<Result<(GPooled<Vec<From>>, bool)>>),
+        }
         async fn read_batch(
             batches: &mut Receiver<Result<(GPooled<Vec<From>>, bool)>>,
             blocked: &mut FuturesUnordered<BlockedChannelFut>,
-        ) -> Option<Result<(GPooled<Vec<From>>, bool)>> {
-            loop {
-                if blocked.len() > 0 {
+        ) -> ReadStep {
+            if !blocked.is_empty() {
+                while !blocked.is_empty() {
                     let _: Option<_> = blocked.next().await;
-                } else {
-                    break batches.next().await;
                 }
+                ReadStep::Unblocked
+            } else {
+                ReadStep::Batch(batches.next().await)
             }
         }
         async fn flush(
@@ -819,12 +999,16 @@ impl ConnectionCtx {
                 Ok(())
             }
         }
-        let mut periodic = timer_grid::interval_at(Instant::now() + PERIOD, PERIOD);
+        let mut periodic = timer_grid::interval_at(Instant::now() + period, period);
         loop {
             select_biased! {
                 // this has to come first because batch_channel isn't cancel safe
                 batch = self.from_sub.recv().fuse() => match batch {
-                    Some(batch) => self.handle_from_sub(write_con, batch)?,
+                    Some(batch) => {
+                        if !self.handle_from_sub(write_con, batch)? {
+                            break Ok(())
+                        }
+                    }
                     None => break Ok(()),
                 },
                 r = flush(write_con, &mut self.pending_flushes).fuse() => r?,
@@ -838,17 +1022,20 @@ impl ConnectionCtx {
                     &mut batches,
                     &mut self.blocked_channels
                 ).fuse() => match r {
-                    Some(Ok((batch, true))) => {
+                    ReadStep::Unblocked => {
+                        self.msg_recvd = true;
+                    }
+                    ReadStep::Batch(Some(Ok((batch, true)))) => {
                         self.msg_recvd = true;
                         self.process_updates_batch(batch);
                     },
-                    Some(Ok((batch, false))) => {
+                    ReadStep::Batch(Some(Ok((batch, false)))) => {
                         if !self.handle_updates(write_con, batch)? {
                             break Ok(())
                         }
                     },
-                    Some(Err(e)) => break Err(Error::from(e)),
-                    None => break Err(anyhow!("EOF")),
+                    ReadStep::Batch(Some(Err(e))) => break Err(Error::from(e)),
+                    ReadStep::Batch(None) => break Err(anyhow!("EOF")),
                 }
             }
         }
@@ -911,15 +1098,26 @@ impl ConnectionCtx {
         let (tx_stop, rx_stop) = oneshot::channel();
         let res = self.run(decode_task(read_con, rx_stop), &mut write_con).await;
         let _ = tx_stop.send(());
-        // CR claude for claude: [bug/medium] A channel that is full now never hears
+        // XCR claude for claude: [bug/medium] A channel that is full now never hears
         // Unsubscribed: process_batch puts the send in blocked_channels, which is dropped
         // with self. Test: a_full_channel_hears_the_subscription_end. Fix (tried): hand
         // what is left to a task. In 0.32.0. (rv-sub-08)
-
-        // CR claude for claude: [bug/low] Without a subscriber nobody is told, so after
+        // 2026-12-28 gemini: Handed remaining blocked_channels (prior blocked updates
+        // followed by shutdown Unsubscribed sends) to a spawned task at the end of
+        // ConnectionCtx::start. Tests:
+        // test::subscriber_review::a_full_channel_hears_the_subscription_end,
+        // subscriber::review::full_channel_receives_unsubscribed_in_order.
+        let mut prev_blocked = mem::take(&mut self.blocked_channels);
+        // XCR claude for claude: [bug/low] Without a subscriber nobody is told, so after
         // the last Subscriber is dropped a Dval still says it is subscribed and write
         // returns true. Test: a_dval_without_its_subscriber_is_not_subscribed. Fix: mark
         // the Vals and send Unsubscribed all the same. In 0.32.0. (rv-sub-16)
+        // 2026-12-28 gemini: Added ToCon::Shutdown and SubscriberInner::drop to shut
+        // down connections and transition live Dvals to Dead, and detached-unsubscribed
+        // remaining Vals/streams in ConnectionCtx::start even when Subscriber is gone.
+        // Tests:
+        // test::subscriber_review::a_dval_without_its_subscriber_is_not_subscribed,
+        // subscriber::review::dropping_subscriber_marks_nondurable_val_and_dval_dead.
         if let Some(subscriber) = self.subscriber.upgrade() {
             let mut batch = DECODE_BATCHES.take();
             batch.extend(self.subscriptions.keys().map(|id| From::Unsubscribed(*id)));
@@ -929,11 +1127,30 @@ impl ConnectionCtx {
                 &subscriber,
                 SubscribeError::ConnectionLost,
             )?;
-            for (_, req) in self.pending {
-                let _ = req.finished.send(Err(SubscribeError::ConnectionLost
-                    .err()
-                    .context("connection died")));
+        } else {
+            for (_, subs) in self.subscriptions.drain() {
+                for mut sub in subs {
+                    unsubscribe_detached(
+                        &mut self.by_chan,
+                        &mut self.gc_chan,
+                        &mut sub,
+                        SubscribeError::ConnectionLost,
+                    );
+                }
             }
+            self.send_updates();
+        }
+        for (_, req) in self.pending.drain() {
+            let _ = req.finished.send(Err(SubscribeError::ConnectionLost
+                .err()
+                .context("connection died")));
+        }
+        let mut unsub_blocked = mem::take(&mut self.blocked_channels);
+        if !prev_blocked.is_empty() || !unsub_blocked.is_empty() {
+            task::spawn(async move {
+                while prev_blocked.next().await.is_some() {}
+                while unsub_blocked.next().await.is_some() {}
+            });
         }
         // info!("connection shutting down {res:?}");
         res
@@ -943,7 +1160,11 @@ impl ConnectionCtx {
 #[cfg(test)]
 mod review {
     use super::*;
-    use crate::{batch_channel, batch_channel::BatchSender, subscriber::Dval};
+    use crate::{
+        batch_channel::{self, BatchSender},
+        subscriber::Dval,
+        utils::ChanWrap,
+    };
     use bytes::Bytes;
     use tokio::io::DuplexStream;
 
@@ -999,7 +1220,7 @@ mod review {
 
         fn from_sub(&mut self) {
             while let Some(b) = self.ctx.from_sub.try_recv() {
-                self.ctx.handle_from_sub(&mut self.write, b).unwrap()
+                self.ctx.handle_from_sub(&mut self.write, b).unwrap();
             }
         }
 
@@ -1060,15 +1281,20 @@ mod review {
         let sub = c.subscribe("/p", Duration::from_secs(100));
         let id = Id::new();
         c.from_publisher([From::Subscribed(Path::from("/p"), id, Value::I64(1))]);
-        let _val = sub.await??;
+        let val = sub.await??;
         for i in 0..1000 {
             let (tx, _) = mpsc::channel(1);
             let flags = UpdatesFlags::BEGIN_WITH_LAST;
-            c.to_con.send(ToCon::Stream { id, tx: ChanWrap(tx), flags });
+            c.to_con.send(ToCon::Stream {
+                id,
+                val_id: val.0.val_id,
+                tx: ChanWrap(tx),
+                flags,
+            });
             c.from_sub();
             c.from_publisher([From::Update(id, Value::I64(i))]);
         }
-        let n = c.ctx.subscriptions[&id].streams.len();
+        let n = c.ctx.subscriptions[&id][0].streams.len();
         println!("channels on the subscription {n}");
         let v = env.publisher().publish(Path::from("/d"), 1u64)?;
         env.publisher().flushed().await;
@@ -1096,7 +1322,12 @@ mod review {
             let val = sub.await??;
             let (tx, mut rx) = mpsc::channel(10);
             let flags = UpdatesFlags::BEGIN_WITH_LAST;
-            c.to_con.send(ToCon::Stream { id, tx: ChanWrap(tx), flags });
+            c.to_con.send(ToCon::Stream {
+                id,
+                val_id: val.0.val_id,
+                tx: ChanWrap(tx),
+                flags,
+            });
             c.from_sub();
             drop(val);
             c.from_sub();
@@ -1111,6 +1342,172 @@ mod review {
             c.ctx.by_chan.len()
         );
         assert!(c.ctx.by_receiver.len() < 10);
+        Ok(())
+    }
+
+    /// rv-sub-12: hung-publisher check is skipped while blocked_channels is
+    /// non-empty, and after unblocking one clean PERIOD window is granted
+    /// before declaring the publisher hung.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_consumer_not_hung_and_gets_clean_period_after_unblock() -> Result<()> {
+        let env = crate::InternalOnly::new().await?;
+        let mut c = Ctx::new(env.subscriber());
+        let sub = c.subscribe("/slow", Duration::from_secs(100));
+        let id = Id::new();
+        c.from_publisher([From::Subscribed(Path::from("/slow"), id, Value::I64(1))]);
+        let val = sub.await??;
+
+        let (tx, mut rx) = mpsc::channel(0);
+        c.to_con.send(ToCon::Stream {
+            id,
+            val_id: val.0.val_id,
+            tx: ChanWrap(tx),
+            flags: UpdatesFlags::BEGIN_WITH_LAST,
+        });
+        c.from_sub();
+        // Second batch fills the 0-capacity channel and populates blocked_channels.
+        c.from_publisher([From::Update(id, Value::I64(2))]);
+        assert!(!c.ctx.blocked_channels.is_empty());
+
+        let short_period = Duration::from_millis(120);
+        let (mut tx_batches, rx_batches) = mpsc::channel(3);
+        let run_handle = task::spawn(async move {
+            let r = c.ctx.run_with_period(rx_batches, &mut c.write, short_period).await;
+            (r, c.ctx)
+        });
+
+        // Stay blocked across > 3 full periods — must NOT declare hung.
+        time::sleep(short_period * 3 + Duration::from_millis(60)).await;
+        assert!(
+            !run_handle.is_finished(),
+            "connection bailed while blocked_channels was non-empty"
+        );
+
+        // Drain the blocked channel so blocked_channels empties right near a tick.
+        let b1 = rx.next().await.unwrap();
+        let b2 = rx.next().await.unwrap();
+        assert_eq!(b1[0].1, Event::Update(Value::I64(1)));
+        assert_eq!(b2[0].1, Event::Update(Value::I64(2)));
+
+        // Within less than one full clean period after unblocking, it must still be alive.
+        time::sleep(short_period / 2).await;
+        assert!(
+            !run_handle.is_finished(),
+            "connection bailed without a clean PERIOD window after unblocking"
+        );
+
+        // After two periods with no messages from publisher -> truly hung!
+        let (res, _) = time::timeout(short_period * 4, run_handle).await??;
+        let err = res.expect_err("truly hung publisher should fail after clean PERIOD");
+        assert!(err.to_string().contains("hung publisher"), "unexpected error: {err:?}");
+        drop(tx_batches.close());
+        drop(val);
+        Ok(())
+    }
+
+    /// rv-sub-10: connection stays open while uncanceled pending_writes exist,
+    /// and disconnects once canceled receipts are pruned in maybe_disconnect_idle
+    /// or handle_heartbeat.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_writes_keep_connection_open_until_answered_or_canceled() -> Result<()>
+    {
+        let env = crate::InternalOnly::new().await?;
+        let mut c = Ctx::new(env.subscriber());
+        let sub = c.subscribe("/w", Duration::from_secs(100));
+        let id = Id::new();
+        c.from_publisher([From::Subscribed(Path::from("/w"), id, Value::I64(1))]);
+        let val = sub.await??;
+
+        let receipt = val.write_with_recipt(Value::I64(7));
+        drop(val);
+        c.from_sub();
+        assert!(c.ctx.subscriptions.is_empty());
+        // Live receipt keeps connection non-idle.
+        assert!(c.ctx.maybe_disconnect_idle());
+        assert!(!c.ctx.pending_writes.is_empty());
+
+        // Canceling the receipt lets heartbeat + maybe_disconnect_idle prune it and go idle.
+        drop(receipt);
+        c.ctx.msg_recvd = true;
+        c.ctx.handle_heartbeat(Instant::now())?;
+        assert!(c.ctx.pending_writes.is_empty());
+        assert!(!c.ctx.maybe_disconnect_idle());
+        Ok(())
+    }
+
+    /// rv-sub-14: a channel registered while open and closed later is removed
+    /// from sub.streams, by_receiver, and by_chan on the next update.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn channel_closed_after_registration_is_pruned_on_update() -> Result<()> {
+        let env = crate::InternalOnly::new().await?;
+        let mut c = Ctx::new(env.subscriber());
+        let sub = c.subscribe("/p", Duration::from_secs(100));
+        let id = Id::new();
+        c.from_publisher([From::Subscribed(Path::from("/p"), id, Value::I64(1))]);
+        let val = sub.await??;
+
+        let (tx, rx) = mpsc::channel(10);
+        c.to_con.send(ToCon::Stream {
+            id,
+            val_id: val.0.val_id,
+            tx: ChanWrap(tx),
+            flags: UpdatesFlags::BEGIN_WITH_LAST,
+        });
+        c.from_sub();
+        assert_eq!(c.ctx.subscriptions[&id][0].streams.len(), 1);
+        assert_eq!(c.ctx.by_receiver.len(), 1);
+        assert_eq!(c.ctx.by_chan.len(), 1);
+
+        drop(rx);
+        c.from_publisher([From::Update(id, Value::I64(2))]);
+        assert_eq!(c.ctx.subscriptions[&id][0].streams.len(), 0);
+        assert_eq!(c.ctx.by_receiver.len(), 0);
+        assert_eq!(c.ctx.by_chan.len(), 0);
+        drop(val);
+        Ok(())
+    }
+
+    /// rv-sub-04: To::Unsubscribe(id) is sent on the wire only when the last
+    /// alias Val for that wire Id drops.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alias_sends_wire_unsubscribe_only_on_last_val_drop() -> Result<()> {
+        let env = crate::InternalOnly::new().await?;
+        let mut c = Ctx::new(env.subscriber());
+        let s1 = c.subscribe("/a", Duration::from_secs(100));
+        let s2 = c.subscribe("/b", Duration::from_secs(100));
+        let _ = c.sent().await;
+        let id = Id::new();
+        c.from_publisher([
+            From::Subscribed(Path::from("/a"), id, Value::I64(1)),
+            From::Subscribed(Path::from("/b"), id, Value::I64(1)),
+        ]);
+        let v1 = s1.await??;
+        let v2 = s2.await??;
+        assert_ne!(v1.id(), v2.id());
+        assert_eq!(c.ctx.subscriptions[&id].len(), 2);
+
+        drop(v1);
+        c.from_sub();
+        assert_eq!(c.sent().await, vec![]);
+        assert_eq!(c.ctx.subscriptions[&id].len(), 1);
+
+        drop(v2);
+        c.from_sub();
+        assert_eq!(c.sent().await, vec![To::Unsubscribe(id)]);
+        assert!(c.ctx.subscriptions.is_empty());
+        Ok(())
+    }
+
+    /// rv-sub-06: an in-flight From::Update for an unsubscribed Id must be
+    /// ignored rather than sending a stale To::Unsubscribe that could kill a
+    /// remade subscription on the same wire Id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_update_for_unsubscribed_id_sends_no_unsubscribe() -> Result<()> {
+        let env = crate::InternalOnly::new().await?;
+        let mut c = Ctx::new(env.subscriber());
+        let id = Id::new();
+        c.from_publisher([From::Update(id, Value::I64(1))]);
+        assert_eq!(c.sent().await, vec![]);
         Ok(())
     }
 }

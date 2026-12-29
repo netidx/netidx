@@ -1,0 +1,354 @@
+use super::*;
+use crate::{
+    path::Path,
+    publisher::{Publisher, PublisherBuilder},
+};
+use futures::channel::mpsc;
+use std::time::Duration;
+use tokio::time::{self, Instant};
+
+const TO: Duration = Duration::from_secs(10);
+const SETTLE: Duration = Duration::from_millis(200);
+
+type Batch = GPooled<Vec<(SubId, Event)>>;
+
+fn u(i: u64) -> Event {
+    Event::Update(Value::U64(i))
+}
+
+async fn update(pb: &Publisher, v: &crate::publisher::Val, i: u64) {
+    let mut b = pb.start_batch();
+    v.update(&mut b, i);
+    b.commit(None).await;
+}
+
+async fn collect(rx: &mut mpsc::Receiver<Batch>, wait: Duration) -> Vec<(SubId, Event)> {
+    let mut seen = vec![];
+    let deadline = Instant::now() + wait;
+    while let Ok(Some(mut b)) = time::timeout_at(deadline, rx.next()).await {
+        seen.extend(b.drain(..));
+    }
+    seen
+}
+
+/// rv-sub-02: cancelling a subscribe while awaiting resolve or publisher reply
+/// removes the pending entry and fails any concurrent waiter with Dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_subscribe_fails_waiter_and_frees_path() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let path = Path::from("/rv02/held/x");
+    let mut df = pb.publish_default(Path::from("/rv02/held"))?;
+    pb.flushed().await;
+
+    let f1 = sub.subscribe_nondurable_one(path.clone(), None);
+    let waiter = task::spawn({
+        let sub = sub.clone();
+        let path = path.clone();
+        async move {
+            time::sleep(Duration::from_millis(100)).await;
+            sub.subscribe_nondurable_one(path, Some(Duration::from_secs(5))).await
+        }
+    });
+    assert!(time::timeout(Duration::from_millis(300), f1).await.is_err());
+
+    // Waiter must fail promptly instead of hanging forever.
+    let wres = time::timeout(TO, waiter).await??;
+    assert!(wres.is_err());
+    let err = wres.unwrap_err();
+    assert!(
+        SubscribeErrors::classify(&err, &path).contains(SubscribeError::Dropped),
+        "expected Dropped, got {err:?}"
+    );
+
+    let (_, reply) = df.next().await.expect("default publisher ended");
+    let _v = pb.publish(path.clone(), 42u64)?;
+    pb.flushed().await;
+    let _ = reply.send(());
+    time::sleep(SETTLE).await;
+
+    let val = time::timeout(TO, sub.subscribe_nondurable_one(path, Some(TO))).await??;
+    assert_eq!(val.last(), u(42));
+    Ok(())
+}
+
+/// rv-sub-03: duplicate paths in one batch merge both channel lists.
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_path_in_batch_merges_channels() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let path = Path::from("/rv03/twice");
+    let v = pb.publish(path.clone(), 10u64)?;
+    pb.flushed().await;
+
+    let (tx1, mut rx1) = mpsc::channel::<Batch>(10);
+    let (tx2, mut rx2) = mpsc::channel::<Batch>(10);
+    let res = time::timeout(
+        TO,
+        sub.subscribe_nondurable_updates(
+            [
+                (path.clone(), [(UpdatesFlags::BEGIN_WITH_LAST, tx1)]),
+                (path.clone(), [(UpdatesFlags::BEGIN_WITH_LAST, tx2)]),
+            ],
+            Some(TO),
+        )
+        .await
+        .collect::<Vec<_>>(),
+    )
+    .await?;
+    assert_eq!(res.len(), 1);
+    let _val = res.into_iter().next().unwrap().1?;
+    update(pb, &v, 11).await;
+
+    let s1 = collect(&mut rx1, Duration::from_millis(300)).await;
+    let s2 = collect(&mut rx2, Duration::from_millis(300)).await;
+    assert!(s1.iter().any(|(_, e)| *e == u(10)) && s1.iter().any(|(_, e)| *e == u(11)));
+    assert!(s2.iter().any(|(_, e)| *e == u(10)) && s2.iter().any(|(_, e)| *e == u(11)));
+    Ok(())
+}
+
+/// rv-sub-04: dropping one alias subscription leaves the other alias alive on
+/// the shared wire Id; dropping the last alias unsubscribes from the publisher.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_one_alias_keeps_the_other_alive() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let v = pb.publish(Path::from("/rv04/a"), 1u64)?;
+    pb.alias(v.id(), Path::from("/rv04/b"))?;
+    pb.flushed().await;
+
+    let (tx_a, mut rx_a) = mpsc::channel::<Batch>(10);
+    let (tx_b, mut rx_b) = mpsc::channel::<Batch>(10);
+    let va = sub
+        .subscribe_nondurable_one_updates(
+            Path::from("/rv04/a"),
+            [(UpdatesFlags::BEGIN_WITH_LAST, tx_a)],
+            Some(TO),
+        )
+        .await?;
+    let vb = sub
+        .subscribe_nondurable_one_updates(
+            Path::from("/rv04/b"),
+            [(UpdatesFlags::BEGIN_WITH_LAST, tx_b)],
+            Some(TO),
+        )
+        .await?;
+    assert_ne!(va.id(), vb.id());
+    assert_eq!(pb.subscribed_len(&v.id()), 1);
+
+    drop(va);
+    // /a's channel must receive Unsubscribed and close; /b stays alive.
+    let mut a_events = vec![];
+    time::timeout(TO, async {
+        while let Some(mut b) = rx_a.next().await {
+            a_events.extend(b.drain(..));
+        }
+    })
+    .await?;
+    assert!(a_events.iter().any(|(_, e)| *e == Event::Unsubscribed));
+
+    update(pb, &v, 2).await;
+    let b_events = collect(&mut rx_b, Duration::from_millis(300)).await;
+    assert_eq!(vb.last(), u(2));
+    assert!(b_events.iter().any(|(id, e)| *id == vb.id() && *e == u(2)));
+    assert_eq!(pb.subscribed_len(&v.id()), 1);
+
+    drop(vb);
+    let deadline = Instant::now() + TO;
+    while pb.subscribed_len(&v.id()) > 0 && Instant::now() < deadline {
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(pb.subscribed_len(&v.id()), 0);
+    Ok(())
+}
+
+/// rv-sub-13: deadline applies during WaitingOther as well as during
+/// Subscribing, without disturbing the primary caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_other_enforces_its_own_deadline() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let path = Path::from("/rv13/held/x");
+    let mut df = pb.publish_default(Path::from("/rv13/held"))?;
+    pb.flushed().await;
+
+    let primary = task::spawn({
+        let sub = sub.clone();
+        let path = path.clone();
+        async move { sub.subscribe_nondurable_one(path, None).await }
+    });
+    let (_, reply) =
+        time::timeout(TO, df.next()).await?.expect("default publisher ended");
+
+    let start = Instant::now();
+    let second = sub
+        .subscribe_nondurable_one(path.clone(), Some(Duration::from_millis(200)))
+        .await;
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(second.is_err());
+    assert!(
+        SubscribeErrors::classify(&second.unwrap_err(), &path)
+            .contains(SubscribeError::SubscribeTimeout)
+    );
+
+    let _v = pb.publish(path, 99u64)?;
+    pb.flushed().await;
+    let _ = reply.send(());
+
+    let val = time::timeout(TO, primary).await???;
+    assert_eq!(val.last(), u(99));
+    Ok(())
+}
+
+/// rv-sub-16: dropping the last Subscriber immediately transitions live Dvals
+/// and marks nondurable Vals dead with Unsubscribed sent to their channels.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_subscriber_marks_nondurable_val_and_dval_dead() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let pb = env.publisher();
+    let sub = SubscriberBuilder::new(env.cfg()).build()?;
+    let v1 = pb.publish(Path::from("/rv16/d"), 1u64)?;
+    let v2 = pb.publish(Path::from("/rv16/n"), 2u64)?;
+    pb.flushed().await;
+
+    let (tx_d, mut rx_d) = mpsc::channel::<Batch>(10);
+    let (tx_n, mut rx_n) = mpsc::channel::<Batch>(10);
+    let dv = sub.subscribe_updates(
+        Path::from("/rv16/d"),
+        [(UpdatesFlags::BEGIN_WITH_LAST, tx_d)],
+    );
+    time::timeout(TO, dv.wait_subscribed()).await??;
+    let val = sub
+        .subscribe_nondurable_one_updates(
+            Path::from("/rv16/n"),
+            [(UpdatesFlags::BEGIN_WITH_LAST, tx_n)],
+            Some(TO),
+        )
+        .await?;
+
+    drop(sub);
+
+    assert_eq!(dv.last(), Event::Unsubscribed);
+    assert!(!dv.write(Value::U64(9)));
+
+    let mut d_seen = vec![];
+    time::timeout(TO, async {
+        while let Some(mut b) = rx_d.next().await {
+            d_seen.extend(b.drain(..));
+        }
+    })
+    .await?;
+    assert!(d_seen.iter().any(|(_, e)| *e == Event::Unsubscribed));
+
+    let mut n_seen = vec![];
+    time::timeout(TO, async {
+        while let Some(mut b) = rx_n.next().await {
+            n_seen.extend(b.drain(..));
+        }
+    })
+    .await?;
+    assert!(n_seen.iter().any(|(_, e)| *e == Event::Unsubscribed));
+    assert_eq!(val.last(), Event::Unsubscribed);
+    assert!(val.is_dead());
+    drop((v1, v2));
+    Ok(())
+}
+
+/// rv-sub-17: backoff does not reset on short-lived subscriptions, and resets
+/// once a subscription has lasted at least BACKOFF_RESET.
+#[test]
+fn backoff_resets_only_after_long_lived_subscription() {
+    let start = Instant::now();
+    let mut dv = DvalInner {
+        sub_id: SubId::new(),
+        sub: DvState::Dead(Box::new(DvDead {
+            queued_writes: Vec::new(),
+            waiting: Vec::new(),
+            next_try: start,
+            errors: SubscribeErrors::default(),
+        })),
+        streams: SmallVec::new(),
+        tries: 0,
+        subscribed_at: None,
+        resub_gen: 0,
+    };
+
+    // Repeated immediate drops increment tries without resetting.
+    for expected in 1..=5 {
+        dv.subscribed_at = Some(start);
+        let _ = backoff(&mut dv, start + Duration::from_millis(50));
+        assert_eq!(dv.tries, expected);
+        assert!(dv.subscribed_at.is_none());
+    }
+
+    // Surviving at least BACKOFF_RESET resets tries back to 0 before incrementing to 1.
+    dv.subscribed_at = Some(start);
+    let wait = backoff(&mut dv, start + BACKOFF_RESET);
+    assert_eq!(dv.tries, 1);
+    assert_eq!(wait, Duration::ZERO);
+}
+
+/// rv-sub-18 (Eric ruled (b)): STOP_COLLECTING_LAST takes effect in channel
+/// registration order; placing it first suppresses initial replay for later
+/// channels, while placing it last lets earlier channels receive the initial
+/// value.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_collecting_last_channel_order_matches_docs() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let _v1 = pb.publish(Path::from("/rv18/first"), 42u64)?;
+    let _v2 = pb.publish(Path::from("/rv18/last"), 42u64)?;
+    pb.flushed().await;
+
+    let (tx0, mut rx0) = mpsc::channel::<Batch>(10);
+    let (tx1, mut rx1) = mpsc::channel::<Batch>(10);
+    let _d1 = sub.subscribe_updates(
+        Path::from("/rv18/first"),
+        [(UpdatesFlags::STOP_COLLECTING_LAST, tx0), (UpdatesFlags::BEGIN_WITH_LAST, tx1)],
+    );
+    let s0 = collect(&mut rx0, Duration::from_millis(400)).await;
+    let s1 = collect(&mut rx1, Duration::from_millis(400)).await;
+    assert_eq!((s0.len(), s1.len()), (1, 0));
+
+    let (tx2, mut rx2) = mpsc::channel::<Batch>(10);
+    let (tx3, mut rx3) = mpsc::channel::<Batch>(10);
+    let _d2 = sub.subscribe_updates(
+        Path::from("/rv18/last"),
+        [(UpdatesFlags::BEGIN_WITH_LAST, tx2), (UpdatesFlags::STOP_COLLECTING_LAST, tx3)],
+    );
+    let s2 = collect(&mut rx2, Duration::from_millis(400)).await;
+    let s3 = collect(&mut rx3, Duration::from_millis(400)).await;
+    assert_eq!((s2.len(), s3.len()), (1, 1));
+    Ok(())
+}
+
+/// rv-sub-08: a channel that already had a blocked update followed by
+/// Unsubscribed on connection close receives Update before Unsubscribed.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_channel_receives_unsubscribed_in_order() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let sub = env.subscriber();
+    let pb = PublisherBuilder::new(env.cfg()).build().await?;
+    let path = Path::from("/rv08/full");
+    let v = pb.publish(path.clone(), 1u64)?;
+    pb.flushed().await;
+
+    let (tx, mut rx) = mpsc::channel::<Batch>(0);
+    let _val = sub
+        .subscribe_nondurable_one_updates(
+            path,
+            [(UpdatesFlags::BEGIN_WITH_LAST, tx)],
+            Some(TO),
+        )
+        .await?;
+    update(&pb, &v, 2).await;
+    time::sleep(SETTLE).await;
+    pb.shutdown().await;
+    drop(v);
+    time::sleep(SETTLE).await;
+
+    let seen = collect(&mut rx, Duration::from_secs(2)).await;
+    assert_eq!(seen.last().map(|(_, e)| e), Some(&Event::Unsubscribed));
+    assert!(seen.iter().any(|(_, e)| *e == u(1)));
+    Ok(())
+}
