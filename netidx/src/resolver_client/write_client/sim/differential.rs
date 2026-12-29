@@ -304,18 +304,14 @@ async fn sim_server_ttl_expiry_matches_real_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sim_server_permissions_match_real_server() {
+    let fix = crate::test::tls_fixture::TlsFixture::shared();
     let port = free_port();
     let child_port = free_port();
     let m = sfile::MemberServerBuilder::default()
-        .auth(sfile::Auth::Tls {
-            name: literal!("resolver.example.com"),
-            trusted: literal!("../cfg/tls/ca/certificate"),
-            certificate: literal!("../cfg/tls/resolver/certificate"),
-            private_key: literal!("../cfg/tls/resolver/private.key"),
-        })
+        .auth(fix.resolver_auth())
         .addr(local(port))
         .bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .id_map_command(literal!("../cfg/tls/id"))
+        .id_map_command(crate::test::tls_fixture::TlsFixture::id_map_command())
         .build()
         .unwrap();
     let child_ref_file = sfile::Referral {
@@ -339,7 +335,7 @@ async fn sim_server_permissions_match_real_server() {
     let _real =
         Server::new(ServerConfig::from_file(cfg).unwrap(), false, 0).await.unwrap();
 
-    let mut ccfg = ClientConfig::load("../cfg/tls/publisher/client.json").unwrap();
+    let mut ccfg = fix.publisher_client_config();
     ccfg.addrs[0].0 = local(port);
     ccfg.detach();
     let tls_cfg = ccfg.tls.clone().unwrap();

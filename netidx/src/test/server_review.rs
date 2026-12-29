@@ -687,7 +687,8 @@ async fn a_slow_id_map_holds_up_only_the_one_it_is_asked_for() -> Result<()> {
         let r = ResolverRead::new(tls_client(&[port])?, TLS);
         assert!(r.resolve([p("/x")]).await?.1[0].is_ok());
         map.delay("5");
-        let mut other = ClientConfig::load("../cfg/tls/client/client.json")?;
+        let mut other =
+            super::tls_fixture::TlsFixture::shared().subscriber_client_config();
         other.addrs[0].0 = addr(port);
         other.detach();
         let other = ResolverRead::new(other, TLS);

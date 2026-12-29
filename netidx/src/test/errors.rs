@@ -84,19 +84,14 @@ fn anon_member(port: u16, writer_ttl: u64) -> sfile::MemberServer {
 }
 
 fn tls_member(port: u16) -> sfile::MemberServer {
-    tls_member_id_map(port, literal!("../cfg/tls/id"))
+    tls_member_id_map(port, super::tls_fixture::TlsFixture::id_map_command())
 }
 
 pub(super) fn tls_member_id_map(port: u16, id_map: ArcStr) -> sfile::MemberServer {
     sfile::MemberServerBuilder::default()
         .addr(addr(port))
         .bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .auth(sfile::Auth::Tls {
-            name: literal!("resolver.example.com"),
-            trusted: literal!("../cfg/tls/ca/certificate"),
-            certificate: literal!("../cfg/tls/resolver/certificate"),
-            private_key: literal!("../cfg/tls/resolver/private.key"),
-        })
+        .auth(super::tls_fixture::TlsFixture::shared().resolver_auth())
         .id_map_command(id_map)
         .build()
         .unwrap()
@@ -132,22 +127,17 @@ async fn start(cfg: sfile::Config, id: usize) -> Server {
 
 /// The tls client config, pointed at a cluster on known ports.
 pub(super) fn tls_client(ports: &[u16]) -> Result<ClientConfig> {
-    let mut cfg = ClientConfig::load("../cfg/tls/publisher/client.json")?;
+    let mut cfg = super::tls_fixture::TlsFixture::shared().publisher_client_config();
     let auth = cfg.addrs[0].1.clone();
     cfg.addrs = ports.iter().map(|p| (addr(*p), auth.clone())).collect();
     cfg.detach();
     Ok(cfg)
 }
 
-/// The same config as a file the client will keep following. The tls paths
-/// inside it are relative to the working directory, not to the config, so
-/// writing it to a tempdir changes nothing but the addresses.
+/// The same config as a file the client will keep following.
 fn write_tls_client_cfg(path: &std::path::Path, ports: &[u16]) {
-    let src = std::fs::read_to_string("../cfg/tls/publisher/client.json").unwrap();
-    let mut cfg: serde_json::Value = serde_json::from_str(&src).unwrap();
-    let auth = cfg["addrs"][0][1].clone();
-    cfg["addrs"] =
-        ports.iter().map(|p| serde_json::json!([addr(*p).to_string(), auth])).collect();
+    let addrs: Vec<_> = ports.iter().map(|p| addr(*p)).collect();
+    let cfg = super::tls_fixture::TlsFixture::shared().publisher_client_json(&addrs);
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_string(&cfg).unwrap()).unwrap();
     std::fs::rename(&tmp, path).unwrap();
@@ -175,11 +165,9 @@ pub(super) async fn anon_server() -> Result<(Server, ClientConfig)> {
 }
 
 pub(super) async fn tls_server() -> Result<(Server, ClientConfig)> {
-    #[cfg(unix)]
-    let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver.json")?;
-    #[cfg(windows)]
-    let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver-win.json")?;
-    let mut cfg = ClientConfig::load("../cfg/tls/publisher/client.json")?;
+    let fix = super::tls_fixture::TlsFixture::shared();
+    let server_cfg = fix.server_config();
+    let mut cfg = fix.publisher_client_config();
     let server = Server::new(server_cfg, false, 0).await?;
     cfg.addrs[0].0 = *server.local_addr();
     cfg.detach();

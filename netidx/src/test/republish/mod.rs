@@ -1317,16 +1317,12 @@ fn tls_cfg(
     children: Vec<sfile::Referral>,
     allow: &[&str],
 ) -> sfile::Config {
+    let fix = super::tls_fixture::TlsFixture::shared();
     let m = sfile::MemberServerBuilder::default()
-        .auth(sfile::Auth::Tls {
-            name: literal!("resolver.example.com"),
-            trusted: literal!("../cfg/tls/ca/certificate"),
-            certificate: literal!("../cfg/tls/resolver/certificate"),
-            private_key: literal!("../cfg/tls/resolver/private.key"),
-        })
+        .auth(fix.resolver_auth())
         .addr(addr(port))
         .bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .id_map_command(literal!("../cfg/tls/id"))
+        .id_map_command(super::tls_fixture::TlsFixture::id_map_command())
         .build()
         .unwrap();
     let perms = allow.iter().map(|at| {
@@ -1344,7 +1340,7 @@ fn tls_cfg(
 const TLS: DesiredAuth = DesiredAuth::Tls { identity: None };
 
 fn tls_client(port: u16) -> ClientConfig {
-    let mut c = ClientConfig::load("../cfg/tls/publisher/client.json").unwrap();
+    let mut c = super::tls_fixture::TlsFixture::shared().publisher_client_config();
     c.addrs[0].0 = addr(port);
     c.detach();
     c

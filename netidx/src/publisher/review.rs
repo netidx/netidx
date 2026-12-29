@@ -1047,25 +1047,24 @@ async fn a_value_at_a_defaults_base_does_not_replace_it() -> Result<()> {
 /// End to end, with tls: a full publisher, and a resolver that restarts
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_publisher_survives_a_resolver_restart() -> Result<()> {
-    use crate::resolver_server::{
-        Server,
-        config::{Config as SConfig, PMap, file},
+    use crate::{
+        resolver_server::{
+            Server,
+            config::{Config as SConfig, PMap, file},
+        },
+        test::tls_fixture::TlsFixture,
     };
-    use arcstr::{ArcStr, literal};
+    use arcstr::ArcStr;
     use std::collections::HashMap;
+    let fix = TlsFixture::shared();
     let port = crate::testing::free_port();
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let scfg = || {
         let m = file::MemberServerBuilder::default()
-            .auth(file::Auth::Tls {
-                name: literal!("resolver.example.com"),
-                trusted: literal!("../cfg/tls/ca/certificate"),
-                certificate: literal!("../cfg/tls/resolver/certificate"),
-                private_key: literal!("../cfg/tls/resolver/private.key"),
-            })
+            .auth(fix.resolver_auth())
             .addr(addr)
             .bind_addr("127.0.0.1".parse().unwrap())
-            .id_map_command(literal!("../cfg/tls/id"))
+            .id_map_command(TlsFixture::id_map_command())
             .writer_ttl(2u64)
             .build()
             .unwrap();
@@ -1102,7 +1101,7 @@ async fn a_full_publisher_survives_a_resolver_restart() -> Result<()> {
         }
     }
     let server = start(scfg()).await?;
-    let mut cfg = Config::load("../cfg/tls/publisher/client.json")?;
+    let mut cfg = fix.publisher_client_config();
     cfg.addrs[0].0 = addr;
     cfg.detach();
     let auth = DesiredAuth::Tls { identity: None };

@@ -1073,8 +1073,8 @@ mod test {
 
     #[cfg(unix)]
     fn encrypted_key(path: &std::path::Path, password: &str) {
-        let plain = std::fs::read_to_string("../cfg/tls/publisher/private.key").unwrap();
-        std::fs::write(path, encrypt_private_key(&plain, password).unwrap()).unwrap();
+        let plain = &crate::test::tls_fixture::TlsFixture::shared().publisher_key_pem;
+        std::fs::write(path, encrypt_private_key(plain, password).unwrap()).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1124,10 +1124,11 @@ mod test {
     #[cfg(unix)]
     #[test]
     fn a_change_while_the_acceptor_is_built_is_noticed() {
+        let fix = crate::test::tls_fixture::TlsFixture::shared();
         let dir = tempfile::tempdir().unwrap();
         let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
-        std::fs::copy("../cfg/tls/ca/certificate", p("trusted")).unwrap();
-        std::fs::copy("../cfg/tls/publisher/certificate", p("cert")).unwrap();
+        std::fs::copy(&*fix.ca_cert, p("trusted")).unwrap();
+        std::fs::copy(&*fix.publisher_cert, p("cert")).unwrap();
         encrypted_key(p("key").as_ref(), "pw");
         pre_cache_password(&p("key"), "pw");
         // the crl is read before the key, and decrypting that takes a while

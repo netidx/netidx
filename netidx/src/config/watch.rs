@@ -432,14 +432,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_identity_added_since_startup_is_not_a_loaded_one() {
+        let fix = crate::test::tls_fixture::TlsFixture::shared();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client.json");
         let write = |identities: &[&str], addrs: &[(&str, &str)]| {
-            let id = serde_json::json!({
-                "trusted": "../cfg/tls/ca/certificate",
-                "certificate": "../cfg/tls/publisher/certificate",
-                "private_key": "../cfg/tls/publisher/private.key"
-            });
+            let id = fix.publisher_identity_json();
             let identities = identities
                 .iter()
                 .map(|n| (n.to_string(), id.clone()))

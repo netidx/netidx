@@ -125,10 +125,8 @@ async fn run_subscriber(
 ) {
     let subscriber = Subscriber::new(cfg, auth).unwrap();
     let vs = subscriber.subscribe_nondurable_one("/app/v0".into(), None).await.unwrap();
-    // we should be able to subscribe to an alias and it should
-    // behave as if we just cloned the existing
-    // subscription. E.G. no extra values in the channel.
     let va = subscriber.subscribe_nondurable_one("/app/v1".into(), None).await.unwrap();
+    assert_ne!(vs.id(), va.id());
     let q = subscriber.subscribe_nondurable_one("/app/q/foo".into(), None).await.unwrap();
     assert_eq!(q.last(), Event::Update(Value::Bool(true)));
     let (_, res) =
@@ -139,6 +137,8 @@ async fn run_subscriber(
     drop(q);
     drop(a);
     let mut c: u64 = 0;
+    let mut seen_s = false;
+    let mut seen_a = false;
     let (tx, mut rx) = mpsc::channel(10);
     let flags = UpdatesFlags::BEGIN_WITH_LAST | UpdatesFlags::NO_SPURIOUS;
     vs.updates(flags, tx.clone());
@@ -147,12 +147,25 @@ async fn run_subscriber(
         match rx.next().await {
             None => panic!("publisher died"),
             Some(mut batch) => {
-                for (_, v) in batch.drain(..) {
+                for (id, v) in batch.drain(..) {
                     match v {
                         Event::Update(Value::U64(v)) => {
                             assert_eq!(c, v);
-                            c += 1;
-                            vs.write(Value::U64(c));
+                            if id == vs.id() {
+                                assert!(!seen_s, "duplicate update for vs at {c}");
+                                seen_s = true;
+                            } else if id == va.id() {
+                                assert!(!seen_a, "duplicate update for va at {c}");
+                                seen_a = true;
+                            } else {
+                                panic!("unexpected sub id {id:?}");
+                            }
+                            if seen_s && seen_a {
+                                seen_s = false;
+                                seen_a = false;
+                                c += 1;
+                                vs.write(Value::U64(c));
+                            }
                         }
                         v => panic!("unexpected value from publisher {:?}", v),
                     }
@@ -332,7 +345,7 @@ async fn a_dval_after_a_dropped_val_is_not_unsubscribed_by_it() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_publish_subscribe() {
     let _ = env_logger::try_init();
-    // CR claude for claude: [test-gap/medium] The client, publisher and resolver
+    // XCR claude for claude: [test-gap/medium] The client, publisher and resolver
     // certificates in cfg/tls expire on 2027-02-03, and every test that uses them
     // fails after that. Fix: make them when the tests run, or issue ones that last as
     // long as the CA (2045). (rv-test-01)
@@ -340,16 +353,15 @@ async fn tls_publish_subscribe() {
     // at test time using rcgen (via workspace dev-dependency) in a shared
     // #[cfg(test)] fixture so TLS tests never expire and work identically on Unix and
     // Windows.
-    #[cfg(unix)]
-    let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver.json")
-        .expect("load tls server config");
-    #[cfg(windows)]
-    let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver-win.json")
-        .expect("load tls server config");
-    let mut pub_cfg = ClientConfig::load("../cfg/tls/publisher/client.json")
-        .expect("failed to load tls publisher config");
-    let mut sub_cfg = ClientConfig::load("../cfg/tls/client/client.json")
-        .expect("failed to load subscriber cfg");
+    // 2026-12-28 gemini: Generate ephemeral CA/resolver/publisher/client certs at
+    // test time with rcgen in netidx::test::tls_fixture and migrate all netidx TLS
+    // tests away from cfg/tls certs; regression test
+    // netidx::test::tls_fixture::ephemeral_fixture_mints_valid_certs and
+    // test::publisher::tls_publish_subscribe.
+    let fix = super::tls_fixture::TlsFixture::shared();
+    let server_cfg = fix.server_config();
+    let mut pub_cfg = fix.publisher_client_config();
+    let mut sub_cfg = fix.subscriber_client_config();
     let default_destroyed = Arc::new(Mutex::new(false));
     let (tx, ready) = oneshot::channel();
     let server = Server::new(server_cfg, false, 0).await.expect("start server");
@@ -358,13 +370,13 @@ async fn tls_publish_subscribe() {
     sub_cfg.addrs[0].0 = *server.local_addr();
     sub_cfg.detach();
     task::spawn(run_publisher(
-        pub_cfg.clone(),
+        pub_cfg,
         default_destroyed.clone(),
         tx,
         DesiredAuth::Tls { identity: None },
     ));
     time::timeout(Duration::from_secs(1), ready).await.unwrap().unwrap();
-    run_subscriber(pub_cfg, default_destroyed, DesiredAuth::Tls { identity: None }).await;
+    run_subscriber(sub_cfg, default_destroyed, DesiredAuth::Tls { identity: None }).await;
     drop(server)
 }
 
@@ -426,129 +438,84 @@ async fn cold_subscribe_churn_anon() {
 #[ignore]
 async fn cold_subscribe_churn_tls() {
     let _ = env_logger::try_init();
-    #[cfg(unix)]
-    let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver.json").unwrap();
-    #[cfg(windows)]
-    let server_cfg = ServerConfig::load("../cfg/tls/resolver/resolver-win.json").unwrap();
-    let cfg = ClientConfig::load("../cfg/tls/client/client.json").unwrap();
+    let fix = super::tls_fixture::TlsFixture::shared();
+    let server_cfg = fix.server_config();
+    let cfg = fix.subscriber_client_config();
     cold_subscribe_churn(server_cfg, cfg, DesiredAuth::Tls { identity: None }, 200).await;
 }
 
 // Mint a self-contained renewal lab in a tempdir: NGEN fresh CA-signed
 // (cert, key) generations per identity plus initial "live" files, all
-// chained to the repo's checked-in test CA, with server/client/publisher
-// configs pointing at the live files. Returns None (test skips) if openssl
-// or the CA material isn't available. The CA is copied into the tempdir so
-// signing's serial file doesn't touch the source tree.
+// chained to an ephemeral CA, with server/client/publisher configs pointing
+// at the live files.
 #[cfg(unix)]
-fn mint_renew_lab() -> Option<std::path::PathBuf> {
-    use std::{path::Path, process::Command};
+fn mint_renew_lab() -> tempfile::TempDir {
+    use super::tls_fixture::{EphemeralCa, TlsFixture};
     const NGEN: usize = 4;
-    let ca_src = Path::new("../cfg/tls/ca");
-    if !ca_src.join("certificate").exists()
-        || !Command::new("openssl")
-            .arg("version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    {
-        return None;
-    }
-    let dir =
-        std::env::temp_dir().join(format!("netidx-renewlab-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::copy(ca_src.join("certificate"), dir.join("ca.pem")).ok()?;
-    std::fs::copy(ca_src.join("private.key"), dir.join("ca.key")).ok()?;
-    let ca = dir.join("ca.pem");
-    let cak = dir.join("ca.key");
-    let run = |args: &[&str]| {
-        Command::new("openssl")
-            .args(args)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    };
-    let s = |p: &Path| p.to_str().unwrap().to_string();
-    let mint = |id: &str, san: &str| -> bool {
-        let d = dir.join(id);
-        std::fs::create_dir_all(&d).ok();
-        let ext = d.join("ext.cnf");
-        std::fs::write(
-            &ext,
-            format!(
-                "basicConstraints=critical,CA:FALSE\n\
-                 keyUsage=nonRepudiation,digitalSignature,keyEncipherment\n\
-                 subjectAltName=DNS:{san}\n"
-            ),
-        )
-        .ok();
+    let dir = tempfile::Builder::new().prefix("netidx-renewlab-").tempdir().unwrap();
+    let ca_gen = EphemeralCa::new();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, ca_gen.cert_pem()).unwrap();
+    let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
+    for (id, san) in [
+        ("resolver", "resolver.example.com"),
+        ("publisher", "publisher.example.com"),
+        ("client", "client.example.com"),
+    ] {
+        let d = dir.path().join(id);
+        std::fs::create_dir_all(&d).unwrap();
         for g in 0..NGEN {
-            let key = s(&d.join(format!("key{g}.pem")));
-            let req = s(&d.join(format!("req{g}")));
-            let cert = s(&d.join(format!("cert{g}.pem")));
-            let subj = format!("/CN={san}/C=US/ST=State/L=City/O=example");
-            let ok = run(&["genrsa", "-out", &key, "2048"])
-                && run(&[
-                    "req", "-new", "-key", &key, "-sha512", "-out", &req, "-subj", &subj,
-                ])
-                && run(&[
-                    "x509",
-                    "-req",
-                    "-in",
-                    &req,
-                    "-CA",
-                    &s(&ca),
-                    "-CAkey",
-                    &s(&cak),
-                    "-CAcreateserial",
-                    "-out",
-                    &cert,
-                    "-days",
-                    "730",
-                    "-sha512",
-                    "-extfile",
-                    &s(&ext),
-                ]);
-            if !ok {
-                return false;
-            }
+            let ck = ca_gen.issue(san);
+            std::fs::write(d.join(format!("cert{g}.pem")), &ck.cert_pem).unwrap();
+            std::fs::write(d.join(format!("key{g}.pem")), &ck.key_pem).unwrap();
         }
-        std::fs::copy(d.join("cert0.pem"), d.join("certificate.pem")).is_ok()
-            && std::fs::copy(d.join("key0.pem"), d.join("private.key")).is_ok()
-    };
-    if !(mint("resolver", "resolver.example.com")
-        && mint("publisher", "publisher.example.com")
-        && mint("client", "client.example.com"))
-    {
-        return None;
+        std::fs::copy(d.join("cert0.pem"), d.join("certificate.pem")).unwrap();
+        std::fs::copy(d.join("key0.pem"), d.join("private.key")).unwrap();
     }
-    let live = |id: &str, f: &str| s(&dir.join(id).join(f));
-    let server = format!(
-        r#"{{"parent":null,"children":[],"member_servers":[{{"pid_file":"",
-        "id_map_command":"../cfg/tls/id","addr":"127.0.0.1:0","max_connections":768,
-        "hello_timeout":10,"reader_ttl":60,"writer_ttl":120,
-        "auth":{{"Tls":{{"name":"resolver.example.com","trusted":"{ca}",
-        "certificate":"{cert}","private_key":"{key}"}}}}}}],
-        "perms":{{"/":{{"user":"swlpd"}}}}}}"#,
-        ca = s(&ca),
-        cert = live("resolver", "certificate.pem"),
-        key = live("resolver", "private.key"),
-    );
+    let live = |id: &str, f: &str| s(&dir.path().join(id).join(f));
+    let server = serde_json::json!({
+        "parent": null,
+        "children": [],
+        "member_servers": [{
+            "pid_file": "",
+            "id_map_command": &*TlsFixture::id_map_command(),
+            "addr": "127.0.0.1:0",
+            "max_connections": 768,
+            "hello_timeout": 10,
+            "reader_ttl": 60,
+            "writer_ttl": 120,
+            "auth": {
+                "Tls": {
+                    "name": "resolver.example.com",
+                    "trusted": s(&ca),
+                    "certificate": live("resolver", "certificate.pem"),
+                    "private_key": live("resolver", "private.key"),
+                }
+            }
+        }],
+        "perms": { "/": { "user": "swlpd" } }
+    });
     let client = |id: &str| {
-        format!(
-            r#"{{"addrs":[["127.0.0.1:0",{{"Tls":"resolver.example.com"}}]],
-            "base":"/","default_auth":"Tls","tls":{{"identities":{{"example.com":{{
-            "trusted":"{ca}","certificate":"{cert}","private_key":"{key}"}}}}}}}}"#,
-            ca = s(&ca),
-            cert = live(id, "certificate.pem"),
-            key = live(id, "private.key"),
-        )
+        serde_json::json!({
+            "addrs": [["127.0.0.1:0", { "Tls": "resolver.example.com" }]],
+            "base": "/",
+            "default_auth": "Tls",
+            "tls": {
+                "identities": {
+                    "example.com": {
+                        "trusted": s(&ca),
+                        "certificate": live(id, "certificate.pem"),
+                        "private_key": live(id, "private.key"),
+                    }
+                }
+            }
+        })
     };
-    std::fs::write(dir.join("server.json"), server).ok()?;
-    std::fs::write(dir.join("client.json"), client("client")).ok()?;
-    std::fs::write(dir.join("publisher.json"), client("publisher")).ok()?;
-    Some(dir)
+    std::fs::write(dir.path().join("server.json"), server.to_string()).unwrap();
+    std::fs::write(dir.path().join("client.json"), client("client").to_string()).unwrap();
+    std::fs::write(dir.path().join("publisher.json"), client("publisher").to_string())
+        .unwrap();
+    dir
 }
 
 // Regression test for the cold-subscribe-under-renewal failure: cold
@@ -566,17 +533,11 @@ fn mint_renew_lab() -> Option<std::path::PathBuf> {
 async fn cold_subscribe_under_renewal() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let _ = env_logger::try_init();
-    let lab = match mint_renew_lab() {
-        Some(d) => d,
-        None => {
-            println!("skipping: openssl or test CA unavailable");
-            return;
-        }
-    };
-    let labs = lab.to_str().unwrap().to_string();
-    let server_cfg = ServerConfig::load(lab.join("server.json")).unwrap();
-    let mut pub_cfg = ClientConfig::load(lab.join("publisher.json")).unwrap();
-    let mut sub_cfg = ClientConfig::load(lab.join("client.json")).unwrap();
+    let lab = mint_renew_lab();
+    let labs = lab.path().to_str().unwrap().to_string();
+    let server_cfg = ServerConfig::load(lab.path().join("server.json")).unwrap();
+    let mut pub_cfg = ClientConfig::load(lab.path().join("publisher.json")).unwrap();
+    let mut sub_cfg = ClientConfig::load(lab.path().join("client.json")).unwrap();
     let server = Server::new(server_cfg, false, 0).await.expect("start server");
     pub_cfg.addrs[0].0 = *server.local_addr();
     pub_cfg.detach();
@@ -644,7 +605,7 @@ async fn cold_subscribe_under_renewal() {
     let _ = renewer.await;
     println!("cold_subscribe_under_renewal: ok={ok} fail={fail}");
     drop(server);
-    let _ = std::fs::remove_dir_all(&lab);
+    drop(lab);
     assert_eq!(fail, 0, "cold subscribe failed {fail}/200 under active renewal");
 }
 
