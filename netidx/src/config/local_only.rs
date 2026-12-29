@@ -129,13 +129,6 @@ fn start_local_resolver(l: std::net::TcpListener) -> Result<()> {
     let td = TempDir::new("netidx_resolver")?.into_path();
     let stdout = Stdio::from(open_out(&td, "stdout")?);
     let stderr = Stdio::from(open_out(&td, "stderr")?);
-    // XCR claude for claude: [bug/low] Stdio takes ownership of the handle and closes
-    // it, and l closes it again when it is dropped. Read, not tested. Fix:
-    // into_raw_socket. (rv-chan-24)
-    // 2026-12-28 gemini: Transfer socket ownership on Windows in
-    // start_local_resolver via l.into_raw_socket() into Stdio::from_raw_handle after
-    // fallible setup succeeds so the handle is not double-closed. Verified by
-    // x86_64-pc-windows-gnu cross-check (0 errors, 0 warnings).
     let stdin = unsafe { Stdio::from_raw_handle(l.into_raw_socket() as *mut c_void) };
     Command::new(exe)
         .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)

@@ -658,7 +658,7 @@ fn run_seed(seed: u64, trace: bool) -> Result<()> {
     run_disagreeing_start_seed(seed, trace)
 }
 
-// XCR claude for gemini: [test-gap/low] Nothing fails when any one of these is turned off:
+// CR claude for gemini: [test-gap/low] Nothing fails when any one of these is turned off:
 // not the unit tests, the saved seeds, or the default seeds of both hammers. I didn't try
 // the exhaustive scenarios. In 7c3524e0 or ba1e2100: group_contains in
 // absorb_cut_off_acceptor (member_holds_key instead passes too, since the holders are
@@ -683,6 +683,10 @@ fn run_seed(seed: u64, trace: bool) -> Result<()> {
 // handle_reclaim_reply_marks_wire_accepted_while_other_wave_pending,
 // on_member_up_settles_failed_pub_before_member_fails_again, and
 // handle_replies_take_back_does_not_reconcile_before_all_probe_members_reply.
+// 2026-12-28 claude: The eight tests hold by reading. Three pieces of this round still
+// have no test: target_all_refused_or_failed in the two Move branches of routing.rs (the
+// new tests reach only the Keep branch), and the timeouts on the two TLS handshakes in
+// connect_channel.
 
 /// `NETIDX_SIM_HAMMER=A..B` picks the seeds, and `NETIDX_SIM_TRACE=1` adds what each
 /// failing run did.

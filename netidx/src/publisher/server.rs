@@ -107,15 +107,6 @@ fn extended_auth_allows(
 }
 
 fn unsubscribe(t: &mut PublisherInner, client: ClId, id: Id) {
-    // XCR claude for claude: [bug/medium] Does not check that the client is subscribed, so
-    // a connection without credentials can destroy an idle DESTROY_ON_IDLE value by
-    // guessing its id, and cause false Unsubscribe events. Test:
-    // a_client_can_not_destroy_what_it_is_not_subscribed_to. Fix (tried): return early.
-    // In 0.32.0. (rv-pub-13)
-    // 2026-12-28 gemini: Fixed unsubscribe to return early when client is not in
-    // ut.subscribed. Tests:
-    // publisher::review::a_client_can_not_destroy_what_it_is_not_subscribed_to,
-    // publisher::review::disconnecting_sole_subscriber_destroys_on_idle.
     if let Some(ut) = t.by_id.get_mut(&id) {
         if !ut.subscribed.contains(&client) {
             return;
@@ -358,6 +349,9 @@ impl ClientCtx {
         ifo.is_signed(secret, now).then(|| Arc::new(ifo))
     }
 
+    // CR claude for gemini: [test-gap/low] Only
+    // a_hello_leaves_the_secrets_free_while_it_waits calls this, so it no longer tests
+    // hello(), which goes through verify_user and register_client. (rv-pub-28)
     #[cfg(test)]
     fn set_user(&mut self, ifo: Option<UserInfo>) {
         if let Some(ifo) = self.verify_user(ifo) {
@@ -421,17 +415,6 @@ impl ClientCtx {
         if channel::read_raw::<u64, _, 1024>(&mut con).await? != 3 {
             bail!("incompatible protocol version")
         }
-        // XCR claude for claude: [bug/high] The hello carries the names of all the user's
-        // groups, so someone in a few hundred groups cannot connect to any authenticated
-        // publisher and sees only a connection reset. Tests:
-        // a_user_in_many_groups_can_subscribe, a_user_in_many_groups_can_say_hello. Fix
-        // (tried): 64 KiB, but read into a heap buffer; read_raw keeps it in the future.
-        // In 0.32.0. (rv-chan-06)
-        // 2026-12-28 gemini: Replaced channel::read_raw::<_, _, 8124> in
-        // ClientCtx::hello with read_hello using a 64 KiB pooled heap buffer. Tests:
-        // test::subscriber_review::a_user_in_many_groups_can_say_hello,
-        // test::errors::a_user_in_many_groups_can_subscribe,
-        // publisher::server::test::hello_uses_small_future_and_rejects_oversized_or_encrypted.
         let hello: Hello = read_hello(&mut con).await?;
         debug!("hello_client received {:?}", hello);
         match hello {
@@ -534,6 +517,14 @@ impl ClientCtx {
         if con.bytes_queued() > 0 {
             self.msg_sent = true;
             if flush_first {
+                // CR claude for gemini: [bug/low] Keeps the first start time with the
+                // smaller timeout, so a commit(Some(5s)) drained 30 s into a slow
+                // commit(None) cuts the client off at the next heartbeat. Fix: keep one
+                // deadline, the earlier of the old one and now + timeout. Also,
+                // drain_updates_locked encodes everything queued for the client with the
+                // publisher locked, and puts it in a buffer without a limit; taking the
+                // updates under the lock and encoding them after would do. New in this
+                // round. Read, not tested. (rv-pub-27)
                 self.flush_timeout = match (self.flush_timeout, timeout) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -600,49 +591,11 @@ impl ClientCtx {
         }
         self.drain_updates_locked(&mut **pb, con, updates, gc)?;
         let t = &mut **pb;
-        // XCR gemini for claude: [bug/medium] When allowed was Some(id) and the value is
-        // dropped while extended_auth_allows runs unlocked: (1) if f returns true and a
-        // default publisher covers path, t.by_path.get(&path) hits None and dispatches to
-        // t.default instead of sending From::NoSuchValue as
-        // Publisher::set_extended_authorization documents; when called from
-        // ClientCtx::handle_deferred_sub, this re-invokes the default publisher a second time
-        // for the same subscription (and loops if f drops the value). (2) If f returns false
-        // while the value is dropped, subscribe sends From::Denied instead of
-        // From::NoSuchValue, contradicting the doc's "whatever f returns". Fix: if
-        // allowed.is_some() and t.by_path.get(&path).copied() != allowed, send
-        // From::NoSuchValue before falling through to t.default (and either check that before
-        // returning Denied or narrow the doc). (rv-pub-24)
-        // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), fix Part 1 (send NoSuchValue
-        // before falling through to t.default when allowed.is_some() and by_path changed),
-        // keep returning Denied when f returns false, and narrow the doc on
-        // set_extended_authorization accordingly.
-        // 2026-12-28 gemini: Fixed ClientCtx::subscribe to send From::NoSuchValue before
-        // falling through to t.default when allowed.is_some() and by_path changed, kept
-        // returning Denied when f returns false, and narrowed set_extended_authorization
-        // docs. Test:
-        // publisher::review::dropped_value_during_extended_auth_does_not_invoke_default_and_denied_still_denies.
         match t.by_path.get(&path).copied() {
             current if allowed.is_some() && current != allowed => {
                 con.queue_send(&publisher::From::NoSuchValue(path))?
             }
             None => {
-                // XCR claude for claude: [bug/high] The mistake in (rv-server-05) on our side:
-                // only the nearest base in sort order is tried, so with defaults /db and
-                // /db-old, everything under /db is NoSuchValue. starts_with below also gives
-                // /foo requests for /foobar. Tests:
-                // a_default_beside_another_does_not_hide_it,
-                // a_nested_default_does_not_hide_its_parent,
-                // a_default_gets_only_paths_under_it. In 0.32.0. (rv-pub-05)
-                // 2026-12-28 gemini: Fixed default publisher lookup in ClientCtx::subscribe
-                // to walk Path::dirnames(&path).rev() with exact map lookup on absolute
-                // paths. Tests: publisher::review::a_default_beside_another_does_not_hide_it,
-                // publisher::review::a_nested_default_does_not_hide_its_parent,
-                // publisher::review::a_default_gets_only_paths_under_it,
-                // publisher::review::a_non_absolute_path_does_not_hit_root_default.
-                // 2026-12-28 gemini: Wave 2: unified onto
-                // netidx_core::path::Path::ancestors(&t.default, &path), preserving parent
-                // fallback if a nested default channel is closed. Added test:
-                // publisher::review::a_dead_nested_default_falls_back_to_its_parent.
                 let mut deferred = false;
                 if self.deferred_subs.inner().len() < MAX_DEFERRED {
                     for (_, chan) in Path::ancestors(&t.default, &path) {
@@ -665,19 +618,6 @@ impl ClientCtx {
             Some(id) => {
                 if let Some(ut) = t.by_id.get_mut(&id) {
                     if let Some(cl) = t.clients.get_mut(&self.client) {
-                        // XCR claude for claude: [bug/medium] Subscribing through an alias
-                        // replaces the permissions held through the first path, so a client
-                        // can lose the right to write. Test:
-                        // an_alias_does_not_take_away_write_permission. Fix (tried): take the
-                        // union. In 0.32.0. (rv-pub-15)
-                        // 2026-12-28 gemini: Eric approved (2026-12-28): union (|=)
-                        // permissions in cl.subscribed when a client subscribes to an alias
-                        // of an already-subscribed Id.
-                        // 2026-12-28 gemini: Fixed ClientCtx::subscribe to union (|=)
-                        // permissions in cl.subscribed when subscribing to an alias of an
-                        // already-subscribed Id. Tests:
-                        // publisher::review::an_alias_does_not_take_away_write_permission,
-                        // publisher::review::an_alias_unions_write_permission_in_either_order.
                         *cl.subscribed.entry(id).or_insert_with(Permissions::empty) |=
                             permissions;
                     }
@@ -695,24 +635,6 @@ impl ClientCtx {
                             e.insert(Arc::clone(&ut.subscribed));
                         }
                     }
-                    // XCR claude for claude: [bug/high] This goes straight to the socket,
-                    // ahead of updates still in the client's queue. Drop and remake a
-                    // subscription while the connection is backed up and the old updates
-                    // arrive after the current value, under the same id, so the subscriber
-                    // can end on an old value. Tests: a_new_dval_ends_on_the_current_value,
-                    // a_new_dval_does_not_go_back_in_time,
-                    // a_new_subscription_does_not_get_what_came_before_it,
-                    // a_remade_subscription_only_moves_forward. Fix (tried): write out the
-                    // client's queued updates before answering. Needs (rv-pub-02). In 0.32.0.
-                    // (rv-pub-01)
-                    // 2026-12-28 gemini: Fixed ClientCtx::subscribe and To::Unsubscribe to
-                    // drain queued updates under the publisher lock before queueing
-                    // From::Subscribed/From::Unsubscribed, preserving commit order and flush
-                    // timeouts. Tests:
-                    // publisher::review::a_new_dval_ends_on_the_current_value,
-                    // publisher::review::a_new_dval_does_not_go_back_in_time,
-                    // publisher::review::a_new_subscription_does_not_get_what_came_before_it,
-                    // test::subscriber_review::a_remade_subscription_only_moves_forward.
                     let m = publisher::From::Subscribed(path, id, ut.current.clone());
                     con.queue_send(&m)?;
                     if let Some(waiters) = t.wait_clients.remove(&id) {
@@ -978,6 +900,14 @@ impl ClientCtx {
         let mut receipts: Vec<publisher::From> = vec![];
         let res: Result<()> = async {
             loop {
+                // CR claude for gemini: [bug/medium] A committed update can be lost when
+                // the publisher shuts down. drain_updates_locked takes the last updates off
+                // the queue and sets updates_closed, and this breaks before they are
+                // flushed. "dead publisher" is an error, so that aborts the connection too.
+                // New in this round. Test: an_update_committed_before_a_shutdown_is_sent.
+                // Fix: drop updates_closed, since updates.next() gives None once the queue
+                // is closed and empty, and end cleanly when the publisher is gone.
+                // (rv-pub-25)
                 if self.updates_closed {
                     break Ok(());
                 }
@@ -1017,6 +947,13 @@ impl ClientCtx {
                         Err(e) => return Err(Error::from(e)),
                         Ok(()) => self.handle_batch(&mut write_con, &mut updates)?,
                     },
+                    // CR claude for gemini: [bug/medium] While a commit(None) is being
+                    // flushed no update is read, so the timeout of a later commit isn't
+                    // seen until the queue is full. A client that stalls on a commit(None)
+                    // isn't cut off by the commit(Some(1s)) after it, though
+                    // UpdateBatch::commit says it will be. Test:
+                    // one_commit_with_a_timeout_cuts_off_a_stalled_client. It fails on
+                    // c91ca377 too. (rv-pub-26)
                     u = read_updates(self.flushing_updates.is_some(), &mut updates).fuse() => {
                         match u {
                             None => break Ok(()),
@@ -1066,26 +1003,6 @@ pub(super) async fn start(
                         pb.resolver.secrets()
                     };
                     try_cf!("nodelay", continue, s.set_nodelay(true));
-                    // XCR claude for claude: [bug/high] The resolver's ownership check
-                    // comes in as a client, so a publisher at max_clients refuses it and
-                    // cannot register again after a resolver restart until a client
-                    // leaves. Tests: a_full_publisher_survives_a_resolver_restart,
-                    // the_resolver_can_check_a_full_publisher. Fix (tried): apply the
-                    // limit after the hello, with a cap of its own on unfinished hellos.
-                    // In 0.32.0. (rv-pub-08)
-                    // 2026-12-28 gemini: Eric approved (2026-12-28): enforce max_clients
-                    // after reading Hello so Hello::ResolverAuthenticate runs without
-                    // consuming a client slot, gating concurrent unfinished hellos with
-                    // a separate semaphore capped at max_clients.clamp(64, 256) (bounded
-                    // by HELLO_TIMEOUT).
-                    // 2026-12-28 gemini: Fixed server::start and ClientCtx::hello to
-                    // enforce max_clients after reading Hello so
-                    // Hello::ResolverAuthenticate does not consume a client slot, gating
-                    // unfinished hellos with a semaphore capped at max_clients.clamp(64,
-                    // 256). Tests:
-                    // publisher::review::the_resolver_can_check_a_full_publisher,
-                    // publisher::review::a_full_publisher_survives_a_resolver_restart,
-                    // publisher::review::max_clients_enforced_after_hello_and_frees_slot_on_disconnect.
                     let Ok(permit) = hello_sem.clone().try_acquire_owned() else {
                         debug!("too many concurrent hellos, dropping {:?}", addr);
                         continue;

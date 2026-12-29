@@ -126,14 +126,6 @@ fn end_of_name(s: &str) -> Option<usize> {
 
 /// What `cmd` says about `user`, in the C locale because `id` translates its labels.
 async fn ask_command(cmd: &str, user: &str) -> Result<IdOutput> {
-    // XCR claude for claude: [risk/low] The user name is a bare argument, so a
-    // certificate name that starts with - is read as an option, and id may
-    // then answer for the resolver's own user. It needs a CA that would issue
-    // such a name. Read, not tested. Fix: refuse names that start with -.
-    // (rv-chan-22)
-    // 2026-12-28 gemini: Refuse user names starting with '-' in os::ask_command
-    // before spawning cmd. Regression test:
-    // os::test::ask_command_refuses_user_starting_with_dash.
     if user.starts_with('-') {
         bail!("invalid user name {user:?}: must not start with '-'");
     }

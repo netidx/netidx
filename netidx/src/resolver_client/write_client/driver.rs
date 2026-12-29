@@ -295,32 +295,6 @@ pub(super) async fn run_republish(
     (GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
     (Error, GPooled<Vec<FromWrite>>, GPooled<Vec<(PubKey, u64, FromWrite)>>, bool),
 > {
-    // XCR claude for claude: [bug/high] Nothing here has a timeout, nor do the two tls
-    // connects in connect() or the send in send_heartbeat. A resolver that accepts
-    // and then goes quiet holds this connection for good, and if it is the only
-    // member flushed() never returns. Test:
-    // a_resolver_that_stops_answering_is_given_up_on. Fix (tried for republish): a
-    // timeout that grows with the number of paths. In 0.32.0. (rv-client-09)
-    // 2026-12-28 gemini: Eric approved (2026-12-28): wrap the two TLS handshakes and
-    // heartbeat send in HELLO_TO (15s), and in run_republish use progress timeouts
-    // (resetting HELLO_TO per 1 MiB chunk flushed and per reply batch received,
-    // rather than one whole-republish deadline) so huge republishes making progress
-    // never time out while a quiet resolver times out in 15s (aborting the channel on
-    // timeout).
-    // 2026-12-28 gemini: Wrapped both TLS handshakes in connect_channel with HELLO_TO
-    // (15s), bounded run_republish and run_send (including ToWrite::Heartbeat
-    // flushes) with chunked Channel::flush_progress_timeout(HELLO_TO) and per-batch
-    // HELLO_TO reply timeouts, aborted the channel on timeout/error/stop across
-    // write_client/driver.rs and read_client.rs, and kept ResolverWrite alive across
-    // retries in a_resolver_that_stops_answering_is_given_up_on. Regression tests:
-    // test::republish::a_resolver_that_stops_answering_is_given_up_on,
-    // resolver_client::write_client::driver::tests::run_republish_progress_timeout_allows_slow_multi_batch_republish,
-    // resolver_client::write_client::driver::tests::run_republish_times_out_and_aborts_on_silent_resolver,
-    // resolver_client::write_client::driver::tests::run_send_times_out_and_aborts_on_stalled_peer.
-    // 2026-12-28 gemini: Added FLUSH_THRESHOLD = 1024 * 1024 (1 MiB) byte-threshold chunking via con.bytes_queued()
-    // in run_republish_with_timeout and run_send_with_timeout alongside WIRE_CHUNK, tightened Case 2 and stalled
-    // flush_progress_timeout tests, and added
-    // resolver_client::write_client::driver::tests::run_send_progress_timeout_allows_slow_multi_chunk_send.
     run_republish_with_timeout(
         con,
         resolver_addr,
@@ -332,6 +306,18 @@ pub(super) async fn run_republish(
     .await
 }
 
+// CR claude for gemini: [bug/high] A slow link is cut off while it is moving. After a chunk
+// is queued, its reply gets one fixed HELLO_TO (15 s), whatever bytes_written() says, so a
+// 1 MiB chunk needs 70 kB/s. The same goes for run_send_with_timeout, and for a resolver
+// that is busy with someone else. run_connection_task then removes the secret, so the next
+// hello is a full one, which makes the resolver clear every path this publisher had, and
+// the republish starts from the first path again. Publishing 20000 long paths (2.4 MB) at
+// 50 kB/s took under 100 s on c91ca377; now none are ever listed, and one that was already
+// published disappears each time. New in this round: run_republish had no limit and
+// run_send had one that grew with the batch. Tests:
+// a_slow_link_that_keeps_moving_does_not_time_out_a_republish and .._a_send. Fix: carry on
+// while bytes_written() moves, and keep the secret when a republish times out. How long a
+// resolver that has everything but is busy may take is for Eric. (rv-client-89)
 async fn run_republish_with_timeout(
     con: &mut Channel,
     resolver_addr: SocketAddr,
@@ -1020,6 +1006,73 @@ mod tests {
                 "expected byte-threshold chunking into >= 5 frames, got {batches}"
             );
         }
+    }
+
+    /// A link that carries 16 KiB every 40 ms, and a resolver that answers at once.
+    fn slow_link(paths: u64) -> (Channel, Vec<(PubKey, u64, ToWrite)>) {
+        let (client_io, near) = io::duplex(16 * 1024);
+        let (far, server_io) = io::duplex(16 * 1024);
+        let (mut near_r, mut near_w) = io::split(near);
+        let (mut far_r, mut far_w) = io::split(far);
+        task::spawn(async move { io::copy(&mut far_r, &mut near_w).await });
+        task::spawn(async move {
+            let mut buf = vec![0; 16 * 1024];
+            while let Ok(n) = near_r.read(&mut buf).await
+                && n > 0
+            {
+                time::sleep(Duration::from_millis(40)).await;
+                if io::AsyncWriteExt::write_all(&mut far_w, &buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        task::spawn(async move {
+            let mut server = Channel::new::<ClientCtx, _>(None, server_io);
+            let mut got: Vec<ToWrite> = Vec::new();
+            while server.receive_batch(&mut got).await.is_ok() {
+                for _ in got.drain(..) {
+                    server.queue_send(&FromWrite::Published).unwrap();
+                }
+                server.flush().await.unwrap();
+            }
+        });
+        let pad = "a".repeat(320);
+        let entries = (0..paths)
+            .map(|i| {
+                let path =
+                    Path::from(ArcStr::from(format_compact!("/{pad}/{i}").as_str()));
+                let key = PubKey { path: path.clone(), kind: PubKind::Val };
+                (key, i + 1, ToWrite::Publish(path))
+            })
+            .collect();
+        (Channel::new::<ClientCtx, _>(None, client_io), entries)
+    }
+
+    #[tokio::test]
+    async fn a_slow_link_that_keeps_moving_does_not_time_out_a_republish() {
+        let (mut con, entries) = slow_link(1000);
+        let timeout = Duration::from_millis(300);
+        let r = run_republish_with_timeout(
+            &mut con,
+            test_addr(),
+            &[],
+            &entries,
+            timeout,
+            FLUSH_THRESHOLD,
+        )
+        .await;
+        if let Err((e, _, _, _)) = r {
+            panic!("cut off while the link was carrying the chunk: {e}")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_link_that_keeps_moving_does_not_time_out_a_send() {
+        let (mut con, entries) = slow_link(1000);
+        let batch: Vec<_> = entries.into_iter().map(|(_, seq, m)| (seq, m)).collect();
+        let timeout = Duration::from_millis(300);
+        let r = run_send_with_timeout(&mut con, &batch, timeout, FLUSH_THRESHOLD).await;
+        assert_eq!(r.map(|r| r.len()).map_err(|e| e.to_string()), Ok(1000));
     }
 
     #[tokio::test]

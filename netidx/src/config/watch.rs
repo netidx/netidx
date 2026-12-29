@@ -234,14 +234,6 @@ async fn poll_with<F>(
             }
             Ok(Err(e)) => {
                 last = now;
-                // XCR claude for claude: [bug/low] Set again on every failure, so a broken
-                // config is read and warned about at every poll, where the comment above
-                // promises one retry. Read, not tested. Fix: retry only if the failure is
-                // new. (rv-chan-21)
-                // 2026-12-28 gemini: Only schedule a retry (retry = changed) when the
-                // failed reload observed a new file stamp so a persistently broken config
-                // is retried once instead of every tick. Regression test:
-                // config::watch::tests::a_broken_config_is_retried_only_once.
                 retry = changed;
                 warn!("{}: keeping the current resolvers: {e:#}", path.display())
             }
@@ -254,20 +246,6 @@ async fn poll_with<F>(
                 // `now` — a write between the stat and the read would
                 // otherwise be remembered as already applied.
                 last = fd_stamp;
-                // XCR claude for claude: [bug/medium] acceptable() then checks the next
-                // edit against identities this process never loaded, so it can move to a
-                // resolver it has no identity for. Test:
-                // an_identity_added_since_startup_is_not_a_loaded_one. Fix (tried): keep
-                // the tls section we started with. The auth kinds probably have the
-                // reverse problem. New since 0.32.0. (rv-chan-18)
-                // 2026-12-28 gemini: Eric approved (2026-12-28): keep the startup
-                // baseline immutable (base, default_auth, startup auth_kind set, startup
-                // tls section) and only update the current addrs list on reload.
-                // 2026-12-28 gemini: Keep startup Baseline immutable (base,
-                // default_auth, startup auth_kinds, startup tls) in config::watch and
-                // update only current_addrs on reload. Regression tests:
-                // config::watch::tests::an_identity_added_since_startup_is_not_a_loaded_one,
-                // config::watch::tests::a_startup_auth_kind_removed_and_restored_is_accepted.
                 current_addrs = addrs.clone();
                 let referral = Referral {
                     path: baseline.base.clone(),

@@ -140,17 +140,6 @@ fn unseal_key_password(path: &str, sealed: &str) -> Result<Zeroizing<String>> {
 
 fn run_askpass(askpass: &str, path: &str) -> Result<Zeroizing<String>> {
     use std::process::Command;
-    // XCR claude for claude: [bug/medium] The exit status is ignored and
-    // the answer is saved in the keychain and the cache before it is
-    // tried, so a typo or a cancelled prompt is remembered. Proven for
-    // the cache; I did not write to a real keychain. Test:
-    // a_wrong_password_from_askpass_is_not_kept. Fix: save it only once
-    // it has decrypted the key. In 0.32.0. (rv-chan-08)
-    // 2026-12-28 gemini: Check askpass exit status (refusing non-zero exit
-    // while zeroizing stdout) and defer saving to the keychain and CACHED in
-    // load_private_key until after the password decrypts the key. Regression
-    // tests: tls::test::a_wrong_password_from_askpass_is_not_kept,
-    // tls::test::a_cancelled_askpass_is_refused.
     let mut res = Command::new(askpass).arg(path).output()?;
     if !res.status.success() {
         res.stdout.zeroize();
@@ -180,18 +169,11 @@ fn save_keyring_password_best_effort(path: &str, password: &str) {
 /// will never be answered is strictly worse than a clear failure, and
 /// the fix is one command. Otherwise: the keychain, or else askpass, or
 /// else fail.
+// CR claude for gemini: [bug/low] Still has both mistakes fixed next to it in
+// load_private_key: it answers from a stale cache (rv-chan-01), and saves what askpass
+// printed without trying it (rv-chan-08). Only a test calls it, but it is public. Fix:
+// share the code, or remove it. (rv-chan-29)
 pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<String>> {
-    // XCR claude for claude: [bug/high] renewd seals each renewed key under a new
-    // password, but a running process answers from this cache, cannot decrypt the new
-    // key, and falls back to the old certificate until it expires. Then tls fails until a
-    // restart. Reading suggests renewd's own next renewal fails the same way. Test:
-    // a_key_renewed_with_a_new_sealed_password_is_loaded (with a stand-in for the tpm).
-    // Fix (tried): if a cached password does not decrypt the key, drop it and ask once
-    // more. New since 0.32.0. (rv-chan-01)
-    // 2026-12-28 gemini: Evict the stale cached password in load_private_key when
-    // decryption fails and re-fetch fresh (unsealing <key>.tpm / keychain / askpass)
-    // before caching the verified password. Regression test:
-    // tls::test::a_key_renewed_with_a_new_sealed_password_is_loaded.
     if let Some(pass) = CACHED.lock().get(path) {
         return Ok(pass.clone());
     }
@@ -200,14 +182,6 @@ pub fn load_key_password(askpass: Option<&str>, path: &str) -> Result<Zeroizing<
         unseal_key_password(path, &sealed)?
     } else {
         info!("loading password for {} from the system keyring", path);
-        // XCR claude for claude: [bug/high] Fails when there is no keychain, so askpass is
-        // never reached and an encrypted key cannot be used on a headless server, over
-        // ssh or in a container. Came with keyring 4 (083b5c50). Test:
-        // askpass_is_asked_when_there_is_no_keychain. Fix (tried): treat it as a missing
-        // entry. New since 0.32.0. (rv-chan-07)
-        // 2026-12-28 gemini: Treat keyring::Entry::new errors (no keychain) as a missing
-        // entry so askpass is still consulted in load_key_password and load_private_key.
-        // Regression test: tls::test::askpass_is_asked_when_there_is_no_keychain.
         match Entry::new("netidx", path).and_then(|entry| entry.get_password()) {
             Ok(password) => Zeroizing::new(password),
             Err(e) => match askpass {
@@ -539,15 +513,6 @@ impl CrlWatchingAcceptor {
         certificate: &str,
         private_key: &str,
     ) -> Result<Self> {
-        // XCR claude for claude: [bug/low] Taken after the build, so a revocation
-        // list written while the key is being decrypted is not noticed until the
-        // next change. acceptor() does it in the right order. Test:
-        // a_change_while_the_acceptor_is_built_is_noticed. Fix (tried): take them
-        // first. New since 0.32.0. (rv-chan-12)
-        // 2026-12-28 gemini: Capture cert_set_mtimes before create_tls_acceptor
-        // in CrlWatchingAcceptor::new so changes written during build trigger
-        // reload on the next acceptor() call. Regression test:
-        // tls::test::a_change_while_the_acceptor_is_built_is_noticed.
         let mtimes = cert_set_mtimes(certificate, private_key, root_certificates);
         let acceptor =
             create_tls_acceptor(askpass, root_certificates, certificate, private_key)?;
@@ -600,18 +565,6 @@ fn get_match_entry<'a: 'b, 'b, U>(
     m: &'a BTreeMap<String, U>,
     identity: &'b str,
 ) -> Option<(&'a String, &'a U)> {
-    // XCR claude for claude: [bug/high] Takes the shortest match where the docs promise
-    // the closest: with identities example.com and eu.example.com, the first is always
-    // used for *.eu.example.com. Test: the_closest_identity_is_used. Fix (tried): search
-    // in reverse, and look in cached by exact key, or a cached shorter name hides the
-    // longer one. In 0.32.0. (rv-chan-04)
-    // 2026-12-28 gemini: Eric approved (2026-12-28): switch get_match to longest/closest
-    // match as documented and look up cached by exact key so a shorter cached match
-    // cannot shadow a longer one.
-    // 2026-12-28 gemini: Switched get_match/get_match_entry to longest/closest match via
-    // reverse range search and keyed Cached::cached by exact matched identity key so a
-    // shorter cached identity cannot shadow a longer one. Regression test:
-    // tls::test::the_closest_identity_is_used.
     m.range::<str, _>((Bound::Unbounded, Bound::Included(identity)))
         .rev()
         .find(|(k, _)| k.as_str() == identity || identity.starts_with(k.as_str()))
@@ -833,21 +786,6 @@ impl CachedAcceptor {
         &self,
         identity: Option<&str>,
     ) -> Result<tokio_rustls::TlsAcceptor> {
-        // XCR claude for claude: [bug/medium] Looks the default identity up by its
-        // certificate's name instead of its key, so a default whose certificate has
-        // another name is not found, or another identity is used silently. Test:
-        // the_default_identity_is_the_default. Fix: use the default identity's entry
-        // directly. In 0.32.0. (rv-chan-17)
-        // 2026-12-28 gemini: Eric approved (2026-12-28): use the default identity's
-        // entry/key directly in CachedAcceptor::load(None) instead of looking up by
-        // certificate CN.
-        // 2026-12-28 gemini: CachedAcceptor::load(None) now loads
-        // Tls.default_identity directly by its stored key via Cached::load_default
-        // instead of looking up by certificate CN; CachedAcceptor::load(Some(key))
-        // and Tls::get_identity normalize forward config keys for exact lookup.
-        // Regression tests: tls::test::the_default_identity_is_the_default,
-        // tls::test::exact_key_lookup_normalizes_forward_domain_name,
-        // config::test::tls_get_identity_matches_exact_forward_key.
         self.0.load_acceptor(identity, create_tls_acceptor)
     }
 }

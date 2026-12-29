@@ -421,6 +421,23 @@ mod review {
         );
     }
 
+    #[test]
+    fn a_glob_set_reads_each_name_once() {
+        let mut store = Store::new(None, BTreeMap::new());
+        let pb = publisher(1);
+        for i in 0..20_000 {
+            store.publish(p(&format!("/a/{i}")), &pb, false, None)
+        }
+        let time = |globs: &[&str]| {
+            let start = std::time::Instant::now();
+            assert_eq!(matching(&store, globs).len(), 20_000);
+            start.elapsed()
+        };
+        time(&["/a/**"]);
+        let (one, many) = (time(&["/a/**"]), time(&["/a/**"; 64]));
+        assert!(many < one * 16, "one glob took {one:?}, 64 copies of it {many:?}");
+    }
+
     /// `*` matches zero or more characters, but not the path separator.
     #[test]
     fn a_star_does_not_match_the_separator() {
@@ -638,6 +655,74 @@ mod review {
             Ok(())
         })
         .await?
+    }
+
+    /// The old connection times out while the same publisher, coming back, is ahead of
+    /// it in the queue for the lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_timeout_does_not_remove_a_publisher_that_came_back() -> Result<()> {
+        use super::super::client_loop_write;
+        use crate::channel::Channel;
+        use cross_krb5::ServerCtx;
+        use futures::channel::oneshot;
+        use tokio::{task, time};
+
+        let member = sfile::MemberServerBuilder::default()
+            .addr("127.0.0.1:9".parse()?)
+            .bind_addr("127.0.0.1".parse()?)
+            .auth(sfile::Auth::Anonymous)
+            .build()?;
+        let cfg = sfile::ConfigBuilder::default().member_servers(vec![member]).build()?;
+        let mut cfg = config::Config::from_file(cfg)?;
+        cfg.member_servers[0].writer_ttl = Duration::from_millis(500);
+        let member = cfg.member_servers[0].clone();
+        let secctx = SecCtx::new(&cfg, &member).await?;
+        let id = member.addr;
+        let (store, _handles) =
+            shard_store::Store::new(None, BTreeMap::new(), secctx.clone(), id);
+        let ctx = Arc::new(Ctx {
+            clinfos: Clinfos::new(),
+            ctracker: CTracker::new(),
+            store,
+            secctx,
+            cfg: member,
+            id,
+            mount: Path::from("/"),
+            delay_reads: None,
+            read_gate: Arc::new(Gate::new(ReadGate::No)),
+        });
+        let anon = super::super::auth::ANONYMOUS.clone();
+        let hello = ClientHelloWrite {
+            write_addr: "127.0.0.1:1".parse()?,
+            auth: AuthWrite::Anonymous,
+            priority: PublisherPriority::Normal,
+        };
+        let (publisher, _, rx_stop) =
+            ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await?;
+        let (_client, server) = tokio::io::duplex(1024);
+        let (_stop, server_stop) = oneshot::channel();
+        let old = task::spawn(client_loop_write(
+            ctx.clone(),
+            ctx.ctracker.open().id(),
+            Channel::new::<ServerCtx, _>(None, server),
+            server_stop,
+            rx_stop,
+            anon.clone(),
+            publisher.clone(),
+        ));
+        let held = ctx.clinfos.lock().await;
+        let back = task::spawn({
+            let (ctx, anon, hello) = (ctx.clone(), anon.clone(), hello.clone());
+            async move { ctx.clinfos.lock().await.insert(&ctx, &anon, &hello).await }
+        });
+        time::sleep(Duration::from_millis(1200)).await;
+        drop(held);
+        let (_, expired, _stop1) = back.await??;
+        assert!(!expired, "it was told to publish again");
+        let _ = time::timeout(Duration::from_secs(5), old).await?;
+        let known = ctx.clinfos.lock().await.id(&hello.write_addr);
+        assert_eq!(known, Some(publisher.id), "the server forgot the publisher");
+        Ok(())
     }
 
     /// If one group is denied what another is granted, the deny wins.
@@ -1502,6 +1587,9 @@ mod review {
         Ok(())
     }
 
+    // CR claude for gemini: [test-gap/low] Passes when the error ends the loop, as it did
+    // before (rv-server-30): one Clear means one flush, which only hands the replies to the
+    // flush task. It needs several in one batch, after the client is gone. (rv-server-49)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connection_lost_during_clear_is_still_cleaned_up() -> Result<()> {
         use super::super::client_loop_write;

@@ -857,14 +857,6 @@ impl ResolverRead {
                 m => bail!("unexpected result from list {:?}", m),
             };
             from_server.sort();
-            // XCR claude for claude: [bug/low] Includes referrals whose ttl has passed,
-            // which are only dropped when something under them is asked for, so a child
-            // cluster that was removed can stay in list and table. Read, not tested. Fix:
-            // skip the expired ones here, in list_matching and in table. (rv-client-12)
-            // 2026-12-28 gemini: Pruned expired router entries and iterated
-            // Router::live_entries(now) in ResolverRead::{list, list_matching, table}.
-            // Regression test:
-            // resolver_client::tests::expired_referrals_are_skipped_in_list_list_matching_and_table.
             let now = Instant::now();
             let mut inner = self.0.lock();
             inner.router.prune_expired(now);
@@ -888,24 +880,6 @@ impl ResolverRead {
         let deadline = Instant::now() + MAX_REQUEST;
         let mut pending: LPooled<Vec<Option<(bool, Arc<Referral>)>>> = LPooled::take();
         pending.push(None);
-        // XCR claude for claude: [bug/medium] Two referrals to one cluster are equal here
-        // only if they list the same members in the same order with the same auth, so
-        // list_matching asks our own cluster twice and returns its paths twice. Test:
-        // list_matching_names_each_path_once. Fix (tried): same_cluster. In 0.32.0.
-        // (rv-client-10)
-        // 2026-12-28 gemini: Deduplicated visited clusters in
-        // ResolverRead::send_and_aggregate using same_cluster instead of Referral
-        // equality. Regression tests:
-        // test::republish::list_matching_names_each_path_once and
-        // resolver_client::tests::list_matching_dedups_same_cluster_with_reordered_addrs.
-        // 2026-12-28 gemini: Refined send_and_aggregate dedup to track actual answering
-        // SocketAddrs (returned in common::Response from ReadClient) plus same-hop
-        // same_addr_set dedup, so stale default configs whose members moved to child
-        // clusters reach every cluster once without duplicate paths. Regression tests:
-        // test::republish::list_matching_reaches_a_member_it_still_lists,
-        // test::republish::list_matching_names_each_path_once,
-        // resolver_client::tests::list_matching_reaches_moved_members_without_duplicates,
-        // resolver_client::tests::list_matching_dedups_same_cluster_with_reordered_addrs.
         let mut asked: LPooled<AHashSet<SocketAddr>> = LPooled::take();
         let mut referral_cycles = 0;
         while pending.len() > 0 {
@@ -919,6 +893,11 @@ impl ResolverRead {
                         None => (true, default.clone()),
                         Some((fd, r)) => (fd, r),
                     };
+                    // CR claude for gemini: [bug/low] What is left of (rv-client-10): if
+                    // two configs disagree on a cluster's members, and the one that
+                    // answered isn't in the other's list, the cluster is asked again and
+                    // its paths come back twice. No cluster is missed, so this is the
+                    // better way to be wrong. Read, not tested. In 0.32.0. (rv-client-93)
                     if referral.addrs.iter().any(|(a, _)| asked.contains(a))
                         || in_flight.iter().any(|d| same_addr_set(d, &referral))
                     {
@@ -1128,27 +1107,6 @@ impl ResolverWrite {
                 None => bail!("tls auth selected an no tls config"),
                 Some(tls) => {
                     if tls.get_identity(id).is_none() {
-                        // XCR claude for claude: [bug/medium] No spelling of
-                        // DesiredAuth::Tls { identity: Some(..) } works for publishing.
-                        // Identities are stored reversed, so example.com fails here;
-                        // com.example. passes here and publisher/server.rs reverses it
-                        // again, so every subscriber's handshake fails. Test:
-                        // a_publisher_may_name_its_tls_identity. Fix: turn the name into
-                        // an identity once, exactly, in one place. In 0.32.0.
-                        // (rv-chan-09)
-                        // 2026-12-28 gemini: Eric approved (2026-12-28):
-                        // DesiredAuth::Tls { identity: Some(..) } takes the forward
-                        // config key as written in client.json (e.g. 'example.com'),
-                        // normalized/reversed in one lookup helper across
-                        // ResolverWrite::new, write_client/driver.rs, and
-                        // CachedAcceptor::load (exact key lookup for explicit identity).
-                        // 2026-12-28 gemini: Switched ResolverWrite::new to validate
-                        // explicit DesiredAuth::Tls { identity: Some(id) } via
-                        // Tls::get_identity(id) (matching CachedConnector::get_identity
-                        // and CachedAcceptor::load) so forward config keys like
-                        // "example.com" are normalized once for exact lookup. Regression
-                        // tests: test::errors::a_publisher_may_name_its_tls_identity,
-                        // resolver_client::tests::resolver_write_new_validates_forward_tls_identity_key.
                         bail!("specified identity is invalid")
                     }
                 }

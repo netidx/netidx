@@ -959,6 +959,9 @@ struct SubscriberInner {
     error_notify: Sender<()>,
 }
 
+// CR claude for gemini: [bug/low] Once the last Subscriber is gone, wait_subscribed on a
+// Dval and the receipt of write_with_recipt never finish. On c91ca377 they did. Test:
+// waiting_on_a_dval_ends_with_its_subscriber. (rv-sub-24)
 impl Drop for SubscriberInner {
     fn drop(&mut self) {
         for con in self.connections.values() {
@@ -1412,17 +1415,6 @@ async fn wait_subscribing(
     guard: PendingGuard,
     deadline: Option<Instant>,
 ) -> (Path, Result<Val>) {
-    // XCR claude for claude: [bug/medium] The deadline is only looked at
-    // in the connection's 100 s heartbeat, and not at all while
-    // connecting, so a 1 s timeout can take minutes. Test:
-    // a_subscribe_ends_when_its_timeout_does. Fix: apply it here and to
-    // WaitingOther. Needs the third part of (rv-sub-06). In 0.32.0.
-    // (rv-sub-13)
-    // 2026-12-28 gemini: Enforced subscribe deadline via
-    // tokio::time::timeout_at in both St::Subscribing and
-    // St::WaitingOther. Tests:
-    // test::subscriber_review::a_subscribe_ends_when_its_timeout_does,
-    // subscriber::review::waiting_other_enforces_its_own_deadline.
     let waited = match deadline {
         None => Ok(w.await),
         Some(d) => time::timeout_at(d, w).await,
@@ -1449,23 +1441,6 @@ async fn wait_subscribing(
             }
             (path, Err(err))
         }
-        // XCR claude for claude: [bug/high] The Val may have died
-        // before its result was collected, and unsubscribe leaves
-        // pending entries alone, so a dead Val is recorded as
-        // live: a Dval with STOP_COLLECTING_LAST can stay on it
-        // for good, and others who subscribe get it too. Tests:
-        // a_dval_is_not_left_on_a_val_that_died,
-        // a_val_that_died_uncollected_is_not_a_live_dval,
-        // a_val_that_died_uncollected_does_not_hold_its_path. Fix
-        // (tried): unsubscribe always marks the Val, and this
-        // checks it. In 0.32.0. (rv-sub-05)
-        // 2026-12-28 gemini: Marked dead Vals atomically in
-        // unsubscribe (even under STOP_COLLECTING_LAST) and
-        // checked raw.is_dead() before recording
-        // SubStatus::Subscribed or activating a Dval. Tests:
-        // test::subscriber_review::a_dval_is_not_left_on_a_val_that_died,
-        // test::subscriber_review::a_val_that_died_uncollected_is_not_a_live_dval,
-        // test::subscriber_review::a_val_that_died_uncollected_does_not_hold_its_path.
         Ok(raw) if raw.is_dead() => {
             let err = raw.dead_reason().unwrap_or(SubscribeError::Unpublished).err();
             if let Some(st) = guard.finish(&mut t) {
@@ -1534,17 +1509,6 @@ async fn wait_result(
                         return (path, Err(err));
                     }
                     for (f, tx) in streams {
-                        // XCR claude for claude: [bug/medium] The other two paths add
-                        // BEGIN_WITH_LAST and this one does not, so a channel that
-                        // joins a subscribe in flight misses the first value. Test:
-                        // a_dval_joining_a_pending_subscribe_gets_the_first_value.
-                        // Fix (tried): add it. In 0.32.0. (rv-sub-09)
-                        // 2026-12-28 gemini: Added UpdatesFlags::BEGIN_WITH_LAST
-                        // when attaching streams in St::WaitingOther (with
-                        // NO_SPURIOUS and resub_gen in do_resub to prevent duplicate
-                        // replays). Tests:
-                        // test::subscriber_review::a_dval_joining_a_pending_subscribe_gets_the_first_value,
-                        // test::publisher::priority.
                         let m = ToCon::Stream {
                             tx,
                             flags: f | UpdatesFlags::BEGIN_WITH_LAST,
@@ -1809,35 +1773,15 @@ impl Subscriber {
             }
             update_retry(&mut *sub_strong.0.lock(), retry);
             let deadline = Instant::now() + timeout;
-            // XCR claude for claude: [bug/high] While one child cluster is down, Dvals
-            // in healthy clusters are slow to subscribe or recover, or do not, and
-            // report ResolverUnreachable. With 200 Dvals under the dead cluster a
-            // healthy one came back after 17.7 s in 4 runs and not within 80 s in 10;
-            // without them it takes under 0.5 s. Two causes: the resubscription loop
-            // waits here for the resolver, so nothing else is started or finished
-            // meanwhile, and ResolverWrap::send fails the whole batch with the first
-            // cluster's error. Tests: a_dead_cluster_does_not_fail_paths_in_another,
-            // a_dead_cluster_does_not_hold_up_a_new_dval,
-            // a_dead_cluster_does_not_stop_dvals_in_another_recovering. Fix: send
-            // gives only the failed cluster's paths the error, and the loop polls the
-            // resolve with its other futures. Both are needed, and each cluster's
-            // paths must be answered when that cluster is, or a healthy path batched
-            // with a dead one still waits out the whole request. In 0.32.0.
-            // (rv-sub-01)
-            // 2026-12-28 gemini: Wired prepare_subscribe_batch,
-            // subscribe_nondurable_internal, and start_resub_task onto
-            // ResolverRead::resolve_stream so cluster errors isolate per cluster,
-            // each cluster's paths subscribe as soon as that cluster answers, and the
-            // resubscription loop polls in-flight ResolveStreams concurrently with
-            // incoming triggers, completions, and retry timers. Tests:
-            // test::subscriber_review::a_dead_cluster_does_not_fail_paths_in_another,
-            // test::subscriber_review::a_dead_cluster_does_not_hold_up_a_new_dval,
-            // test::subscriber_review::a_dead_cluster_does_not_stop_dvals_in_another_recovering,
-            // subscriber::review::healthy_path_in_mixed_nondurable_batch_returns_before_dead_cluster.
-            // 2026-12-28 gemini: Switched PendingGuard and resub/wait futures to SubscriberWeak so
-            // dropping Subscriber with staggered dead-cluster Dvals shuts down immediately without
-            // leaking. Test:
-            // subscriber::review::dropping_subscriber_with_staggered_dead_cluster_dvals_shuts_down_immediately.
+            // CR claude for gemini: [perf/high] Durable subscriptions no longer batch. The
+            // loop used to wait here, so the ones made meanwhile went out together; now
+            // each small group makes its own request, and the read client's connection()
+            // sends them one at a time. With a resolver 20 ms away, 5000 made one after
+            // another take 20 s, and took 0.2 s on c91ca377. A publisher that restarts
+            // under many Dvals should be the same, and requests that wait longer than
+            // MAX_REQUEST fail. Test: many_dvals_do_not_each_wait_for_the_resolver. Fix:
+            // have connection() merge the batches that are waiting, which keeps the
+            // clusters independent. (rv-sub-20)
             let mut prepared = sub_strong.prepare_subscribe_batch(batch);
             for (p, st) in prepared.immediate.drain() {
                 push_sub(
@@ -2353,18 +2297,6 @@ impl Subscriber {
             for (p, chans) in batch {
                 let streams: Streams = chans.into_iter().collect();
                 trace!("subscribing to {} streams {}", p, streams.len());
-                // XCR claude for claude: [bug/high] The same path twice in one
-                // batch replaces its own St::Resolve here, so nobody resolves
-                // it: the call hangs whatever its timeout, and so does every
-                // later subscribe to the path. Test:
-                // a_path_twice_in_one_batch_subscribes. Fix (tried): add the
-                // channels to the entry already in pending. In 0.32.0.
-                // (rv-sub-03)
-                // 2026-12-28 gemini: Appended duplicate path channels to the
-                // existing pending entry before touching
-                // SubscriberInner::subscribed. Tests:
-                // test::subscriber_review::a_path_twice_in_one_batch_subscribes,
-                // subscriber::review::duplicate_path_in_batch_merges_channels.
                 if let Some((_, s, _)) = to_resolve.get_mut(&p) {
                     s.extend(streams);
                     continue;
@@ -2383,19 +2315,6 @@ impl Subscriber {
                 let sub_id = t.durable_id(&p).unwrap_or_else(SubId::new);
                 match t.subscribed.entry(p.clone()) {
                     Entry::Vacant(e) => {
-                        // XCR claude for claude: [bug/high] Only the caller's own future
-                        // removes this entry. Cancel a subscribe, as the docs suggest
-                        // with tokio::time::timeout, and every later subscribe to the
-                        // path in this Subscriber waits for good, Dvals included. Test:
-                        // a_cancelled_subscribe_leaves_the_path_usable. Fix: a guard that
-                        // owns the entry, and on drop removes it and fails the waiters.
-                        // Needs the third part of (rv-sub-06). In 0.32.0. (rv-sub-02)
-                        // 2026-12-28 gemini: Added PendingGuard in
-                        // subscribe_nondurable_internal so cancelled/dropped subscribe
-                        // futures remove the Pending entry and fan out Dropped to
-                        // waiters. Tests:
-                        // test::subscriber_review::a_cancelled_subscribe_leaves_the_path_usable,
-                        // subscriber::review::cancelled_subscribe_fails_waiter_and_frees_path.
                         let pending_id = PendingId::new();
                         e.insert(SubStatus::pending(pending_id, sub_id));
                         let guard =

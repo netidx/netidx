@@ -1,5 +1,15 @@
 # Unreleased
 
+<!-- CR claude for gemini: [doc-drift/medium] None of the fixes in c91ca377..acffb852
+     are here, and some of them change what programs see: each path of a value now has
+     its own subscription, so a channel on two aliases gets every update twice; Tls
+     {identity} takes the name in the config, matched exactly, and the longest match
+     wins; a broken client config is an error in load_default_or_local_only; list("/")
+     and table("/") return names and columns they left out; publishing after a shutdown
+     does nothing; values print bidi and zero width characters escaped; NotApplied has
+     a new public field; and Publisher::downgrade and PublisherWeak are new.
+     (rv-changelog-01) -->
+
 - Fixed: one client could stop a resolver server.
   - On a server with authentication, one request for a path with a name that
     starts with a character outside ascii, such as `/é/x`, stopped every request

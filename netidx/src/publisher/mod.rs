@@ -896,15 +896,6 @@ impl Drop for DefaultHandle {
             }
             pb.to_publish_default.remove(&self.path);
             pb.to_unpublish_default.insert(self.path.clone());
-            // XCR claude for claude: [bug/low] Unpublishes paths that another default
-            // still advertises; remove_advertisement does the same (read, not tested).
-            // Test: a_shared_advertisement_outlives_one_of_its_defaults. In 0.32.0.
-            // (rv-pub-19)
-            // 2026-12-28 gemini: Fixed DefaultHandle::drop and
-            // DefaultHandle::remove_advertisement to check !is_advertised before
-            // unpublishing shared advertisements. Tests:
-            // publisher::review::a_shared_advertisement_outlives_one_of_its_defaults,
-            // publisher::review::remove_advertisement_keeps_shared_advertisement.
             if let Some(paths) = pb.advertised.remove(&self.path) {
                 for path in paths {
                     if !pb.by_path.contains_key(&path) && !pb.is_advertised(&path) {
@@ -1021,18 +1012,6 @@ impl UpdateBatch {
                     batch.entry(cl).or_insert_with(Update::new).unsubscribe(id)
                 }
             }
-            // XCR claude for claude: [bug/high] The updates are put together under the
-            // lock but queued after it is released, so two batches committed from
-            // different threads can arrive in the wrong order and leave subscribers on a
-            // value that is not current. Val::update promises commit order. Test:
-            // batches_arrive_in_commit_order. Fix (tried): try_send under the lock, then
-            // wait for room outside it, as push_writes does. In 0.32.0. (rv-pub-02)
-            // 2026-12-28 gemini: Fixed UpdateBatch::commit to try_send into each client
-            // queue under the publisher lock and await poll_ready outside the lock for
-            // backpressured queues. Tests:
-            // publisher::review::batches_arrive_in_commit_order,
-            // publisher::review::a_commit_timeout_cuts_off_a_stalled_client,
-            // publisher::review::a_commit_timeout_holds_after_a_value_is_dropped.
             let cx = &mut Context::from_waker(noop_waker_ref());
             for (cl, batch) in batch.drain() {
                 if let Some(cl) = pb.clients.get(&cl) {
@@ -1054,13 +1033,6 @@ impl UpdateBatch {
 #[derive(Debug)]
 struct Client {
     msg_queue: MsgQ,
-    // XCR claude for claude: [bug/low] Keeps the id of every value that was dropped while
-    // subscribed for the life of the connection, and destroy_on_idle keeps ids whose Val
-    // was dropped by hand. Test: ended_subscriptions_leave_nothing_behind. In 0.32.0.
-    // (rv-pub-18)
-    // 2026-12-28 gemini: Fixed PublisherInner::destroy_val to remove id from
-    // destroy_on_idle and from each subscribed client's subscribed map. Test:
-    // publisher::review::ended_subscriptions_leave_nothing_behind.
     subscribed: IntMap<Id, Permissions>,
     user: Option<Arc<UserInfo>>,
 }
@@ -1251,14 +1223,6 @@ impl PublisherInner {
                         cl.subscribed.remove(&id);
                     }
                 }
-                // XCR claude for claude: [bug/high] Nothing wakes publish_loop here when
-                // the path is advertised, so subscribers are not told that the value is
-                // gone and a Dval never resubscribes until some unrelated publish. Test:
-                // dropping_a_value_at_an_advertised_path_tells_its_subscribers. Fix
-                // (tried): trigger_publish. In 0.32.0. (rv-pub-03)
-                // 2026-12-28 gemini: Fixed PublisherInner::destroy_val to call
-                // trigger_publish when queuing to_unsubscribe. Test:
-                // publisher::review::dropping_a_value_at_an_advertised_path_tells_its_subscribers.
                 self.to_unsubscribe.insert(id, pbl.subscribed);
                 self.trigger_publish();
             }
@@ -1306,12 +1270,6 @@ impl PublisherInner {
                     true
                 }
             });
-            // XCR claude for claude: [bug/low] A channel given twice for one id gets every
-            // write twice. Test: a_channel_given_twice_gets_a_write_once. In 0.32.0.
-            // (rv-pub-20)
-            // 2026-12-28 gemini: Fixed PublisherInner::writes to skip pushing duplicate
-            // ChanId entries into on_write. Test:
-            // publisher::review::a_channel_given_twice_gets_a_write_once.
             if !ow.iter().any(|(c, _)| *c == cid) {
                 ow.push((cid, tx));
             }
@@ -1330,14 +1288,6 @@ impl Drop for PublisherInner {
             rx
         });
         if let Some(stopped) = stopped {
-            // XCR claude for claude: [bug/medium] Panics when the last Publisher is
-            // dropped outside a runtime, and the resolver is not cleared. Test:
-            // a_publisher_can_be_dropped_outside_the_runtime. Fix (tried): keep a Handle.
-            // In 0.32.0. (rv-pub-16)
-            // 2026-12-28 gemini: Fixed PublisherInner::drop to send PublishCmd::Shutdown
-            // synchronously to publish_loop instead of calling tokio::spawn. Tests:
-            // publisher::review::a_publisher_can_be_dropped_outside_the_runtime,
-            // publisher::review::a_publisher_dropped_outside_the_runtime_clears_the_resolver.
             let _ = self.trigger_publish.unbounded_send(PublishCmd::Shutdown {
                 stopped: Some(stopped),
                 done: None,
@@ -1624,23 +1574,6 @@ impl Publisher {
         Ok(pb)
     }
 
-    // XCR gemini for claude: [bug/medium] This doc tells external callers to pass a
-    // PublisherWeak into f to avoid a reference cycle, but both PublisherWeak and
-    // Publisher::downgrade are private (cargo doc warns private_intra_doc_links on
-    // set_extended_authorization, and callers outside publisher cannot construct or
-    // upgrade one). Worse, because external callers can only capture a cloned Publisher,
-    // and Publisher::shutdown never clears PublisherInner::extended_auth, even calling
-    // Publisher::shutdown leaks PublisherInner, extended_auth, and anything f owns. Fix:
-    // make PublisherWeak (with pub fn upgrade) and Publisher::downgrade pub (and export
-    // PublisherWeak from publisher), and take PublisherInner::extended_auth in
-    // Publisher::shutdown and drop it outside the lock. (rv-pub-23)
-    // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), make PublisherWeak (Debug, Clone,
-    // pub fn upgrade) and Publisher::downgrade public, and clear/drop extended_auth
-    // outside the lock in Publisher::shutdown.
-    // 2026-12-28 gemini: Made PublisherWeak (Debug, Clone, pub fn upgrade) and
-    // Publisher::downgrade public and took/dropped extended_auth outside the lock in
-    // Publisher::shutdown. Test:
-    // publisher::review::publisher_weak_is_public_and_shutdown_drops_extended_auth_outside_lock.
     /// Set an extended authorization function for the publisher.
     ///
     /// `f` will be called on every subscription with the client, id, and
@@ -1695,27 +1628,6 @@ impl Publisher {
     /// Drop does the same thing, but doesn't wait for every operation to finish.
     pub async fn shutdown(self) {
         // clear out the clients
-        // XCR claude for claude: [bug/medium] wait_client and wait_any_client are not
-        // woken here and wait for good. Test: shutdown_wakes_those_waiting_for_a_client.
-        // In 0.32.0. (rv-pub-10)
-        // 2026-12-28 gemini: Fixed Publisher::shutdown to clear wait_clients and
-        // wait_any_client, and wait_any_client/wait_any_new_client to return immediately
-        // after shutdown. Tests:
-        // publisher::review::shutdown_wakes_those_waiting_for_a_client,
-        // publisher::review::wait_for_client_after_shutdown_returns_immediately.
-        // XCR claude for claude: [bug/medium] publish_loop can still hold or take a batch
-        // and send it after this, and advertise works on a publisher that was shut down,
-        // so a path can be left in the resolver. Tests:
-        // nothing_is_published_after_shutdown, nothing_is_advertised_after_shutdown. Fix
-        // (tried): empty to_publish* and default first and refuse to advertise. A small
-        // window remains unless publish_loop sends the Clear itself. In 0.32.0.
-        // (rv-pub-06)
-        // 2026-12-28 gemini: Fixed Publisher::shutdown to clear
-        // state/default/advertised/to_publish*, reject post-shutdown advertisements, and
-        // serialize resolver.clear() through publish_loop via PublishCmd::Shutdown.
-        // Tests: publisher::review::nothing_is_published_after_shutdown,
-        // publisher::review::nothing_is_advertised_after_shutdown,
-        // publisher::review::concurrent_shutdown_waits_for_completion.
         let (extended_auth, done) = {
             let mut inner = self.0.lock();
             if let Some(done) = inner.shutdown_done.clone() {
@@ -1959,16 +1871,6 @@ impl Publisher {
         if pb.stop.is_none() {
             bail!("publisher is dead")
         }
-        // XCR claude for claude: [bug/high] The wrong set: this should be
-        // to_unpublish_default. A default publisher dropped and installed again at once
-        // is published and then unpublished, and a value dropped at that path has its
-        // unpublish cancelled and stays in the resolver. Tests:
-        // a_default_replaced_at_once_stays_published,
-        // a_default_where_a_value_was_does_not_keep_the_value. In 0.32.0. (rv-pub-04)
-        // 2026-12-28 gemini: Fixed Publisher::publish_default_with_flags to clear
-        // to_unpublish_default (and DefaultHandle::drop to clear to_publish_default).
-        // Tests: publisher::review::a_default_replaced_at_once_stays_published,
-        // publisher::review::a_default_where_a_value_was_does_not_keep_the_value.
         pb.to_unpublish_default.remove(base.as_ref());
         pb.to_publish_default.insert(
             base.clone(),
@@ -2187,14 +2089,6 @@ impl Publisher {
 
     /// Stop accepting writes to the specified id.
     pub fn stop_writes(&self, id: Id) {
-        // XCR claude for claude: [bug/medium] Clears on_write but not on_write_chans, so
-        // the receiver never ends and the entry leaks. Test:
-        // stop_writes_lets_go_of_the_channel. Fix (tried): share the cleanup in
-        // destroy_val. In 0.32.0. (rv-pub-09)
-        // 2026-12-28 gemini: Fixed Publisher::stop_writes to share
-        // PublisherInner::stop_writes cleanup with destroy_val so on_write_chans
-        // entries do not leak. Test:
-        // publisher::review::stop_writes_lets_go_of_the_channel.
         self.0.lock().stop_writes(id);
     }
 
@@ -2325,22 +2219,6 @@ async fn record_loop(
             None => break,
             Some(publisher) => {
                 let mut pb = publisher.0.lock();
-                // XCR claude for claude: [bug/medium] An error that arrives after its
-                // value is dropped is kept for good and every new errors() listener hears
-                // it; removing an alias does not clear its error either. Tests:
-                // a_dropped_value_has_no_errors, a_removed_alias_has_no_errors. Fix
-                // (tried): ignore paths we do not hold, and clear on removal. New since
-                // 0.32.0. (rv-pub-17)
-                // 2026-12-23 claude: Both tests pass with the fixes for (rv-client-01),
-                // (rv-client-03) and (rv-client-06), which are not committed yet: taking
-                // a path out of published now reports that its errors are gone. I did not
-                // check whether an error can still arrive another way.
-                // 2026-12-28 gemini: Fixed record_loop to ignore non-empty WriteEvents
-                // for unheld paths and unpublish/remove_advertisement/DefaultHandle::drop
-                // to clear errors immediately when a path is no longer held. Tests:
-                // publisher::review::a_dropped_value_has_no_errors,
-                // publisher::review::a_removed_alias_has_no_errors,
-                // publisher::review::stale_error_for_unheld_path_is_ignored_and_alias_removal_clears_errors.
                 for ev in batch.drain(..) {
                     if ev.errors.is_empty() || pb.holds_path(&ev.path) {
                         pb.record_error(ev.path, ev.errors);

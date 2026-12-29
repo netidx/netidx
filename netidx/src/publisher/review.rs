@@ -1573,3 +1573,72 @@ async fn a_timed_out_client_is_aborted_immediately() -> Result<()> {
     .await?;
     Ok(())
 }
+
+/// Subscribes to a path whose authorization waits, commits an update to another and shuts
+/// down, then lets the authorization return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_committed_before_a_shutdown_is_sent() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = PublisherBuilder::new(env.cfg()).build().await?;
+    let v = pb.publish(p("/v"), 0)?;
+    let w = pb.publish(p("/w"), 0)?;
+    pb.flushed().await;
+    let (tx_asked, mut asked) = mpsc::unbounded();
+    let (answer, rx_answer) = std::sync::mpsc::channel::<()>();
+    let (w_id, rx_answer) = (w.id(), Mutex::new(rx_answer));
+    pb.set_extended_authorization(Box::new(move |_, id, _| {
+        if id == w_id {
+            let _ = tx_asked.unbounded_send(());
+            let _ = task::block_in_place(|| rx_answer.lock().recv());
+        }
+        true
+    }));
+    let mut con = raw(&pb, Hello::Anonymous).await?;
+    con.send_one(&sub("/v")).await?;
+    assert!(matches!(next(&mut con).await?, F::Subscribed(_, id, _) if id == v.id()));
+    con.send_one(&sub("/w")).await?;
+    time::timeout(TO, asked.next()).await?;
+    let mut batch = pb.start_batch();
+    v.update(&mut batch, 1);
+    batch.commit(None).await;
+    let down = task::spawn(pb.clone().shutdown());
+    while pb.clients() > 0 {
+        time::sleep(Duration::from_millis(10)).await
+    }
+    drop(answer);
+    let mut got = vec![];
+    while let Ok(m) = next(&mut con).await {
+        got.push(m)
+    }
+    time::timeout(TO, down).await??;
+    let update = F::Update(v.id(), Value::from(1));
+    assert!(got.contains(&update), "the client only got {got:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_commit_with_a_timeout_cuts_off_a_stalled_client() -> Result<()> {
+    let env = InternalOnly::new().await?;
+    let pb = env.publisher();
+    let v = pb.publish(p("/v"), 0)?;
+    pb.flushed().await;
+    let mut con = raw(pb, Hello::Anonymous).await?;
+    con.send_one(&sub("/v")).await?;
+    assert!(matches!(next(&mut con).await?, F::Subscribed(..)));
+    let big = Value::from(Bytes::from(vec![0u8; 8 * 1024 * 1024]));
+    for timeout in
+        [None, None, None, None, None, None, None, Some(Duration::from_secs(1))]
+    {
+        let mut batch = pb.start_batch();
+        v.update(&mut batch, big.clone());
+        task::spawn(batch.commit(timeout));
+        time::sleep(SHORT / 4).await;
+    }
+    time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        pb.clients(),
+        0,
+        "a client is stalled 5 s after a commit with a 1 s timeout"
+    );
+    Ok(())
+}

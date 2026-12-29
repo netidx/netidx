@@ -586,26 +586,6 @@ impl Core {
         }
     }
 
-    // XCR claude for gemini: [bug/low] A server can be forgotten while it still lists an old
-    // copy. When a Clear or an unpublish doesn't get through, pending_cleanup_since keeps
-    // the server until its own timeout has passed, but it is only set if nothing is on the
-    // server at that moment. If another path is on it then and leaves later, the server is
-    // removed here at once, with pending_clear still set. The old copy stays listed until
-    // the server times it out, and the path's report says it isn't published. It is older
-    // than 7c3524e0: seed 1800218 fails on 3c88e64b too, and it is the only failure in
-    // 200000 plans, seeds 1700000 to 1899999. Starting the wait here for a server that is
-    // not in default_set and has pending_clear or pending_unpublish passes the seed, but
-    // fails reap_idle_members_keeps_opening_and_republishing_cleanup_member and
-    // finish_wave_key_skips_unpublish_for_never_sent_member, which expect it to go at
-    // once. Test: sim_seed_that_forgets_a_server_too_early. (rv-client-87)
-    // 2026-12-28 gemini: Replaced MemberCon::pending_cleanup_since with three-state
-    // PendingCleanup (None, Deferred, Since(Instant)) so failed removals while non-empty
-    // defer the TTL wait until empty without re-arming already-expired members. Regression
-    // tests: sim_seed_that_forgets_a_server_too_early,
-    // reap_idle_members_starts_cleanup_wait_when_deferred_member_becomes_empty,
-    // reap_idle_members_keeps_opening_and_republishing_cleanup_member,
-    // finish_wave_key_skips_unpublish_for_never_sent_member, sim hammers, and default BFS
-    // scenarios.
     pub(super) fn reap_idle_members(&mut self, now: Instant, out: &mut Vec<Output>) {
         self.reap_empty_groups();
         for con in self.members.values_mut() {
@@ -624,6 +604,15 @@ impl Core {
             } else {
                 match con.pending_cleanup {
                     PendingCleanup::None => (),
+                    // CR claude for gemini: [bug/low] The wait starts when the last path
+                    // leaves, not when the server last heard from us, so a server that is
+                    // down is kept, and tried, for up to a ttl longer than it can still
+                    // list anything. Nothing is listed wrongly. Seeds 2205017 and 2262474
+                    // of sim_hammer_plans_and_disagreeing_starts and 707039 and 784477 of
+                    // sim_hammer_changing_permissions fail with "holds unnecessary member";
+                    // all four pass on c91ca377, and they are the only failures in 100000
+                    // plans of each. Fix: keep the time of the failed removal or of the
+                    // last contact in Deferred, and wait from there. (rv-client-90)
                     PendingCleanup::Deferred => {
                         con.pending_cleanup = PendingCleanup::Since(now);
                     }

@@ -234,25 +234,6 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
     drain_grace: Duration,
 ) -> Sender<GPooled<OutBuf>> {
     let (tx, mut rx) = mpsc::channel::<GPooled<OutBuf>>(3);
-    // XCR claude for claude: [bug/medium] Dropping the channel does not interrupt a flush,
-    // so a client dropped for not reading keeps its socket, this task and up to five
-    // batches for as long as its tcp connection lasts, and no longer counts toward the
-    // limit. Tests: a_client_dropped_for_not_reading_is_disconnected,
-    // a_dropped_channel_lets_go_of_a_peer_that_stopped_reading. Fix: once the sender is
-    // gone, give what is left a deadline. What a slow but live peer has not read by then
-    // is lost. In 0.32.0. (rv-chan-11)
-    // 2026-12-28 gemini: Eric ruled (2026-12-28): (a1), give flush_task a 60s grace
-    // period to drain queued batches on normal WriteChannel/Channel drop, plus an
-    // immediate abort() used when dropping a peer that already timed out or errored so
-    // kicked clients release their socket and buffers immediately.
-    // 2026-12-28 gemini: Added 60s drain grace (DRAIN_GRACE) on normal
-    // WriteChannel/Channel drop, immediate abort() on WriteChannel/ReadChannel/Channel,
-    // and flush_progress_timeout() resetting on chunk/byte progress and aborting on
-    // stall. Regression tests:
-    // channel::test::a_dropped_channel_lets_go_of_a_peer_that_stopped_reading,
-    // channel::test::a_dropped_channel_drains_queued_batches_within_grace_period,
-    // channel::test::an_aborted_channel_releases_its_peer_immediately,
-    // channel::test::flush_progress_timeout_resets_on_progress_and_aborts_on_stall.
     task::spawn(async move {
         let mut stop = stop.fuse();
         let mut draining = false;

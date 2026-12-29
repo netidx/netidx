@@ -52,17 +52,6 @@ impl Origin {
     /// `chdir` while still following symlink switches, falling back to the
     /// path as given when it can't be resolved.
     fn from_file(path: &FsPath, mtime: Option<std::time::SystemTime>) -> Origin {
-        // XCR claude for claude: [bug/medium] Resolves a symlink once, so the watcher
-        // polls the old target for good after the link is switched (Kubernetes
-        // ConfigMaps, stow, current -> release-N). Test:
-        // a_config_behind_a_symlink_is_followed_when_the_link_moves. Fix (tried):
-        // std::path::absolute. The watcher must also compare device and inode, since two
-        // targets can have the same mtime. New since 0.32.0. (rv-chan-10)
-        // 2026-12-28 gemini: Origin::from_file now uses std::path::absolute instead of
-        // canonicalize, and config::watch compares (mtime, dev, ino) on Unix via fstat
-        // on the read file descriptor. Regression tests:
-        // config::watch::tests::a_config_behind_a_symlink_is_followed_when_the_link_moves,
-        // config::watch::tests::a_symlink_switch_with_identical_mtime_is_followed.
         let path = match std::path::absolute(path) {
             Ok(path) => Arc::from(path.as_path()),
             Err(_) => Arc::from(path),
@@ -552,19 +541,6 @@ impl Config {
     pub fn load_default_or_local_only() -> Result<Config> {
         match file::Config::default_path() {
             Ok(path) => Self::load(path),
-            // XCR claude for claude: [bug/medium] Any error counts as "no config", so a
-            // typo in an existing config makes a program use this machine's own resolver,
-            // where nobody else sees what it publishes, and says nothing. Read, not
-            // tested. Fix: fall back only when there is no config file. (rv-chan-19)
-            // 2026-12-28 gemini: Eric approved (2026-12-28): check
-            // file::Config::default_path() first, falling back to Config::local_only()
-            // only when no config file is found and propagating Self::load(path) errors
-            // otherwise.
-            // 2026-12-28 gemini: Config::load_default_or_local_only now checks
-            // file::Config::default_path() first, falling back to Config::local_only()
-            // only when no config file is found and propagating Self::load(path) errors
-            // otherwise. Regression test:
-            // config::test::a_broken_default_config_is_not_replaced_with_local_only.
             Err(_) => Config::local_only(),
         }
     }
@@ -583,28 +559,6 @@ impl Config {
     /// want to change the port you can set the environment variable
     /// NETIDX_LOCAL_ONLY_RESOLVER_PORT.
     pub fn local_only() -> Result<Config> {
-        // XCR claude for claude: [bug/low] block_on panics when this is called from inside
-        // a runtime, as from a #[tokio::main] function, and the docs do not say so. Read,
-        // not tested. (rv-chan-20)
-        // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), make find_or_start_resolver
-        // synchronous using std::net::TcpListener::bind (with set_nonblocking(true) in
-        // maybe_run_local_resolver) to remove the temporary runtime and block_on with no
-        // API change, and replace Daemonize on Unix with Command::spawn + setsid in
-        // pre_exec so calling from inside #[tokio::main] is safe.
-        // 2026-12-28 gemini: Eric updated ruling (2026-12-28): (b) instead of (a) —
-        // switch find_or_start_resolver to synchronous std::net::TcpListener::bind (with
-        // set_nonblocking(true) in maybe_run_local_resolver) to eliminate the temporary
-        // runtime and block_on panic with no API change, keep Daemonize, and document
-        // that local_only / load_default_or_local_only must be called before starting a
-        // multi-threaded runtime.
-        // 2026-12-28 gemini: Followed ruling (b): switched
-        // local_only::find_or_start_resolver to synchronous std::net::TcpListener::bind
-        // (with set_nonblocking(true) in maybe_run_local_resolver), removed temporary
-        // tokio runtime and block_on, kept Daemonize, and documented calling
-        // local_only/load_default_or_local_only before starting a multi-threaded runtime.
-        // Regression tests:
-        // config::test::local_only_does_not_panic_inside_a_tokio_runtime,
-        // config::local_only::test::std_listener_converts_to_tokio_after_set_nonblocking.
         local_only::find_or_start_resolver()
     }
 

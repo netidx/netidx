@@ -122,17 +122,12 @@ async fn connect(
             time::sleep_until(min(deadline, Instant::now() + backoff())).await;
         }
         n += 1;
-        // XCR claude for claude: [bug/low] Ends the whole attempt when the first
-        // member picked has an auth we cannot use, instead of going on to the
-        // next member, so a cluster whose members differ in auth fails at random.
-        // The other two auth mismatches here do the same. Read, not tested. Fix:
-        // record the error and continue. (rv-client-11)
-        // 2026-12-28 gemini: Selected compatible auth before connecting and
-        // recorded KrbError/TlsError/Unreachable while continuing to other
-        // cluster members on all auth mismatches in read_client::connect.
-        // Regression tests:
-        // resolver_client::read_client::tests::connect_records_auth_mismatch_errors_instead_of_aborting
-        // and connect_skips_auth_mismatches_to_reach_compatible_member.
+        // CR claude for gemini: [bug/low] When no member has an auth we can use, this now
+        // goes round three times with a backoff, and connection() does that four times,
+        // although nothing can change in between. Resolving with Krb5 against an anonymous
+        // cluster fails after 10 s in the tests, where backoff() is 1 s, and took 2 s on
+        // c91ca377; outside them the backoff is up to 11 s. Fix: give up at once when every
+        // member was skipped for its auth. (rv-client-91)
         let selected_auth = match (desired_auth, auth) {
             (DesiredAuth::Anonymous, _) => SelectedAuth::Anonymous,
             (
@@ -498,6 +493,12 @@ async fn connection(
                                 rx_batch
                                     .drain(..)
                                     .enumerate()
+                                    // CR claude for gemini: [bug/low] Panics if the
+                                    // resolver sends more replies than we asked for, since
+                                    // receive_batch_fn takes whatever is there. That ends
+                                    // the connection task, and every later resolve on this
+                                    // client fails. Read, not tested. In 0.32.0. Fix: treat
+                                    // it as a failed connection. (rv-client-92)
                                     .map(|(i, m)| (tx_batch[i].0, m)),
                             );
                             break Ok((addr, publishers, result));

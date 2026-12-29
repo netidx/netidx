@@ -432,15 +432,6 @@ impl Shard {
     }
 }
 
-// XCR claude for claude: [bug/medium] The shards take a reload at different moments, so a
-// request answered in between gets different referrals from them and this panics,
-// dropping the reader. A permissions reload should be able to do the same (not tested).
-// Test: reads_survive_a_reload. Fix: take one snapshot of the referrals and permissions
-// per batch and give it to every shard. New since 0.32.0. (rv-server-12)
-// 2026-12-28 gemini: Fixed by snapshotting live Referrals and PMap (triomphe::Arc) once
-// per sub-batch in shard_store::Store and passing the same snapshot to every shard for
-// both reads and writes. Regression tests: test::server_review::reads_survive_a_reload,
-// resolver_server::test::review::reads_survive_a_permissions_reload.
 macro_rules! same {
     ($con:expr, $replies:expr, $res:expr, $msg:expr) => {
         for i in 1..$replies.len() {
@@ -622,18 +613,7 @@ impl Store {
         let (tx_write, rx_write) = unbounded();
         let epoch = rng().random();
         let t = Store(Arc::new(StoreInner { shards: shards.clone(), tx_write, epoch }));
-        tasks.push(task::spawn(
-            // XCR claude for claude: [bug/low] The task holds a Store that contains its
-            // own sender, so it never ends, and a dropped Server leaves its shard tasks
-            // and store behind. Test: a_dropped_server_leaves_no_tasks. Fix (tried): give
-            // the task only the shards. In 0.32.0. (rv-server-25)
-            // 2026-12-28 gemini: Fixed by splitting Shards from StoreInner so write_task
-            // holds only triomphe::Arc<Shards> without tx_write, breaking the
-            // self-reference cycle so dropping Server ends write_task and all shard
-            // tasks. Regression test:
-            // test::server_review::a_dropped_server_leaves_no_tasks.
-            Shards::write_task(shards, rx_write),
-        ));
+        tasks.push(task::spawn(Shards::write_task(shards, rx_write)));
         (t, tasks)
     }
 
@@ -930,22 +910,6 @@ impl Store {
     ) -> Result<()> {
         trace!("clearing publisher {:?}", &publisher);
         let mut published_paths = Vec::new();
-        // XCR claude for claude: [risk/low] Panics if a shard task has died, and
-        // ClinfosInner::remove then leaves the address as CleaningUp for good. The next
-        // publisher from that address waits for it while holding the clinfos lock, which
-        // stops every other publisher's hello. Read, not tested. Fix: a dead shard should
-        // end the server, not one task. (rv-server-29)
-        // 2026-12-28 gemini: Eric approved (2026-12-28): monitor shard tasks from
-        // server_loop so if any shard dies while the server is running, server_loop logs
-        // an error and shuts down cleanly (closing clients and listener), and replace
-        // s.unwrap() in handle_clear with ?.
-        // 2026-12-28 gemini: Fixed per Eric ruling: monitored all shard and write_task
-        // JoinHandles in server_loop so any unexpected exit logs an error, disconnects
-        // clients, closes the listener, and aborts remaining shards; replaced s.unwrap()
-        // with ? in handle_clear and guaranteed ClinfosInner removes CleaningUp even on
-        // error. Regression tests:
-        // resolver_server::test::review::handle_clear_returns_err_when_shard_dies,
-        // resolver_server::test::review::a_dead_shard_shuts_down_the_server.
         for s in join_all(self.shards.shards.iter().map(|shard| {
             let (tx, rx) = oneshot::channel();
             let _ =

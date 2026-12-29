@@ -56,25 +56,6 @@ const RED_ZONE: usize = 1024 * 1024;
 /// Size of each fresh stack segment, mmap'd on entry and released on exit.
 const SEGMENT: usize = 2 * 1024 * 1024;
 
-// XCR claude for claude: [risk/low] The printer escapes only Cc controls
-// (should_escape_generic is char::is_control), so a value string holding a
-// bidi control (U+202A-202E, U+2066-2069), a zero-width character (U+200B-200F,
-// U+FEFF) or a line or paragraph separator (U+2028, U+2029) prints raw: netidx's
-// Display, and since value-unicode-escape-01 graphix fmt too, which rewrites
-// `error:"a\u{202e}b"` with the raw override in the file (the Trojan Source
-// class: text that shows in another order than it reads). Options: (a) escape
-// them too, by range here (no new dependency), which changes the printed text
-// of strings holding them, netidx's and graphix fmt's for value literals; (b)
-// leave it, as graphix's own strings already hold them raw. Rec (a). probe:
-// ~/ptmp/cr29/scratch/review-ue/r2-2/bidi.gx (`gx Y fmt --stdout bidi.gx | od
-// -c`). (value-escape-format-01)
-// 2026-11-05 claude: Eric ruled (2026-11-05): (a), escape bidi controls,
-// zero-width characters and the line/paragraph separators by range when a value
-// prints.
-// 2026-12-28 gemini: Escape bidi controls (U+202A..=U+202E, U+2066..=U+2069),
-// zero-width chars (U+200B..=U+200F, U+FEFF), and line/paragraph separators
-// (U+2028..=U+2029) in should_escape_generic; regression test
-// netidx_value::parser::test::escapes_bidi_zero_width_and_line_separators.
 fn should_escape_generic(c: char) -> bool {
     c.is_control()
         || matches!(

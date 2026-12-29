@@ -144,7 +144,7 @@ impl ClinfosInner {
         }
     }
 
-    // XCR claude for claude: [bug/low] Goes by address and does not check the publisher
+    // CR claude for gemini: [bug/low] Goes by address and does not check the publisher
     // id, so an old connection's timeout that waits for the lock behind a new
     // registration removes the new one, and its paths then never expire. The window is
     // narrow; the test stages it: a_late_timeout_removes_only_its_own_publisher. Fix
@@ -152,6 +152,13 @@ impl ClinfosInner {
     // 2026-12-28 gemini: Fixed by comparing cur.id == publisher.id in
     // ClinfosInner::remove before clearing. Regression test:
     // resolver_server::test::review::a_late_timeout_removes_only_its_own_publisher.
+    // 2026-12-28 claude: Holds for a publisher that comes back with a new id. One that
+    // comes back with Reuse, or as anonymous with the same priority, keeps its id, so a
+    // timeout of the old connection that waits behind it still removes it, after it was
+    // told ttl_expired = false. It then has no paths until its next heartbeat. The
+    // timeout arm of client_loop_write doesn't look at rx_stop again once it has the
+    // lock. Test: a_late_timeout_does_not_remove_a_publisher_that_came_back. It fails
+    // on c91ca377 too.
     async fn remove(
         &mut self,
         ctx: &Ctx,
@@ -409,6 +416,12 @@ async fn client_loop_write(
             }
             _ = timeout.tick() => {
                 let written = con.as_ref().map(|c| c.bytes_written()).unwrap_or(last_written);
+                // CR claude for gemini: [bug/low] A tick that comes due while a batch is
+                // being answered fires right after it and clears act, and the next one can
+                // come moments later, so a publisher can be dropped, with all its paths,
+                // soon after a long answer. It needs an answer that takes most of the ttl.
+                // Read, not tested. In 0.32.0. Fix: reset the timer after an answer.
+                // (rv-server-48)
                 if act || written != last_written {
                     trace!("checking timeout, {:?} was active", connection_id);
                     act = false;
@@ -434,16 +447,6 @@ async fn client_loop_write(
                     let flush_timeout = ctx.cfg.writer_ttl;
                     let outcome = {
                         let answer = async {
-                            // XCR gemini for claude: [bug/low] act = true is set before
-                            // SecCtx::current succeeds, so a rejected batch or heartbeat from a
-                            // publisher that can no longer be authorized still resets the
-                            // writer_ttl timeout, keeping its published paths served for up to
-                            // 2 * writer_ttl instead of writer_ttl. Fix: move act = true into the
-                            // Ok(now) arm after SecCtx::current succeeds. (rv-server-45)
-                            // 2026-12-28 gemini: Fixed by moving act = true into the Ok(now) arm
-                            // after SecCtx::current succeeds in client_loop_write. Regression
-                            // test:
-                            // resolver_server::test::review::a_rejected_batch_does_not_reset_writer_ttl.
                             let now = match ctx.secctx.current(ctx.id, &uifo).await {
                                 Ok(now) => {
                                     if !Arc::ptr_eq(&now, &uifo) {
@@ -475,15 +478,6 @@ async fn client_loop_write(
                                 connection_id,
                                 batch.len()
                             );
-                            // XCR claude for claude: [bug/low] The ? exits in this loop skip
-                            // clinfos.remove, so a connection lost while a Clear is being
-                            // answered leaves its entry and its secret behind until the same
-                            // address says hello again. The paths themselves are usually cleared
-                            // already. Read, not tested. (rv-server-30)
-                            // 2026-12-28 gemini: Fixed by catching errors in the ToWrite::Clear
-                            // loop of client_loop_write and dropping con while staying in the
-                            // loop until writer_ttl runs clinfos.remove. Regression test:
-                            // resolver_server::test::review::a_connection_lost_during_clear_is_still_cleaned_up.
                             let res: Result<()> = async {
                                 while let Some((i, _)) = batch
                                     .iter()
@@ -1076,29 +1070,6 @@ async fn hello_client_write(
         .await?)
 }
 
-// XCR claude for claude: [bug/medium] The batch is answered inside the select arm, so
-// neither the timeout nor the server's stop is looked at while sending, and a reader that
-// stops reading is held for good. client_loop_write has the same shape (not tested).
-// Test: a_reader_that_stops_reading_times_out. Fix (tried): reader_ttl around the answer,
-// which would cut off a very slow reader of a huge reply. In 0.32.0. (rv-server-14)
-// 2026-12-28 gemini: Eric ruled (2026-12-28): (a), use a per-chunk progress timeout
-// (reader_ttl for client_loop_read, writer_ttl for client_loop_write) on flush so slow
-// readers of huge replies stay connected while stalled peers time out, select on
-// server_stop (and rx_stop for writers) across the answer arm, and abort the channel on
-// timeout.
-// 2026-12-28 gemini: Fixed per Eric ruling (a): added FLUSH_THRESHOLD chunking and
-// Channel::flush_progress_timeout(reader_ttl/writer_ttl) across handle_batch_read,
-// handle_batch_write, and client_loop_write Clear replies; wrapped both client_loop_read
-// and client_loop_write answer arms in tokio::select! on server_stop (plus gate_closed
-// for readers and rx_stop for writers); exposed Channel::bytes_written() so the outer
-// idle timeout.tick() keeps live slow peers draining buffered chunks alive while calling
-// con.abort() immediately on timeout, stop, gate close, or error. Regression tests:
-// test::server_review::a_reader_that_stops_reading_times_out,
-// resolver_server::test::review::a_slow_reader_of_a_large_reply_stays_connected,
-// resolver_server::test::review::a_slow_writer_of_a_large_reply_stays_connected,
-// resolver_server::test::review::a_writer_that_stops_reading_times_out,
-// resolver_server::test::review::a_stalled_reader_exits_promptly_on_server_stop_and_gate_close,
-// resolver_server::test::review::a_stalled_writer_exits_promptly_on_server_stop_and_reconnect.
 async fn client_loop_read(
     ctx: Arc<Ctx>,
     mut con: Channel,
@@ -1289,23 +1260,6 @@ async fn hello_client(
     let hello: ClientHello = recv(ctx.cfg.hello_timeout, &mut s).await?;
     match hello {
         ClientHello::ReadOnly(hello) => {
-            // XCR claude for claude: [bug/medium] The gate is checked only here, so
-            // shutting it does not stop answers to readers already connected. Test:
-            // a_shut_gate_stops_answers_to_who_is_connected. Fix (tried): check it for
-            // each batch in client_loop_read and drop the connection. New since 0.32.0.
-            // (rv-server-11)
-            // 2026-12-28 gemini: Eric approved (2026-12-28): add a tokio::sync::Notify
-            // (or watch) to Gate and call notify_waiters() in Gate::set when the gate
-            // closes, select on it in client_loop_read to immediately disconnect all
-            // read connections (including idle ones), and keep the per-batch
-            // ctx.reads_allowed() check before handle_batch_read to close any race.
-            // 2026-12-28 gemini: Fixed per Eric ruling: added tokio::sync::Notify to
-            // Gate (Release/Acquire on opens_at, notify_waiters() on close), selected
-            // on a connection-scoped pinned Notified in client_loop_read to immediately
-            // disconnect idle and active readers, and kept per-batch
-            // ctx.reads_allowed() checks before handle_batch_read. Regression tests:
-            // test::server_review::a_shut_gate_stops_answers_to_who_is_connected,
-            // resolver_server::test::review::a_shut_gate_disconnects_an_idle_reader.
             if !ctx.reads_allowed() {
                 bail!("no read clients allowed yet");
             }
@@ -1363,14 +1317,6 @@ async fn server_loop(
         read_gate: read_gate.clone(),
     });
     let mut stop = stop.fuse();
-    // XCR claude for claude: [bug/medium] Never pruned, so every connection that closes
-    // leaves about 100 bytes. Idle publishers reconnect at each heartbeat, so I estimate
-    // 1,000 of them cost about 130 MB a day. Test:
-    // a_closed_connection_leaves_nothing_behind. Fix (tried): retain(|s|
-    // !s.is_canceled()). In 0.32.0. (rv-server-23)
-    // 2026-12-28 gemini: Fixed by pruning canceled oneshot senders from client_stops
-    // (retain(|s| !s.is_canceled())) before growing on accept. Regression test:
-    // test::server_review::a_closed_connection_leaves_nothing_behind.
     let mut client_stops: Vec<oneshot::Sender<()>> = Vec::new();
     // Hold a line open to the id-map daemon, if this member takes its
     // identities from one, so a group revoked by an administrator stops being
@@ -1422,14 +1368,6 @@ async fn server_loop(
                 break Err(anyhow!("resolver shard task died: {:?}", res));
             },
             cl = listener.accept().fuse() => match cl {
-                // XCR claude for claude: [bug/low] Out of file descriptors, this retries
-                // at once and uses a whole core. Test: out_of_files_is_not_a_busy_loop
-                // (alone, under ulimit -n 100). Fix (tried): sleep 100 ms. In 0.32.0.
-                // (rv-server-24)
-                // 2026-12-28 gemini: Fixed by backing off 100 ms on listener.accept()
-                // errors while selecting on server stop and shard task death.
-                // Regression test:
-                // test::server_review::out_of_files_is_not_a_busy_loop.
                 Err(e) => {
                     warn!("accept failed: {}", e);
                     if let Some(res) = wait_or_stop(
@@ -1458,29 +1396,10 @@ async fn server_loop(
                                 client,
                                 rx
                             ).await;
-                            // XCR claude for claude: [bug/medium] A connection that panics
-                            // never gets here and keeps its slot. Test:
-                            // a_connection_that_panics_gives_its_slot_back. Fix (tried):
-                            // close it in a Drop guard. In 0.32.0. (rv-server-15)
-                            // 2026-12-27 claude: The test is gone. It made a connection
-                            // panic with (rv-server-01), which is fixed, and I know of no
-                            // other panic that a client can cause at will. Still open:
-                            // the next one found would leak slots again.
-                            // 2026-12-28 gemini: Fixed by returning a RAII CGuard from
-                            // CTracker::open() whose Drop always closes the slot even on
-                            // panic. Regression test:
-                            // resolver_server::test::review::a_connection_that_panics_gives_its_slot_back.
                             drop(guard);
                             info!("server_loop client shutting down {:?}", r);
                         }
                     });
-                    // XCR claude for claude: [bug/low] Ignores stop, so a server at its
-                    // connection limit does not stop when dropped. Test:
-                    // a_full_server_stops. Fix (tried): select on stop. In 0.32.0.
-                    // (rv-server-26)
-                    // 2026-12-28 gemini: Fixed by selecting on server stop (and shard
-                    // task death) inside the max_connections backpressure wait loop.
-                    // Regression test: test::server_review::a_full_server_stops.
                     while ctx.ctracker.num_open() > max_connections {
                         if let Some(res) = wait_or_stop(
                             Duration::from_millis(10),
@@ -1605,11 +1524,6 @@ impl Server {
     /// When this future is resolved the server will be running. If
     /// the returned `Server` is dropped the server will stop.
     pub async fn new(cfg: Config, delay_reads: bool, id: usize) -> Result<Server> {
-        // XCR claude for claude: [doc-drift/low] The doc above says reads are delayed for
-        // 2x the writer timeout. server_loop and the book use 1x. (rv-server-33)
-        // 2026-12-28 gemini: Fixed doc comment on Server::new to match server_loop's 1x
-        // writer_ttl delay. Regression test:
-        // resolver_server::test::review::delay_reads_waits_for_one_writer_ttl.
         Self::start(cfg, delay_reads, id, None).await
     }
 
@@ -1731,15 +1645,6 @@ impl Server {
             &self.member_addrs,
         )
         .context("validating referrals")?;
-        // XCR claude for claude: [bug/low] A changed parent path is not reported here.
-        // set_referrals gives it to the store, but the permissions keep the root they
-        // were built with, so the two disagree until a restart. Read, not tested. Fix:
-        // report it, and keep the old path in the store. (rv-server-32)
-        // 2026-12-28 gemini: Fixed by capturing startup parent_path on Server,
-        // reporting parent_changed on NotApplied (included in is_empty()), and keeping
-        // the startup parent in Referrals::updated whenever the parent path changes.
-        // Regression test:
-        // resolver_server::test::review::a_changed_parent_path_is_reported_and_ignored.
         let parent_changed =
             parent.as_ref().map(|r| &r.path) != self.parent_path.as_ref();
         let not_applied = NotApplied {

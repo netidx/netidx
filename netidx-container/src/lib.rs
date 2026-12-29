@@ -228,13 +228,6 @@ impl ContainerInner {
     }
 
     fn get_root(&self, path: &Path) -> Option<(&Path, &DefaultHandle)> {
-        // XCR claude for claude: [bug/medium] The mistake in (rv-server-05): with roots
-        // /db and /db-old, a path under /db is refused as "non root path". starts_with
-        // also takes /foobar to be under /foo. Read, not tested. Fix: the shared lookup
-        // by ancestor. (rv-container-01)
-        // 2026-12-28 gemini: Use Path::find_ancestor in ContainerInner::get_root (and
-        // Path::ancestors in is_locked_gen); regression test
-        // netidx_container::test::get_root_resolves_ancestors_without_prefix_mismatch.
         Path::find_ancestor(&self.roots, path)
     }
 

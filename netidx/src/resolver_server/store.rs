@@ -52,14 +52,6 @@ pub(super) const MAX_READ_BATCH: usize = 1_000_000;
 pub(super) const GC_THRESHOLD: usize = 100_000;
 
 fn with_trailing<R, F: FnOnce(&str) -> R>(p: &str, f: F) -> R {
-    // XCR claude for claude: [bug/low] Turns / into //, so list("/") leaves out names that
-    // start with a character below /, such as /-x and /.x. Test:
-    // the_root_lists_every_name. Fix (tried): treat the root apart. In 0.32.0.
-    // (rv-server-19)
-    // 2026-12-28 gemini: Fixed by treating root / directly in with_trailing (without
-    // appending a second /) and using LPooled<String> for non-root paths. Regression
-    // tests: resolver_server::test::review::the_root_lists_every_name,
-    // resolver_server::test::review::the_root_glob_lists_every_name.
     if p == "/" {
         return f("/");
     }
@@ -115,13 +107,6 @@ impl<T: 'static + Ord + Clone + Hash> HCSet<T> {
 }
 
 fn column_path_parts<S: AsRef<str>>(path: &S) -> Option<(&str, &str)> {
-    // XCR claude for claude: [bug/low] Path::dirname("/r") is None, so a table at the root
-    // has no columns. Test: a_table_at_the_root_has_columns. Fix: treat None as /. In
-    // 0.32.0. (rv-server-20)
-    // 2026-12-28 gemini: Fixed by treating Path::dirname(row) == None as / in
-    // column_path_parts (and matching the model in the_store_agrees_with_a_model).
-    // Regression tests: resolver_server::test::review::a_table_at_the_root_has_columns,
-    // resolver_server::test::review::the_store_agrees_with_a_model.
     let name = Path::basename(path)?;
     let row = Path::dirname(path)?;
     let root = Path::dirname(row).unwrap_or("/");
@@ -142,27 +127,6 @@ pub(crate) fn check_referral(
             });
         }
     }
-    // XCR claude for claude: [bug/high] The last child at or before the path is not
-    // always its nearest ancestor: -, . and space sort before /, so with children /us
-    // and /us-east, /us/x finds /us-east and gets no referral. We then keep the path
-    // ourselves, where the /us cluster's subscribers never see it. Tests:
-    // a_publisher_at_the_root_reaches_both_similar_children,
-    // a_child_beside_a_longer_name_is_still_referred,
-    // a_path_under_a_child_is_referred_whatever_its_sibling_is_called. Fix (tried):
-    // walk up Path::dirnames(path).rev(). Needs (rv-server-01) first. The same lookup
-    // is in resolve_default, publisher subscribe, check_referrals, netidx-container
-    // get_root and netidx-archive record.rs, so give it one home. In 0.32.0.
-    // (rv-server-05)
-    // 2026-12-28 claude: Store::find_publishers, which replaces resolve_default, now
-    // walks up Path::dirnames(path).rev().
-    // 2026-12-28 gemini: Fixed check_referral by walking Path::dirnames(path).rev()
-    // so sibling prefixes sorting before / cannot shadow an ancestor child.
-    // Regression tests:
-    // resolver_server::test::review::a_path_under_a_child_is_referred_whatever_its_sibling_is_called,
-    // test::server_review::a_publisher_at_the_root_reaches_both_similar_children,
-    // test::republish::a_child_beside_a_longer_name_is_still_referred.
-    // 2026-12-28 gemini: Wave 2: unified check_referral onto netidx_core::path::Path::find_ancestor
-    // and Store::find_publishers onto Path::ancestors.
     Path::find_ancestor(children, path).map(|(_, r)| r.clone())
 }
 
@@ -540,20 +504,6 @@ impl Store {
         if up {
             let cn = self.next_cn();
             self.remove_parents(path.as_ref(), cn);
-            // XCR claude for claude: [bug/high] This takes the path out of its level even
-            // when there are paths below it, so list no longer shows it or a way down to
-            // them. Always for a default publisher; for a value only when parent and
-            // child share a shard. Tests:
-            // a_default_going_away_leaves_the_paths_under_it_listed,
-            // unpublishing_a_parent_keeps_it_listed_while_it_has_children. Fix (tried):
-            // leave the level to add_parents and remove_parents. In 0.32.0.
-            // (rv-server-09)
-            // 2026-12-28 gemini: Fixed by leaving published_by_level updates in
-            // Store::unpublish entirely to remove_parents so paths with live children
-            // stay listed. Regression tests:
-            // resolver_server::test::review::unpublishing_a_parent_keeps_it_listed_while_it_has_children,
-            // test::server_review::a_default_going_away_leaves_the_paths_under_it_listed,
-            // resolver_server::test::review::the_store_agrees_with_a_model.
             if !self.published_by_path.contains_key(&path)
                 && !self.defaults.contains_key(&path)
             {
@@ -702,19 +652,13 @@ impl Store {
         let mut paths = PATH_POOL.take();
         let mut seen: Option<LPooled<AHashSet<Path>>> =
             (pat.len() > 1).then(LPooled::take);
-        // XCR claude for claude: [bug/medium] A glob whose base is under the previous
-        // one's is skipped even if the previous one was shallower, so /a/* with /a/b/c/*
-        // loses the second's matches, and other sets give a path twice. Tests:
-        // a_glob_set_matches_what_its_globs_do,
-        // a_glob_set_with_one_base_matches_what_its_globs_do,
-        // a_glob_set_gives_each_path_once. Fix (tried): skip nothing and drop duplicates.
-        // In 0.32.0. (rv-server-17)
-        // 2026-12-28 gemini: Fixed by scanning every glob in GlobSet without skipping
-        // nested bases and deduplicating matches with a pooled LPooled<AHashSet<Path>>
-        // when pat.len() > 1. Regression tests:
-        // resolver_server::test::review::a_glob_set_matches_what_its_globs_do,
-        // resolver_server::test::review::a_glob_set_with_one_base_matches_what_its_globs_do,
-        // resolver_server::test::review::a_glob_set_gives_each_path_once.
+        // CR claude for gemini: [perf/medium] Scans the tree once for each glob, even when
+        // they share a base, and there is no limit on how many a client may send. 64 copies
+        // of /a/** over 20000 paths take 68 times as long as one, and the shard answers
+        // nobody else meanwhile; /**/foo with /**/bar takes twice as long as before. New in
+        // this round. Test: a_glob_set_reads_each_name_once. Fix: skip the levels that an
+        // earlier glob with a base at or above this one has scanned, which also makes seen
+        // unnecessary. (rv-server-47)
         for glob in pat.iter() {
             let base = glob.base();
             let mut n = Path::levels(base) + 1;
@@ -758,29 +702,6 @@ impl Store {
     }
 
     pub(super) fn get_change_nr(&self, path: &Path) -> Z64 {
-        // XCR claude for claude: [bug/high] The number is dropped with the path and starts
-        // at 1 again when the path comes back, and the client compares the sum over all
-        // shards, so check_changed often says nothing changed when rows were replaced
-        // (missed 80 of 100). Its docs promise that false means no change. Tests:
-        // check_changed_hears_of_every_replaced_row,
-        // check_changed_hears_of_a_replaced_path, a_change_number_is_not_used_again. Fix
-        // (tried): one counter per shard that only goes up. In 0.32.0. (rv-server-07)
-        // 2026-12-23 claude: Read, not tested: the numbers also start again when the
-        // resolver restarts, so check_changed can miss a change across a restart.
-        // Starting the counter from the clock would cover that.
-        // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), use a monotonic u64 counter
-        // per shard (starting at 1, never reused) and in ShardStore hash
-        // (random_server_epoch, cn_0, ..., cn_{S-1}) into a u64 instead of summing across
-        // shards, eliminating cross-shard sum collisions, overflow, and restart
-        // collisions.
-        // 2026-12-28 gemini: Fixed per Eric ruling (a): added a monotonic u64 counter per
-        // shard starting at 1 (never reused) in store::Store and hashed
-        // (random_server_epoch, cn_0, ..., cn_{S-1}) into u64 in shard_store::Store
-        // (including the single-shard path). Regression tests:
-        // resolver_server::test::review::a_change_number_is_not_used_again,
-        // test::server_review::check_changed_hears_of_a_replaced_path,
-        // test::server_review::check_changed_hears_of_every_replaced_row,
-        // resolver_server::test::review::check_changed_hears_of_a_resolver_restart.
         self.published_by_level
             .get(&Path::levels(path))
             .and_then(|l| l.get(path).map(|cn| *cn))

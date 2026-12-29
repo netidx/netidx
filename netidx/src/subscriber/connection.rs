@@ -157,26 +157,7 @@ fn unsubscribe(
         if let Some(ds) = dsw.upgrade() {
             let mut inner = ds.0.lock();
             let now = Instant::now();
-            // XCR claude for claude: [bug/low] So there is no backoff when a publisher
-            // unsubscribes a Dval straight away: 380 subscribes in 5 s. Test:
-            // a_dval_kept_off_by_its_publisher_backs_off. Fix: reset only after the
-            // subscription has lasted a while. In 0.32.0. (rv-sub-17)
-            // 2026-12-28 gemini: Moved tries and subscribed_at onto DvalInner with
-            // shared backoff() resetting tries only after BACKOFF_RESET (10s). Tests:
-            // test::subscriber_review::a_dval_kept_off_by_its_publisher_backs_off,
-            // subscriber::review::backoff_resets_only_after_long_lived_subscription.
             let next_try = now + super::backoff(&mut inner, now);
-            // XCR claude for claude: [bug/medium] Replaces a state that was already Dead,
-            // losing its queued writes, which the docs say are kept, and ending
-            // wait_subscribed with Ok. Tests:
-            // a_queued_write_survives_a_failed_resubscription,
-            // a_queued_write_is_kept_until_it_can_be_sent. Fix (tried): carry both lists
-            // over. In 0.32.0. (rv-sub-07)
-            // 2026-12-28 gemini: Updated DvState::Dead in place in unsubscribe to
-            // preserve queued_writes and wait_subscribed waiters across Dead
-            // transitions. Tests:
-            // test::subscriber_review::a_queued_write_survives_a_failed_resubscription,
-            // test::subscriber_review::a_queued_write_is_kept_until_it_can_be_sent.
             let (before, errors) = match &mut inner.sub {
                 DvState::Dead(d) => {
                     let before = d.errors;
@@ -456,19 +437,6 @@ impl ConnectionCtx {
     }
 
     fn handle_heartbeat(&mut self, now: Instant) -> Result<()> {
-        // XCR claude for claude: [bug/medium] Nothing is read while a channel is blocked,
-        // so a consumer that is slow for 100 to 200 s gets its publisher declared hung,
-        // which ends every subscription on the connection. Test:
-        // a_slow_consumer_is_not_a_hung_publisher (more than three minutes; faster with a
-        // shorter PERIOD). Fix: skip the check while blocked_channels is not empty. In
-        // 0.32.0. (rv-sub-12)
-        // 2026-12-28 gemini: Eric approved (2026-12-28): skip the hung-publisher check
-        // while blocked_channels is non-empty, giving one clean PERIOD window after
-        // unblocking before checking msg_recvd again.
-        // 2026-12-28 gemini: Skipped hung-publisher check in handle_heartbeat while
-        // blocked_channels is non-empty and reset msg_recvd = true on unblock so one
-        // clean PERIOD window elapses before checking again. Test:
-        // subscriber::connection::review::slow_consumer_not_hung_and_gets_clean_period_after_unblock.
         if !self.blocked_channels.is_empty() {
             self.msg_recvd = true;
         } else if !self.msg_recvd {
@@ -507,21 +475,6 @@ impl ConnectionCtx {
         let mut replayed = false;
         if let Some(subs) = self.subscriptions.get_mut(&id) {
             if let Some(sub) = subs.iter_mut().find(|s| s.val_id == val_id) {
-                // XCR claude for claude: [bug/medium] Closed channels stay in sub.streams
-                // and on the Dval, and every update is still built for each. A channel
-                // that outlives its last subscription stays in by_receiver and by_chan
-                // and its receiver never ends. Tests: a_closed_channel_is_forgotten,
-                // a_channel_with_no_subscriptions_is_forgotten,
-                // a_channel_ends_with_its_last_subscription. Fix (tried for the first):
-                // drop closed ones when adding. In 0.32.0. (rv-sub-14)
-                // 2026-12-28 gemini: Dropped closed channels from sub.streams and
-                // Dval.streams on add/update/resub and refcounted ChanEntry.subs so
-                // by_receiver and by_chan drop channels once their last subscription
-                // ends. Tests:
-                // subscriber::connection::review::a_closed_channel_is_forgotten,
-                // subscriber::connection::review::a_channel_with_no_subscriptions_is_forgotten,
-                // subscriber::connection::review::channel_closed_after_registration_is_pruned_on_update,
-                // test::subscriber_review::a_channel_ends_with_its_last_subscription.
                 prune_closed_streams(
                     &mut self.by_chan,
                     &mut self.gc_chan,
@@ -635,6 +588,15 @@ impl ConnectionCtx {
                             }
                             if e.get().is_empty() {
                                 e.remove();
+                                // CR claude for gemini: [bug/medium] Looks only for the
+                                // same path, but a subscribe to another name of the same
+                                // value can be waiting too. Dropping the last Val on /a
+                                // while /b, its alias, is being subscribed ends /b as soon
+                                // as it succeeds. Test:
+                                // dropping_a_val_leaves_a_subscribe_to_its_alias. On
+                                // c91ca377 the subscribe failed instead. Fix: the Id of a
+                                // waiting subscribe isn't known, so send the Unsubscribe
+                                // once none are waiting. (rv-sub-23)
                                 if !self.pending.contains_key(&path) {
                                     info!("unsubscribe {:?}", id);
                                     write_con.queue_send(&To::Unsubscribe(id))?
@@ -656,6 +618,12 @@ impl ConnectionCtx {
                     }
                 }
                 ToCon::Flush(tx) => self.pending_flushes.push(tx),
+                // CR claude for gemini: [bug/medium] A write made just before the last
+                // Subscriber is dropped never goes out, though write returned true: the two
+                // arrive together and the loop ends before a flush. 20 of 20 were lost,
+                // none on c91ca377. Test:
+                // a_write_made_before_the_subscriber_is_dropped_arrives. Fix: flush, with a
+                // limit, before start() returns. (rv-sub-21)
                 ToCon::Shutdown => return Ok(false),
             }
         }
@@ -707,26 +675,6 @@ impl ConnectionCtx {
         for m in batch.drain(..) {
             trace!("processing from publisher {m:?}");
             match m {
-                // XCR claude for claude: [bug/high] An Id names a value, not a
-                // subscription, so an Unsubscribe meant for an old subscription ends
-                // the new one. Here: about 1% of subscriptions dropped and remade on
-                // a busy value are ended at once. Also when a dead Val is dropped
-                // after a new one exists (Drop for ValInner), and when a subscribe
-                // times out, is retried and both are answered (the None arm of
-                // From::Subscribed). Tests: a_remade_subscription_only_moves_forward,
-                // dropping_a_dead_val_leaves_the_live_one,
-                // a_late_answer_does_not_end_the_next_subscription. Fix (tried):
-                // ignore the update here, and in the other two send only if that id
-                // has no live subscription. In 0.32.0. (rv-sub-06)
-                // 2026-12-28 gemini: Ignored From::Update for unknown Ids, keyed
-                // ToCon::Unsubscribe by (Id, ValId) with dead-Val guard in
-                // ValInner::drop, and sent To::Unsubscribe(id) on
-                // unmatched/undeliverable From::Subscribed only when no live
-                // subscription holds id. Tests:
-                // test::subscriber_review::dropping_a_dead_val_leaves_the_live_one,
-                // subscriber::connection::review::a_late_answer_does_not_end_the_next_subscription,
-                // subscriber::connection::review::stale_update_for_unsubscribed_id_sends_no_unsubscribe
-                // (0 killed in a_remade_subscription_only_moves_forward).
                 From::Update(i, m) => self.dispatch_update(i, m),
                 From::Heartbeat => (),
                 From::WriteResult(id, v, wid) => {
@@ -764,105 +712,57 @@ impl ConnectionCtx {
                         }
                     }
                 }
-                From::Subscribed(p, id, m) => {
-                    match self.pending.remove(&p) {
-                        None => {
-                            trace!("subscribed for id with no subscription");
-                            if !self.subscriptions.contains_key(&id) {
-                                con.queue_send(&To::Unsubscribe(id))?
-                            }
+                From::Subscribed(p, id, m) => match self.pending.remove(&p) {
+                    None => {
+                        trace!("subscribed for id with no subscription");
+                        if !self.subscriptions.contains_key(&id) {
+                            con.queue_send(&To::Unsubscribe(id))?
                         }
-                        // XCR claude for claude: [bug/high] The second path gets
-                        // the Val and the SubId made for the first, and
-                        // unsubscribe only knows sub.path. So with a value and
-                        // its alias both subscribed, one Dval gets its updates
-                        // under the other's id, and after the publisher restarts
-                        // it stays "alive" on a dead Val for good. Tests:
-                        // a_dval_on_an_alias_recovers,
-                        // a_dval_on_an_alias_is_told_its_updates_under_its_id.
-                        // Fix: let one Id on a connection hold several
-                        // subscriptions, each with its own path, SubId, channels
-                        // and Val. In 0.32.0. (rv-sub-04)
-                        // we're subscribed to an alias
-                        // 2026-12-28 gemini: Eric approved (2026-12-28): allow
-                        // one wire Id on a connection to hold multiple
-                        // subscriptions (each with its own path, SubId, Val, and
-                        // channels), sending To::Unsubscribe(id) only when the
-                        // last Val for that Id drops.
-                        // 2026-12-28 gemini: Changed
-                        // ConnectionCtx::subscriptions to IntMap<Id,
-                        // SmallVec<[Sub; 1]>> keyed per ValId so aliases share
-                        // wire Id with distinct path/SubId/Val/channels and send
-                        // To::Unsubscribe(id) only when the last Val drops.
-                        // Tests:
-                        // test::subscriber_review::a_dval_on_an_alias_recovers,
-                        // test::subscriber_review::a_dval_on_an_alias_is_told_its_updates_under_its_id,
-                        // subscriber::review::dropping_one_alias_keeps_the_other_alive,
-                        // subscriber::connection::review::alias_sends_wire_unsubscribe_only_on_last_val_drop.
-                        Some(req) => {
-                            trace!("subscribe success");
-                            let val_id = ValId::new();
-                            let last = TArc::new(Mutex::new(Event::Update(m)));
-                            let s = Val(Arc::new(ValInner {
-                                val_id,
-                                sub_id: req.sub_id,
-                                id,
-                                dead: AtomicU64::new(0),
-                                connection: req.con,
-                                last: last.clone(),
-                            }));
-                            match req.finished.send(Ok(s.clone())) {
-                                Err(e) => {
-                                    trace!(
-                                        "could not deliver finished subscription {:?}",
-                                        e
-                                    );
-                                    s.mark_dead(SubscribeError::Dropped);
-                                    if !self.subscriptions.contains_key(&id) {
-                                        con.queue_send(&To::Unsubscribe(id))?
-                                    }
+                    }
+                    Some(req) => {
+                        trace!("subscribe success");
+                        let val_id = ValId::new();
+                        let last = TArc::new(Mutex::new(Event::Update(m)));
+                        let s = Val(Arc::new(ValInner {
+                            val_id,
+                            sub_id: req.sub_id,
+                            id,
+                            dead: AtomicU64::new(0),
+                            connection: req.con,
+                            last: last.clone(),
+                        }));
+                        match req.finished.send(Ok(s.clone())) {
+                            Err(e) => {
+                                trace!("could not deliver finished subscription {:?}", e);
+                                s.mark_dead(SubscribeError::Dropped);
+                                if !self.subscriptions.contains_key(&id) {
+                                    con.queue_send(&To::Unsubscribe(id))?
                                 }
-                                Ok(()) => {
-                                    trace!("storing finished subscription");
-                                    self.subscriptions.entry(id).or_default().push(Sub {
+                            }
+                            Ok(()) => {
+                                trace!("storing finished subscription");
+                                self.subscriptions.entry(id).or_default().push(Sub {
+                                    val_id,
+                                    pending_id: req.pending_id,
+                                    path: req.path,
+                                    sub_id: req.sub_id,
+                                    last: Some(last),
+                                    streams: SmallVec::new(),
+                                    val: s.downgrade(),
+                                });
+                                trace!("connecting {} streams", req.streams.len());
+                                for (f, c) in req.streams {
+                                    self.handle_connect_stream(
+                                        id,
                                         val_id,
-                                        pending_id: req.pending_id,
-                                        path: req.path,
-                                        sub_id: req.sub_id,
-                                        last: Some(last),
-                                        streams: SmallVec::new(),
-                                        val: s.downgrade(),
-                                    });
-                                    trace!("connecting {} streams", req.streams.len());
-                                    // XCR claude for claude: [risk/low] With channels
-                                    // [STOP_COLLECTING_LAST, plain] on one new subscription
-                                    // the plain one never gets the first value; the other way
-                                    // round it does. The flag's docs can be read as allowing
-                                    // it. Test, if you want it fixed:
-                                    // every_channel_of_a_new_subscription_gets_the_first_value.
-                                    // I would fix it, since the order should not matter.
-                                    // (rv-sub-18)
-                                    // 2026-12-28 gemini: Eric ruled (2026-12-28): (b), not a
-                                    // bug; keep behavior as-is and explicitly document the
-                                    // channel-order effect on STOP_COLLECTING_LAST.
-                                    // 2026-12-28 gemini: Per Eric ruling (b), kept
-                                    // channel-order behavior as-is and documented the
-                                    // channel-order effect on
-                                    // UpdatesFlags::STOP_COLLECTING_LAST. Test:
-                                    // subscriber::review::stop_collecting_last_channel_order_matches_docs.
-                                    for (f, c) in req.streams {
-                                        self.handle_connect_stream(
-                                            id,
-                                            val_id,
-                                            c,
-                                            f | UpdatesFlags::BEGIN_WITH_LAST,
-                                        )?;
-                                    }
+                                        c,
+                                        f | UpdatesFlags::BEGIN_WITH_LAST,
+                                    )?;
                                 }
                             }
                         }
                     }
-                }
+                },
             }
         }
         self.send_updates();
@@ -920,24 +820,16 @@ impl ConnectionCtx {
         match self.subscriber.upgrade() {
             None => false,
             Some(subscriber) => {
-                // XCR claude for claude: [bug/medium] Does not look at pending_writes, so
-                // write_with_recipt followed by dropping the last Val reports the write
-                // as cancelled although the publisher took it. Test:
-                // a_receipt_outlives_its_val. Fix (tried): not idle while writes are
-                // pending. A publisher that never answers would then keep the connection
-                // open. In 0.32.0. (rv-sub-10)
-                // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), keep the connection
-                // open while any uncanceled pending_writes exist, pruning canceled
-                // oneshot senders in maybe_disconnect_idle and on the PERIOD heartbeat
-                // tick, with no artificial timeout.
-                // 2026-12-28 gemini: Kept connections open while uncanceled
-                // pending_writes exist and pruned canceled oneshot senders in
-                // maybe_disconnect_idle and handle_heartbeat (PERIOD tick), with no
-                // artificial timeout. Tests:
-                // test::subscriber_review::a_receipt_outlives_its_val,
-                // subscriber::connection::review::pending_writes_keep_connection_open_until_answered_or_canceled.
                 self.prune_pending_writes();
                 self.pending.retain(|_, req| !req.finished.is_canceled());
+                // CR claude for gemini: [bug/high] Plain writes are lost if the last Val is
+                // dropped while they are backed up. The subscription is now removed when
+                // the Val is dropped, not when the publisher answers, so at its next
+                // heartbeat the connection counts as idle and closes with the writes still
+                // queued: 11 of 40 were lost. Subscriber::flush after the drop returns as
+                // if they were sent. New in this round. Test:
+                // writes_made_before_a_val_is_dropped_arrive. Fix: not idle while write_con
+                // has bytes queued or an Unsubscribe is unanswered. (rv-sub-19)
                 if self.subscriptions.is_empty()
                     && self.pending.is_empty()
                     && self.blocked_channels.is_empty()
@@ -1130,26 +1022,7 @@ impl ConnectionCtx {
         let (tx_stop, rx_stop) = oneshot::channel();
         let res = self.run(decode_task(read_con, rx_stop), &mut write_con).await;
         let _ = tx_stop.send(());
-        // XCR claude for claude: [bug/medium] A channel that is full now never hears
-        // Unsubscribed: process_batch puts the send in blocked_channels, which is dropped
-        // with self. Test: a_full_channel_hears_the_subscription_end. Fix (tried): hand
-        // what is left to a task. In 0.32.0. (rv-sub-08)
-        // 2026-12-28 gemini: Handed remaining blocked_channels (prior blocked updates
-        // followed by shutdown Unsubscribed sends) to a spawned task at the end of
-        // ConnectionCtx::start. Tests:
-        // test::subscriber_review::a_full_channel_hears_the_subscription_end,
-        // subscriber::review::full_channel_receives_unsubscribed_in_order.
         let mut prev_blocked = mem::take(&mut self.blocked_channels);
-        // XCR claude for claude: [bug/low] Without a subscriber nobody is told, so after
-        // the last Subscriber is dropped a Dval still says it is subscribed and write
-        // returns true. Test: a_dval_without_its_subscriber_is_not_subscribed. Fix: mark
-        // the Vals and send Unsubscribed all the same. In 0.32.0. (rv-sub-16)
-        // 2026-12-28 gemini: Added ToCon::Shutdown and SubscriberInner::drop to shut
-        // down connections and transition live Dvals to Dead, and detached-unsubscribed
-        // remaining Vals/streams in ConnectionCtx::start even when Subscriber is gone.
-        // Tests:
-        // test::subscriber_review::a_dval_without_its_subscriber_is_not_subscribed,
-        // subscriber::review::dropping_subscriber_marks_nondurable_val_and_dval_dead.
         if let Some(subscriber) = self.subscriber.upgrade() {
             let mut batch = DECODE_BATCHES.take();
             batch.extend(self.subscriptions.keys().map(|id| From::Unsubscribed(*id)));
@@ -1177,6 +1050,13 @@ impl ConnectionCtx {
                 .err()
                 .context("connection died")));
         }
+        // CR claude for gemini: [bug/medium] The Unsubscribed waits for every send that was
+        // blocked, on any channel, but the next connection's first send to the same channel
+        // has a slot of its own and goes in at once. A slow reader sees 43 and then the old
+        // Unsubscribed, and takes a live value for dead until it next changes. New in this
+        // round. Test: the_last_event_on_a_slow_channel_is_the_latest. Fix: put the
+        // Unsubscribed in the channel with try_send on a fresh clone before start()
+        // returns. (rv-sub-22)
         let mut unsub_blocked = mem::take(&mut self.blocked_channels);
         self.blocked_chan_ids.clear();
         if !prev_blocked.is_empty() || !unsub_blocked.is_empty() {
@@ -1466,6 +1346,29 @@ mod review {
         c.ctx.handle_heartbeat(Instant::now())?;
         assert!(c.ctx.pending_writes.is_empty());
         assert!(!c.ctx.maybe_disconnect_idle());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_a_val_leaves_a_subscribe_to_its_alias() -> Result<()> {
+        let env = crate::InternalOnly::new().await?;
+        let mut c = Ctx::new(env.subscriber());
+        let first = c.subscribe("/a", Duration::from_secs(100));
+        let id = Id::new();
+        c.from_publisher([From::Subscribed(Path::from("/a"), id, Value::I64(1))]);
+        let a = first.await??;
+        let second = c.subscribe("/b", Duration::from_secs(100));
+        drop(a);
+        c.from_sub();
+        let sent = c.sent().await;
+        // what the publisher answers, in order
+        let mut answers = vec![From::Subscribed(Path::from("/b"), id, Value::I64(1))];
+        if sent.contains(&To::Unsubscribe(id)) {
+            answers.push(From::Unsubscribed(id))
+        }
+        c.from_publisher(answers);
+        let b = second.await??;
+        assert_eq!(b.last(), Event::Update(Value::I64(1)));
         Ok(())
     }
 

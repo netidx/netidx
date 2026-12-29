@@ -38,12 +38,6 @@ impl CTS {
         let mut btm = BTreeMap::new();
         for glob in globs.iter() {
             let base = glob.base();
-            // XCR claude for claude: [perf/low] The lookup in (rv-server-05) again. Here
-            // it only costs an extra ChangeTracker, and so an extra query at each poll,
-            // when a similar name sorts between a base and one inside it. Read, not
-            // tested. (rv-archive-01)
-            // 2026-12-28 gemini: Use Path::find_ancestor in CTS::new; regression test
-            // netidx_archive::recorder::record::test::cts_dedups_bases_across_intervening_siblings.
             if Path::find_ancestor(&btm, base).is_none() {
                 let base = Path::from(ArcStr::from(base));
                 let ct = ChangeTracker::new(base.clone());

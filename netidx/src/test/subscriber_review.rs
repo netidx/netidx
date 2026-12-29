@@ -455,27 +455,6 @@ async fn a_dval_without_its_subscriber_is_not_subscribed() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "undecided, rv-sub-18"]
-async fn every_channel_of_a_new_subscription_gets_the_first_value() -> Result<()> {
-    let _ = env_logger::try_init();
-    let env = crate::InternalOnly::new().await?;
-    let (pb, sub) = (env.publisher(), env.subscriber());
-    let _v = pb.publish(Path::from("/p"), 42u64)?;
-    pb.flushed().await;
-    let (tx0, mut rx0) = mpsc::channel::<Batch>(10);
-    let (tx1, mut rx1) = mpsc::channel::<Batch>(10);
-    let _dv = sub.subscribe_updates(
-        Path::from("/p"),
-        [(UpdatesFlags::STOP_COLLECTING_LAST, tx0), (UpdatesFlags::BEGIN_WITH_LAST, tx1)],
-    );
-    let s0 = collect(&mut rx0, Duration::from_secs(1)).await;
-    let s1 = collect(&mut rx1, Duration::from_secs(1)).await;
-    println!("first {s0:?} second {s1:?}");
-    assert_eq!((s0.len(), s1.len()), (1, 1));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_channel_ends_with_its_last_subscription() -> Result<()> {
     let _ = env_logger::try_init();
     let env = crate::InternalOnly::new().await?;
@@ -843,5 +822,101 @@ async fn a_remade_subscription_only_moves_forward() -> Result<()> {
     let n = busy.await?;
     println!("{id:?} {n} updates {rounds} rounds {back} backwards {killed} killed");
     assert_eq!((back, killed), (0, 0));
+    Ok(())
+}
+
+/// The publisher starts reading only after the Val is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_made_before_a_val_is_dropped_arrive() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let pb = env.publisher();
+    let v = pb.publish(Path::from("/w"), 0u64)?;
+    pb.flushed().await;
+    let (tx, mut rx) = mpsc::channel::<GPooled<Vec<WriteRequest>>>(0);
+    pb.writes(v.id(), tx);
+    let sub = SubscriberBuilder::new(env.cfg()).build()?;
+    let val = sub.subscribe_nondurable_one(Path::from("/w"), None).await?;
+    let big = Value::from(bytes::Bytes::from(vec![0u8; 4 * 1024 * 1024]));
+    for _ in 0..40 {
+        val.write(big.clone());
+        time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(val);
+    time::sleep(Duration::from_secs(3)).await;
+    let mut n = 0;
+    while let Ok(Some(b)) = time::timeout(Duration::from_secs(3), rx.next()).await {
+        n += b.len()
+    }
+    assert_eq!(n, 40);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_made_before_the_subscriber_is_dropped_arrives() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let pb = env.publisher();
+    let v = pb.publish(Path::from("/w"), 0u64)?;
+    pb.flushed().await;
+    let (tx, mut rx) = mpsc::channel::<GPooled<Vec<WriteRequest>>>(10);
+    pb.writes(v.id(), tx);
+    let mut got = 0;
+    for _ in 0..20 {
+        let sub = SubscriberBuilder::new(env.cfg()).build()?;
+        let dv = sub.subscribe(Path::from("/w"));
+        time::timeout(TO, dv.wait_subscribed()).await??;
+        assert!(dv.write(Value::U64(1)));
+        drop(sub);
+        let r = time::timeout(Duration::from_millis(500), rx.next()).await;
+        got += matches!(r, Ok(Some(_))) as usize;
+    }
+    assert_eq!(got, 20, "writes that arrived");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_on_a_dval_ends_with_its_subscriber() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let sub = SubscriberBuilder::new(env.cfg()).build()?;
+    let _v = env.publisher().publish(Path::from("/p"), 0u64)?;
+    env.publisher().flushed().await;
+    let dv = sub.subscribe(Path::from("/p"));
+    time::timeout(TO, dv.wait_subscribed()).await??;
+    drop(sub);
+    time::sleep(SETTLE).await;
+    let receipt = dv.write_with_recipt(Value::U64(1));
+    let receipt = time::timeout(Duration::from_secs(3), receipt).await.is_ok();
+    let wait = time::timeout(Duration::from_secs(3), dv.wait_subscribed()).await.is_ok();
+    assert_eq!((receipt, wait), (true, true), "the receipt and the wait ended");
+    Ok(())
+}
+
+/// The channel is full when the connection ends, and is read after the Dval is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_event_on_a_slow_channel_is_the_latest() -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let sub = env.subscriber();
+    let path = Path::from("/p");
+    let pb = publisher(&env).await?;
+    let v = pb.publish(path.clone(), 1u64)?;
+    pb.flushed().await;
+    let (tx, mut rx) = mpsc::channel::<Batch>(0);
+    let dv = sub.subscribe_updates(path.clone(), [(UpdatesFlags::BEGIN_WITH_LAST, tx)]);
+    time::timeout(TO, dv.wait_subscribed()).await??;
+    for i in 2..5 {
+        update(&pb, &v, i).await;
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(v);
+    pb.shutdown().await;
+    for i in 0..20 {
+        dv.write(Value::U64(i));
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    let pb = publisher(&env).await?;
+    let _v = pb.publish(path, 43u64)?;
+    pb.flushed().await;
+    assert!(reaches(&dv, u(43), TO).await);
+    let seen = collect(&mut rx, Duration::from_secs(2)).await;
+    assert_eq!(seen.last().map(|(_, e)| e), Some(&u(43)), "the channel saw {seen:?}");
     Ok(())
 }

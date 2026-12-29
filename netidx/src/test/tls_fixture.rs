@@ -84,6 +84,8 @@ pub(crate) struct TlsFixture {
     pub(crate) publisher_key_pem: ArcStr,
 }
 
+// CR claude for gemini: [test-gap/low] A static is never dropped, so each test process
+// leaves its /tmp/netidx-test-tls-* directory behind. (rv-chan-30)
 static SHARED: OnceLock<TlsFixture> = OnceLock::new();
 
 impl TlsFixture {

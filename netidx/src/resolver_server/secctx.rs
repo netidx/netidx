@@ -109,19 +109,6 @@ impl<A, S: 'static + SecDataCommon> AuthCtx<A, S> {
         self.data.write().await.set_user(id, user)
     }
 
-    // XCR gemini for claude: [perf/low] AuthCtx::refresh_publishers fans out up to
-    // MAX_ASKING concurrent UserDb::ifo calls, which can occupy all MAX_ASKING permits
-    // of UserDb::slots if a resolver has at least MAX_ASKING distinct publisher
-    // identities and the id map stalls on an invalidation, queuing fresh reader/writer
-    // authentications behind background publisher refreshes. It also takes
-    // AuthCtx::data.write().await for chunks where every lookup returned Err. Fix: cap
-    // buffer_unordered below MAX_ASKING (e.g. MAX_ASKING / 2) and skip the write lock
-    // when a chunk has no Ok answers. (rv-server-46)
-    // 2026-12-28 gemini: Fixed by capping AuthCtx::refresh_publishers concurrency at
-    // MAX_ASKING / 2 and skipping the AuthCtx::data write lock when a chunk has no Ok
-    // answers. Regression tests:
-    // resolver_server::secctx::tests::refresh_publishers_skips_write_lock_on_all_errors,
-    // resolver_server::secctx::tests::refresh_publishers_leaves_slots_for_live_auth.
     /// Ask again who every publisher is. One that there is no answer for is left as it
     /// is, and will be refused when it next says something.
     async fn refresh_publishers(&self) {
@@ -391,21 +378,6 @@ impl SecCtx {
         }
     }
 
-    // XCR gemini for claude: [perf/medium] SecCtx::set_user dropped the read-lock
-    // staleness check and now unconditionally takes AuthCtx::data.write().await,
-    // stalling all reads and writes on every shard. client_loop_write guards its call
-    // with !Arc::ptr_eq, but hello_client_write calls SecCtx::set_user unconditionally
-    // on every fresh Local/Krb5/Tls auth (taking a second write lock right after
-    // write_client_*_auth inserted uifo) and on every AuthWrite::Reuse reconnection —
-    // which every idle WriteClient runs every writer_ttl / 2 after linger_interval, even
-    // when UserDb returns the same cached Arc<UserInfo> and d.user.asked < user.asked
-    // is false. Fix: restore the read-lock fast check (d.user.asked < user.asked) in
-    // AuthCtx::set_user and skip calling it on fresh auth, or check under the existing
-    // read guard in write_client_reuse_*. (rv-server-44)
-    // 2026-12-28 gemini: Fixed by restoring the read-lock staleness check (needs_user:
-    // d.user.asked < user.asked) in AuthCtx::set_user and only calling SecCtx::set_user
-    // on AuthWrite::Reuse in hello_client_write. Regression test:
-    // resolver_server::secctx::tests::set_user_skips_write_lock_when_not_newer.
     /// See [`SecCtxData::set_user`].
     pub(super) async fn set_user(&self, id: &PublisherId, user: &Arc<UserInfo>) {
         match self {

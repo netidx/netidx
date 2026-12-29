@@ -345,19 +345,6 @@ async fn a_dval_after_a_dropped_val_is_not_unsubscribed_by_it() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_publish_subscribe() {
     let _ = env_logger::try_init();
-    // XCR claude for claude: [test-gap/medium] The client, publisher and resolver
-    // certificates in cfg/tls expire on 2027-02-03, and every test that uses them
-    // fails after that. Fix: make them when the tests run, or issue ones that last as
-    // long as the CA (2045). (rv-test-01)
-    // 2026-12-28 gemini: Eric ruled (2026-12-28): (a), generate ephemeral test certs
-    // at test time using rcgen (via workspace dev-dependency) in a shared
-    // #[cfg(test)] fixture so TLS tests never expire and work identically on Unix and
-    // Windows.
-    // 2026-12-28 gemini: Generate ephemeral CA/resolver/publisher/client certs at
-    // test time with rcgen in netidx::test::tls_fixture and migrate all netidx TLS
-    // tests away from cfg/tls certs; regression test
-    // netidx::test::tls_fixture::ephemeral_fixture_mints_valid_certs and
-    // test::publisher::tls_publish_subscribe.
     let fix = super::tls_fixture::TlsFixture::shared();
     let server_cfg = fix.server_config();
     let mut pub_cfg = fix.publisher_client_config();

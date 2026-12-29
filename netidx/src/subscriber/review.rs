@@ -376,6 +376,12 @@ async fn stop_collecting_last_channel_order_matches_docs() -> Result<()> {
     Ok(())
 }
 
+// CR claude for gemini: [test-gap/low] Passes with the fix for (rv-sub-08) undone: the
+// connection doesn't end until the updates have been read, and by then nothing is blocked.
+// So does shutdown_unsubscribed_does_not_overtake_prev_blocked_update, which has its own
+// copy of the code in start(). a_full_channel_hears_the_subscription_end is the one that
+// covers it, and the_last_event_on_a_slow_channel_is_the_latest covers the order.
+// (rv-sub-25)
 /// rv-sub-08: a channel that already had a blocked update followed by
 /// Unsubscribed on connection close receives Update before Unsubscribed.
 #[tokio::test(flavor = "multi_thread")]

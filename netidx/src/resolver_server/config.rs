@@ -682,15 +682,6 @@ pub(super) fn check_referrals(
         if Path::levels(&*p) <= Path::levels(&*root) {
             bail!("child paths must be deeper than the root {}", p);
         }
-        // XCR claude for claude: [bug/low] Looks only at the next entry, so a child nested
-        // in another is accepted if a similar name sorts between them (/app, /app-dev,
-        // /app/x). Test:
-        // a_child_nested_in_another_is_refused_whatever_its_sibling_is_called. Fix: check
-        // every ancestor, see (rv-server-05). (rv-server-22)
-        // 2026-12-28 gemini: Fixed by checking every strict ancestor via
-        // Path::dirnames(p).rev().skip(1) in config::check_referrals. Regression test:
-        // resolver_server::test::review::a_child_nested_in_another_is_refused_whatever_its_sibling_is_called.
-        // 2026-12-28 gemini: Wave 2: unified check_referrals onto netidx_core::path::Path::ancestors.
         if let Some((anc, _)) = Path::ancestors(&children, p).find(|(k, _)| *k != p) {
             bail!("can't put a referral {} below {}", p, anc);
         }

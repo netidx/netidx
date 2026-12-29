@@ -2605,3 +2605,50 @@ async fn a_dropped_publish_still_follows_its_referral() {
     assert!(r.is_err());
     converges_to("us", &reader(addr(us)), &[p("/us/x")], &[p("/us/x")]).await;
 }
+
+/// A resolver 20 ms away, and many durable subscriptions made one after another.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_dvals_do_not_each_wait_for_the_resolver() {
+    const N: usize = 5000;
+    let port = free_port();
+    let _server = start_member(&[port], 120, 0).await;
+    let pb = PublisherBuilder::new(client_cfg(&[addr(port)]))
+        .bind_cfg(Some("127.0.0.1/32".parse().unwrap()))
+        .build()
+        .await
+        .unwrap();
+    let paths: Vec<Path> = (0..N).map(|i| p(&format!("/many/{i}"))).collect();
+    let _vals: Vec<_> = paths.iter().map(|p| pb.publish(p.clone(), 1).unwrap()).collect();
+    pb.flushed().await;
+    let proxy = Proxy::new(addr(port)).await;
+    proxy.delay.store(20, Ordering::Relaxed);
+    let sub = crate::subscriber::SubscriberBuilder::new(client_cfg(&[proxy.addr]))
+        .build()
+        .unwrap();
+    let begin = time::Instant::now();
+    let dvals = std::thread::spawn({
+        let sub = sub.clone();
+        move || {
+            paths
+                .into_iter()
+                .map(|p| {
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_micros(20) {}
+                    sub.subscribe(p)
+                })
+                .collect::<Vec<_>>()
+        }
+    })
+    .join()
+    .unwrap();
+    let made = begin.elapsed();
+    for dv in &dvals {
+        time::timeout(Duration::from_secs(60), dv.wait_subscribed())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let took = begin.elapsed();
+    println!("made {N} in {made:?}, all subscribed after {took:?}");
+    assert!(took < made + Duration::from_secs(2), "{N} subscriptions took {took:?}");
+}
