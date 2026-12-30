@@ -13,9 +13,10 @@ use tui::{
 let app = |#server = ""| {
   let mut q = never<Question>();
   let p = pump(q);
-  let loc = local::local(#q: &mut q);
+  let mut domain_refresh: Any = never();
+  let loc = local::local(#q: &mut q, #on_refresh: |e| { domain_refresh <- e; null });
   let book_dir = opt::map(sys::dirs::config_dir(), |d| sys::join_path(d, "netidx-admin-tui"));
-  let rem = remote::remote(#q: &mut q, #book_dir: book_dir, #server: server);
+  let rem = remote::remote(#q: &mut q, #book_dir: book_dir, #server: server, #refresh: domain_refresh);
   // which tab the operator asked for: a tag, never the tab itself,
   // which re-fires with every change inside it
   let mut front: [`Local, `Remote] = select server {
@@ -27,6 +28,10 @@ let app = |#server = ""| {
   let shown = select loc.installed {
     false => `Local,
     true => front
+  };
+  domain_refresh <- select uniq(shown) {
+    `Remote => `Remote,
+    `Local => never()
   };
   // inside a tool (an admin panel, the services list, the connect
   // screen) the tab bar is gone and Tab stays put: Esc backs out first

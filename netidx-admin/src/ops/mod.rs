@@ -27,6 +27,7 @@ use crate::{
     fingerprint::Fingerprint,
     paths,
     plan::enroll::current_username,
+    provenance::InstallRecord,
     transport::{self, CaIdentity},
 };
 use anyhow::{Context, Result, bail};
@@ -154,6 +155,57 @@ pub struct AdminSession {
     /// The role-admin name authorizing the operation.
     pub admin: String,
     pub credential: AdminCredential,
+}
+
+/// The admin domain this host belongs to, discovered from its install records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAdminDomain {
+    pub domain: String,
+    pub fingerprint: String,
+    pub addr: Option<SocketAddr>,
+}
+
+/// Discover this host's own admin domain across user and system scopes (user
+/// first, matching `local::detect`), so a standalone user-scope install never
+/// hides a system-scope install that belongs to an admin domain.
+pub fn local_admin_domain() -> Option<LocalAdminDomain> {
+    let user = paths::user_config_root().ok();
+    let sys = paths::system_config_root();
+    let roots = [
+        user.as_deref(),
+        (user.as_deref() != Some(sys.as_path())).then_some(sys.as_path()),
+    ];
+    local_admin_domain_in(roots.into_iter().flatten(), local_admin_server_listen)
+}
+
+fn local_admin_domain_in<'a>(
+    roots: impl IntoIterator<Item = &'a Path>,
+    fallback_listen: impl Fn() -> Option<SocketAddr>,
+) -> Option<LocalAdminDomain> {
+    let mut fallback: Option<LocalAdminDomain> = None;
+    for root in roots {
+        let Ok(record) = InstallRecord::load(&root.join("install.json")) else {
+            continue;
+        };
+        let Some(net) = record.admin_domain else { continue };
+        let addr = admin_server_config::load(&root.join("admin-server.json"))
+            .ok()
+            .map(|c| reachable_listen(c.listen))
+            .or_else(&fallback_listen)
+            .or_else(|| record.admin_servers.first().copied().map(reachable_listen));
+        let found = LocalAdminDomain {
+            domain: net.domain,
+            fingerprint: net.ca_fingerprint,
+            addr,
+        };
+        if found.addr.is_some() {
+            return Some(found);
+        }
+        if fallback.is_none() {
+            fallback = Some(found);
+        }
+    }
+    fallback
 }
 
 /// This host's own admin-server listen address, read from its
@@ -656,6 +708,38 @@ mod tests {
         assert_eq!(adjusted("10.0.0.11:4565"), "10.0.0.11:4565");
         assert_eq!(adjusted("127.0.0.1:4565"), "127.0.0.1:4565");
         assert_eq!(adjusted("[::1]:4565"), "[::1]:4565");
+    }
+
+    #[test]
+    fn local_admin_domain_falls_through_standalone_user_to_system() {
+        use crate::{
+            config_lock::ConfigDirLock,
+            provenance::{AdminDomainIdentity, InstallRole},
+        };
+        let user_dir = tempfile::tempdir().unwrap();
+        let sys_dir = tempfile::tempdir().unwrap();
+
+        let standalone =
+            InstallRecord::new(InstallRole::Workstation, "/local", "local", None, None);
+        let ulock = ConfigDirLock::acquire(user_dir.path()).unwrap();
+        standalone.save(&ulock, &user_dir.path().join("install.json")).unwrap();
+
+        let fp = fp("C");
+        let founded = InstallRecord::new(
+            InstallRole::Ca,
+            "/",
+            "admin-tls",
+            Some(AdminDomainIdentity::new("lab.example", &fp)),
+            Some("0.0.0.0:4565".parse().unwrap()),
+        );
+        let slock = ConfigDirLock::acquire(sys_dir.path()).unwrap();
+        founded.save(&slock, &sys_dir.path().join("install.json")).unwrap();
+
+        let got = local_admin_domain_in([user_dir.path(), sys_dir.path()], || None)
+            .expect("system domain found");
+        assert_eq!(got.domain, "lab.example");
+        assert_eq!(got.fingerprint, fp.text());
+        assert_eq!(got.addr, Some("127.0.0.1:4565".parse().unwrap()));
     }
 
     #[test]

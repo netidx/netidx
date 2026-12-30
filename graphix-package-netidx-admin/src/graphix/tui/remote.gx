@@ -17,7 +17,7 @@ use tui::{
 
 type Screen = [`Landing, `Connect, `Panels];
 
-let remote = |#q, #book_dir, #server = ""| {
+let remote = |#q, #book_dir, #server = "", #refresh = never()| {
   // ── connection state ──
   let mut target = never<Target>();
   let mut screen: Screen = select server {
@@ -37,6 +37,7 @@ let remote = |#q, #book_dir, #server = ""| {
   let land = landing::landing(
     #book_dir: book_dir,
     #connected: &connected,
+    #refresh: refresh,
     #on_connect: |c| on c {
       connect_req <- { server: c.server, glyph: c.glyph };
       ed <- { value: c.server, cursor: str::len(c.server) };

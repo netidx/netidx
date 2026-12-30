@@ -32,9 +32,7 @@ use netidx::resolver_server::config::ReadGate;
 use netidx_admin::{
     discovery,
     ops::{self, AdminTarget, RecordedEdit},
-    paths,
     plan::enroll,
-    provenance::InstallRecord,
     transport,
 };
 use netidx_admin_proto::{
@@ -1508,15 +1506,12 @@ struct LocalDomainV {
 #[builtin]
 pub(crate) async fn netidx_admin_local_domain(trigger: Value) -> Value {
     let _ = trigger;
-    let record =
-        paths::discover_install_record().ok().and_then(|p| InstallRecord::load(&p).ok());
-    let Some(record) = record else { return Value::Null };
-    let Some(net) = record.admin_domain else { return Value::Null };
-    let addr = ops::local_admin_server_listen().or(record.admin_servers.first().copied());
+    let found = tokio::task::spawn_blocking(ops::local_admin_domain).await.ok().flatten();
+    let Some(found) = found else { return Value::Null };
     LocalDomainV {
-        domain: net.domain,
-        fingerprint: net.ca_fingerprint,
-        addr: addr.map(|a| a.to_string()),
+        domain: found.domain,
+        fingerprint: found.fingerprint,
+        addr: found.addr.map(|a| a.to_string()),
     }
     .into()
 }

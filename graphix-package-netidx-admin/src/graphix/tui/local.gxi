@@ -25,5 +25,6 @@ type Local = {
 /// and a system-scope install. A fresh host shows the roles it could
 /// take. The admin-domain sync check and the CA credential probe run
 /// in the background and the list grows as they land; `R` re-detects.
-/// Ceremonies' questions go to the app's bus `#q`.
-val local: fn(#q: &mut Question) -> Local;
+/// Ceremonies' questions go to the app's bus `#q`. `#on_refresh` fires
+/// whenever local install detection completes.
+val local: fn(#q: &mut Question, ?#on_refresh: fn(e: Any) -> null) -> Local;

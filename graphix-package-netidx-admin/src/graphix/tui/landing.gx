@@ -31,6 +31,15 @@ let upsert = |book: Book, domain: string, addr: string, fp: string| -> Book
     }
   };
 
+let upsert_local = |book: Book, own: [{ domain: string, fingerprint: string, addr: [string, null] }, null]| -> Book
+  select own {
+    null as _ => book,
+    o => select o.addr {
+      null as _ => book,
+      addr => upsert(book, o.domain, addr, o.fingerprint)
+    }
+  };
+
 // the saved admin domains: loaded once (the bookmarks file under `dir`,
 // then this host's own domain from its install record), and after that
 // whatever `edit` last said, which is also what the file gets. Absent
@@ -54,13 +63,7 @@ let saved_domains = |#notice: &mut [string, null], dir: [string, null], edit: Bo
         }
       }
     };
-    select local_domain(true) {
-      null as _ => book,
-      own => select own.addr {
-        null as _ => book,
-        addr => upsert(book, own.domain, addr, own.fingerprint)
-      }
-    }
+    upsert_local(book, local_domain(true))
   };
   known <- edit;
   {
@@ -128,6 +131,7 @@ let discovered = |#toast: &mut [Report, null], known: Book, at: Any| -> Book {
 let landing = |
   #book_dir,
   #connected,
+  #refresh = never(),
   #on_connect,
   #on_manual
 | {
@@ -143,6 +147,25 @@ let landing = |
   seq let session = (*connected)$ {
     edit <- upsert(known, session.domain, session.server, session.fingerprint)
   };
+  // ── local install changes, tab entry, and `r` re-read this host's own
+  // domain and re-verify reachability ──
+  let mut sync_local: Any = never();
+  sync_local <- refresh;
+  let synced = seqq let t = sync_local {
+    let next = upsert_local(known, local_domain(t));
+    select next == known {
+      true => `Same(t),
+      false => `Updated(next)
+    }
+  };
+  edit <- select synced {
+    `Updated(b) => b,
+    `Same(_) => never()
+  };
+  recheck <- select synced {
+    `Same(t) => t,
+    `Updated(_) => never()
+  };
   // ── discovery: what verified is recorded ──
   let mut toast: [Report, null] = null;
   let mut discover_at = never();
@@ -156,7 +179,7 @@ let landing = |
       `Down | `Char("j") => { sel <- min(max(0, array::len(visible) - 1), sel + 1); `Stop },
       kk@ `Char("d") => { discover_at <- kk; `Stop },
       kk@ `Char("c") => { on_manual(kk); `Stop },
-      kk@ `Char("r") => { recheck <- kk; `Stop },
+      kk@ `Char("r") => { sync_local <- kk; `Stop },
       `Enter => {
         select toast {
           null as _ => {

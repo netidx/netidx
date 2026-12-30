@@ -1264,6 +1264,89 @@ let result = overlay(#layers: &p.layers, text(&[]))
     Ok(())
 }
 
+/// Founding an admin domain mid-session in `app::app()`: the TUI starts on
+/// a pristine machine (no install record, empty bookmarks), an install
+/// record is then written for a newly founded domain, the Local tab
+/// refreshes, and switching to the Admin Domain tab shows the verified
+/// domain automatically without restarting the TUI.
+#[tokio::test(flavor = "multi_thread")]
+async fn founded_domain_appears_on_admin_domains_tab() -> Result<()> {
+    if let Some(r) = netidx_admin::testing::in_own_process().await {
+        return r;
+    }
+    let d = TestAdminDomain::start().await?;
+    let record_path = netidx_admin::paths::user_install_record()?;
+    let _ = std::fs::remove_file(&record_path);
+    let root = netidx_admin::paths::user_config_root()?;
+    let book_file = root
+        .parent()
+        .expect("config dir")
+        .join("netidx-admin-tui")
+        .join("admin-domains.json");
+    let _ = std::fs::remove_file(&book_file);
+
+    let prog = "let result = netidx_admin::tui::app::app()";
+    let mut h =
+        TuiTestHarness::with_register(prog, crate::TEST_REGISTER, 120, 40).await?;
+    wait_render(&mut h, Duration::from_secs(60), "the welcome dialog", |lines| {
+        lines.iter().any(|l| l.contains("Welcome to netidx"))
+    })
+    .await?;
+    h.dispatch_event(key(KeyCode::Enter)).await?;
+    wait_render(&mut h, Duration::from_secs(10), "the fresh setup menu", |lines| {
+        lines.iter().any(|l| l.contains("Set Up This Machine"))
+    })
+    .await?;
+
+    // Simulate founding a domain in this session by writing the install record.
+    let rec = netidx_admin::provenance::InstallRecord::new(
+        netidx_admin::provenance::InstallRole::Ca,
+        "/",
+        "admin-tls",
+        Some(netidx_admin::provenance::AdminDomainIdentity::new(
+            d.domain.clone(),
+            &d.fingerprint,
+        )),
+        Some(d.listen),
+    );
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(&record_path, serde_json::to_vec_pretty(&rec)?)?;
+    let _guard = InstallRecordGuard(record_path);
+
+    // Trigger Local tab refresh (`R`), wait for the tab bar, then Tab to Admin Domain.
+    h.dispatch_event(key(KeyCode::Char('R'))).await?;
+    wait_render(&mut h, Duration::from_secs(60), "the tab bar after install", |lines| {
+        lines.iter().any(|l| l.contains("Admin Domain"))
+    })
+    .await?;
+    h.dispatch_event(key(KeyCode::Tab)).await?;
+    let domain = d.domain.clone();
+    let listen = d.listen.to_string();
+    wait_render(
+        &mut h,
+        Duration::from_secs(60),
+        "the founded domain on Admin Domains tab",
+        |lines| {
+            lines.iter().any(|l| l.contains("Admin Domains"))
+                && lines.iter().any(|l| l.contains(&domain) && l.contains(&listen))
+        },
+    )
+    .await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&book_file)
+            && text.contains(&d.domain)
+        {
+            break;
+        }
+        if Instant::now() > deadline {
+            bail!("admin-domains.json never recorded {}", d.domain);
+        }
+        h.next_update(Duration::from_millis(50)).await?;
+    }
+    Ok(())
+}
+
 /// Key-to-settled latency of the whole app on a fresh machine, the
 /// runtime side of the milestone table (`milestone_timing` is the
 /// compile side). Reports, per key kind, the time from dispatch to the

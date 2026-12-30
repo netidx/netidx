@@ -31,13 +31,16 @@ type Landing = {
 /// re-verified on entry by fetching each saved address's identity and
 /// matching the saved fingerprint, so a reused address on another
 /// network can never pose as a domain trusted elsewhere. `d` browses
-/// the network and records what verified; `r` re-checks. Sessions the
-/// tab establishes arrive on `#connected` and are recorded. Enter on a
-/// verified domain calls `#on_connect`; `c` calls `#on_manual` with the
-/// key.
+/// the network and records what verified; `r` re-reads this host's own
+/// install record and re-checks. `#refresh` triggers the same re-read
+/// and re-check (e.g. after a local install or when switching to this
+/// tab). Sessions the tab establishes arrive on `#connected` and are
+/// recorded. Enter on a verified domain calls `#on_connect`; `c` calls
+/// `#on_manual` with the key.
 val landing: fn(
   #book_dir: [string, null],
   #connected: &[Connected, null],
+  ?#refresh: Any,
   #on_connect: fn(c: Connect) -> null,
   #on_manual: fn(e: Any) -> null
 ) -> Landing;

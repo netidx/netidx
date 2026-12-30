@@ -448,7 +448,7 @@ let welcome = |pristine: bool| -> Array<Layer> {
   }
 };
 
-let local = |#q| {
+let local = |#q, #on_refresh = |_| null| {
   // the roles this platform can install, from the library; the rest
   // of the menu is the same everywhere
   let roles = install::installable_roles(true);
@@ -468,6 +468,10 @@ let local = |#q| {
   {
     catch(e) fail("Detecting installs failed", (e.0).error);
     detected <- install::list(refresh)?
+  };
+  select detected {
+    null as _ => never(),
+    xs => on_refresh(xs)
   };
   let units = units::dir(refresh);
   let own_base = local_resolver_base(refresh);

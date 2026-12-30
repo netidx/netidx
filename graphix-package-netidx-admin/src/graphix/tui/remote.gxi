@@ -22,4 +22,6 @@ type Remote = {
 /// the tab starts on the landing screen. Compose with `handle`'s
 /// input_handler INSIDE the overlay wrapping the base view — outside
 /// it, the base consumes keys before an open modal layer sees them.
-val remote: fn(#q: &mut Question, #book_dir: [string, null], ?#server: string) -> Remote;
+/// `#refresh` tells the landing screen to re-read this host's own
+/// install record and re-check saved domains.
+val remote: fn(#q: &mut Question, #book_dir: [string, null], ?#server: string, ?#refresh: Any) -> Remote;
