@@ -369,13 +369,18 @@ pub async fn choose_key_protection(
 
 // -- id-map groups ------------------------------------------------------------
 
-/// The id-map group default suggested at enrollment, by node kind:
-/// infrastructure identities (resolvers, admin servers) don't act as users, so
-/// they default to no registration.
+/// The id-map group default suggested at enrollment, by node kind.
+///
+/// A resolver's TLS identity is also installed into the host's local
+/// `client.json`, so it joins `users` just like a founding resolver; only
+/// admin-plane serving certificates stay unregistered.
 pub fn default_id_map_groups(kind: NodeKind) -> &'static str {
     match kind {
-        NodeKind::Resolver | NodeKind::AdminServer => "",
-        NodeKind::Publisher | NodeKind::Client | NodeKind::Workstation => "users",
+        NodeKind::AdminServer => "",
+        NodeKind::Resolver
+        | NodeKind::Publisher
+        | NodeKind::Client
+        | NodeKind::Workstation => "users",
     }
 }
 
@@ -1210,5 +1215,14 @@ mod tests {
         assert_eq!(spec.trusted, dir.join("trusted.pem"));
         assert!(spec.dest_dir.is_none());
         assert!(spec.askpass.is_none());
+    }
+
+    #[test]
+    fn default_id_map_groups_includes_resolvers_and_excludes_admin_servers() {
+        assert_eq!(default_id_map_groups(NodeKind::AdminServer), "");
+        assert_eq!(default_id_map_groups(NodeKind::Resolver), "users");
+        assert_eq!(default_id_map_groups(NodeKind::Publisher), "users");
+        assert_eq!(default_id_map_groups(NodeKind::Client), "users");
+        assert_eq!(default_id_map_groups(NodeKind::Workstation), "users");
     }
 }
