@@ -268,6 +268,10 @@ pub(crate) struct WorkstationFlags {
     units_dir: Option<PathBuf>,
     #[arg(long = "netidx-binary")]
     netidx_binary: Option<PathBuf>,
+    /// This workstation's own TLS client identity name (DNS SAN) when enrolling
+    /// against a TLS admin domain (defaults to `<user>.<domain>`).
+    #[arg(long = "tls-name")]
+    tls_name: Option<String>,
     /// How new private keys are protected at rest: `seal` (bind to
     /// this machine's TPM / Secure Enclave), `password` (typed;
     /// interactive only), or `none`. Default: seal when the host has
@@ -334,6 +338,7 @@ fn workstation_input(
         resolver_config_path,
         units_dir,
         netidx_binary,
+        tls_name,
         key_protection,
         no_container,
         owner,
@@ -354,6 +359,7 @@ fn workstation_input(
         resolver_config_path,
         units_dir,
         netidx_binary,
+        tls_name,
         key_protection,
         with_container: !no_container,
         owner: owner.map(ArcStr::from),
@@ -368,6 +374,10 @@ pub(crate) struct WorkstationJoinFlags {
     /// Show the join plan without writing anything.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+    /// This workstation's own TLS client identity name (DNS SAN) when enrolling
+    /// against a TLS admin domain (defaults to `<user>.<domain>`).
+    #[arg(long = "tls-name")]
+    pub tls_name: Option<String>,
     /// How a newly-enrolled private key is protected at rest: `seal`,
     /// `password`, or `none`. Only relevant when joining a TLS admin domain
     /// (where `join` enrolls a client certificate).
@@ -414,6 +424,7 @@ pub(crate) fn run_workstation_join(f: WorkstationJoinFlags) -> Result<()> {
     };
     let input = netidx_admin::plan::install::workstation::WorkstationJoinInput {
         mode,
+        tls_name: f.tls_name,
         key_protection: f.key_protection,
         admin_server,
     };
@@ -695,6 +706,10 @@ pub(crate) struct PublisherFlags {
     /// Resolver's local-auth socket path (with `--auth local`).
     #[arg(long = "socket")]
     socket: Option<PathBuf>,
+    /// This publisher's own TLS client identity name (DNS SAN) when enrolling
+    /// against a TLS admin domain (defaults to `<host>.<domain>`).
+    #[arg(long = "tls-name")]
+    tls_name: Option<String>,
     /// Server's TLS name (when `--auth tls`).
     #[arg(long = "tls-server-name")]
     tls_server_name: Option<String>,
@@ -744,6 +759,7 @@ fn publisher_input(
         admin_server: f.admin_server,
         spn: f.spn,
         socket: f.socket,
+        tls_name: f.tls_name,
         tls_server_name: f.tls_server_name,
         default_auth: f.default_auth,
         base: f.base,

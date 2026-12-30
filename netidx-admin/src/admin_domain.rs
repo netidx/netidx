@@ -2,7 +2,7 @@
 
 use crate::{
     admin_proto::{
-        AdminDomainMap, AdminServerEntry, AdminServerId, EnrollmentRequest,
+        AdminDomainMap, AdminServerEntry, AdminServerId, EnrollmentRequest, InfoAuth,
         RegisterRequest, ResolverAddr, ResolverClusterEdge, ResolverClusterEntry,
         ResolverClusterFacts, ResolverClusterId, ResolverClusterPlacement,
         ResolverClusterState, Role, ServerState,
@@ -263,6 +263,18 @@ pub fn enroll(
                 .iter_mut()
                 .find(|c| c.id == *cluster)
                 .context("requested resolver cluster does not exist")?;
+            if let Some(existing_scheme) =
+                approved.members.first().map(|m| auth_scheme(&m.auth))
+            {
+                let member_scheme = auth_scheme(&resolver_member.auth);
+                if member_scheme != existing_scheme {
+                    bail!(
+                        "cannot join resolver cluster {:?}: member auth ({member_scheme}) \
+                         does not match cluster auth ({existing_scheme})",
+                        approved.base
+                    );
+                }
+            }
             for configured in &request.resolver_members {
                 if configured != resolver_member && !approved.members.contains(configured)
                 {
@@ -376,6 +388,14 @@ pub struct DelegationChange {
     pub changed: bool,
 }
 
+fn auth_scheme(auth: &InfoAuth) -> &'static str {
+    match auth {
+        InfoAuth::Anonymous => "anonymous",
+        InfoAuth::Krb5 { .. } => "krb5",
+        InfoAuth::Tls { .. } => "tls",
+    }
+}
+
 /// Apply a delegation proposal expressed as immutable server sets. If both
 /// sets currently belong to one resolver cluster, split it: the parent set retains the
 /// old resolver cluster ID and the child set receives `proposed_child`. If they belong
@@ -412,6 +432,19 @@ pub fn delegate(
     if !NPath::is_parent(&map.resolver_clusters[parent_pos].base, &path) {
         bail!(
             "delegated path {proposed_path:?} is outside parent base {:?}",
+            map.resolver_clusters[parent_pos].base
+        );
+    }
+    if let Some(parent_scheme) = parent_members.first().map(|m| auth_scheme(&m.auth))
+        && let Some(child_scheme) = child_members
+            .iter()
+            .map(|m| auth_scheme(&m.auth))
+            .find(|scheme| *scheme != parent_scheme)
+    {
+        bail!(
+            "cannot delegate {proposed_path:?} under {:?}: child auth ({child_scheme}) \
+             does not match parent auth ({parent_scheme}); configure mixed-auth \
+             referrals manually if intended",
             map.resolver_clusters[parent_pos].base
         );
     }
@@ -1649,6 +1682,79 @@ mod tests {
             .to_string()
             .contains("disjoint")
         );
+        assert_eq!(map, before);
+    }
+
+    #[test]
+    fn delegate_refuses_incompatible_data_plane_auth() {
+        let ca = AdminServerId::new();
+        let child_srv = AdminServerId::new();
+        let root = ResolverClusterId::new();
+        let ap = ResolverClusterId::new();
+        let tls_member = ResolverAddr {
+            addr: "10.0.0.1:4564".parse().unwrap(),
+            auth: InfoAuth::Tls { name: "hq0.example.com".into() },
+        };
+        let krb_member = ResolverAddr {
+            addr: "10.0.0.2:4564".parse().unwrap(),
+            auth: InfoAuth::Krb5 { spn: "netidx/ap.example.com@EXAMPLE.COM".into() },
+        };
+        let mut map = AdminDomainMap {
+            version: 1,
+            ca,
+            id_map_version: None,
+            admin_servers: vec![
+                AdminServerEntry {
+                    cluster: Some(root),
+                    resolver: Some(tls_member.clone()),
+                    ..AdminServerEntry::granted(
+                        ca,
+                        "10.0.0.1:4565".parse().unwrap(),
+                        Role::Ca | Role::Resolver,
+                        None,
+                        None,
+                        ServerState::Registered,
+                    )
+                },
+                AdminServerEntry {
+                    cluster: Some(ap),
+                    resolver: Some(krb_member.clone()),
+                    ..AdminServerEntry::granted(
+                        child_srv,
+                        "10.0.0.2:4565".parse().unwrap(),
+                        Role::Resolver.into(),
+                        None,
+                        None,
+                        ServerState::Registered,
+                    )
+                },
+            ],
+            resolver_clusters: vec![
+                ResolverClusterEntry {
+                    id: root,
+                    base: "/".into(),
+                    state: ResolverClusterState::Active,
+                    members: vec![tls_member],
+                    parent: None,
+                    children: vec![],
+                    perms_version: None,
+                },
+                ResolverClusterEntry {
+                    id: ap,
+                    base: "/ap".into(),
+                    state: ResolverClusterState::Pending,
+                    members: vec![krb_member],
+                    parent: None,
+                    children: vec![],
+                    perms_version: None,
+                },
+            ],
+        };
+        let before = map.clone();
+        let err = delegate(&mut map, "/ap", ap, &[ca], &[child_srv]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("does not match parent auth"), "{msg}");
+        assert!(msg.contains("krb5") && msg.contains("tls"), "{msg}");
         assert_eq!(map, before);
     }
 }

@@ -45,6 +45,8 @@ pub struct PublisherInput {
     pub spn: Option<String>,
     /// Resolver's local-auth socket path (local).
     pub socket: Option<PathBuf>,
+    /// This publisher's own TLS client identity name (DNS SAN) when enrolling.
+    pub tls_name: Option<String>,
     /// Server's TLS name (tls).
     pub tls_server_name: Option<String>,
     /// Override `default_auth` on the client config.
@@ -120,6 +122,7 @@ pub async fn run_publisher(
         admin_server,
         spn,
         socket,
+        tls_name,
         tls_server_name,
         default_auth,
         base,
@@ -156,6 +159,7 @@ pub async fn run_publisher(
                 net,
                 NodeKind::Publisher,
                 have_identity,
+                tls_name.as_deref(),
                 common.mode.is_dry_run(),
                 key_protection,
                 &mut tls_identities,
@@ -214,6 +218,7 @@ pub async fn run_publisher(
                 };
                 let si = enroll::prompt_tls_client_identity(
                     ans,
+                    tls_name.as_deref(),
                     suggested.as_deref(),
                     key_protection,
                     &probe,

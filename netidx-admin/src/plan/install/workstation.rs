@@ -58,6 +58,8 @@ pub struct WorkstationInput {
     pub units_dir: Option<PathBuf>,
     /// The binary the activation units run (`None` ⇒ current exe).
     pub netidx_binary: Option<PathBuf>,
+    /// This workstation's own TLS client identity name (DNS SAN) when enrolling.
+    pub tls_name: Option<String>,
     /// Private-key protection choice.
     pub key_protection: Option<KeyProtArg>,
     /// Emit the default `container` activation unit.
@@ -88,6 +90,7 @@ impl WorkstationInput {
             resolver_config_path: None,
             units_dir: None,
             netidx_binary: None,
+            tls_name: None,
             key_protection: None,
             with_container: true,
             owner: None,
@@ -111,6 +114,8 @@ impl WorkstationInput {
 /// Typed inputs for [`run_workstation_join`].
 pub struct WorkstationJoinInput {
     pub mode: InstallMode,
+    /// This workstation's own TLS client identity name (DNS SAN) when enrolling.
+    pub tls_name: Option<String>,
     /// Private-key protection for an enrolled client cert (TLS admin domains).
     pub key_protection: Option<KeyProtArg>,
     /// The admin domain's admin server, named explicitly (`--admin-server`) —
@@ -141,6 +146,7 @@ pub async fn run_workstation(
         resolver_config_path,
         units_dir,
         netidx_binary,
+        tls_name,
         key_protection,
         with_container,
         owner,
@@ -179,6 +185,7 @@ pub async fn run_workstation(
                         net,
                         NodeKind::Workstation,
                         have_identity,
+                        tls_name.as_deref(),
                         common.mode.is_dry_run(),
                         key_protection,
                         &mut tls_identities,
@@ -191,6 +198,7 @@ pub async fn run_workstation(
                     match prompt_parent_referral(
                         ans,
                         &base,
+                        tls_name.as_deref(),
                         key_protection,
                         &probe,
                         common.mode.is_dry_run(),
@@ -271,7 +279,7 @@ pub async fn run_workstation_join(
     ans: &mut dyn Answerer,
     input: WorkstationJoinInput,
 ) -> Result<()> {
-    let WorkstationJoinInput { mode, key_protection, admin_server } = input;
+    let WorkstationJoinInput { mode, tls_name, key_protection, admin_server } = input;
     let mut rec = InstallRecord::load_default_async().await?.context(
         "no install record found — `workstation join` operates on an existing \
          workstation install",
@@ -315,6 +323,7 @@ pub async fn run_workstation_join(
         net,
         NodeKind::Workstation,
         false,
+        tls_name.as_deref(),
         mode.is_dry_run(),
         key_protection,
         &mut tls_identities,
@@ -370,6 +379,7 @@ pub async fn run_workstation_join(
 async fn prompt_parent_referral(
     ans: &mut dyn Answerer,
     default_path: &str,
+    tls_name: Option<&str>,
     kp: Option<KeyProtArg>,
     probe: &AdminServers,
     dry_run: bool,
@@ -414,6 +424,7 @@ async fn prompt_parent_referral(
             let suggested = suggest_client_san(&server_name);
             let staged = enroll::prompt_tls_client_identity(
                 ans,
+                tls_name,
                 suggested.as_deref(),
                 kp,
                 probe,

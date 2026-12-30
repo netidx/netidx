@@ -723,6 +723,7 @@ pub async fn admin_domain_addrs_and_identity(
     net: &DiscoveredAdminDomain,
     kind: NodeKind,
     have_identity: bool,
+    explicit_name: Option<&str>,
     dry_run: bool,
     kp: Option<KeyProtArg>,
     tls_identities: &mut Vec<TlsIdentitySpec>,
@@ -775,7 +776,9 @@ pub async fn admin_domain_addrs_and_identity(
         };
         let suggested = base.map(|n| format!("{n}.{}", net.identity.domain));
         if dry_run {
-            let identity = planned_tls_client_identity(ans, suggested.as_deref()).await?;
+            let identity =
+                planned_tls_client_identity(ans, explicit_name, suggested.as_deref())
+                    .await?;
             ans.note(&format_compact!(
                 "[dry-run] would enroll TLS identity {:?} from admin server {ca_addr}",
                 identity.spec.our_name
@@ -785,6 +788,7 @@ pub async fn admin_domain_addrs_and_identity(
             let (j, staging) = join_admin_domain(
                 ans,
                 JoinRequest {
+                    explicit_name,
                     suggested_name: suggested.as_deref(),
                     key_protection: kp,
                     ..JoinRequest::new(ca_addr, kind, &net.identity)
@@ -807,6 +811,7 @@ pub async fn maybe_join_ca_server(
     ans: &mut dyn Answerer,
     probe: &AdminServers,
     kind: NodeKind,
+    explicit_name: Option<&str>,
     suggested_name: Option<&str>,
     kp: Option<KeyProtArg>,
 ) -> Result<Option<(JoinedIdentity, TempDir)>> {
@@ -816,6 +821,7 @@ pub async fn maybe_join_ca_server(
     let joined = join_admin_domain(
         ans,
         JoinRequest {
+            explicit_name,
             suggested_name,
             key_protection: kp,
             ..JoinRequest::new(ca_addr, kind, &identity)
@@ -913,6 +919,8 @@ pub struct JoinRequest<'a> {
     pub addr: SocketAddr,
     /// What kind of node this identity is for.
     pub kind: NodeKind,
+    /// Explicit identity name from `--tls-name`, bypassing the prompt/default.
+    pub explicit_name: Option<&'a str>,
     /// Pre-fill for the identity name. `None` derives one.
     pub suggested_name: Option<&'a str>,
     /// How to protect the issued private key.
@@ -945,6 +953,7 @@ impl<'a> JoinRequest<'a> {
         JoinRequest {
             addr,
             kind,
+            explicit_name: None,
             suggested_name: None,
             key_protection: None,
             replaces_serial: None,
@@ -975,6 +984,7 @@ pub async fn join_admin_domain(
     let JoinRequest {
         addr,
         kind,
+        explicit_name,
         suggested_name,
         key_protection,
         replaces_serial,
@@ -985,7 +995,7 @@ pub async fn join_admin_domain(
         identity,
     } = req;
     let validity = validity.unwrap_or(JOIN_VALIDITY);
-    let name = prompt_identity_name(ans, suggested_name).await?;
+    let name = prompt_identity_name(ans, explicit_name, suggested_name).await?;
     // Before the CA is asked for anything: an issued certificate this host
     // then refuses to install is still live at the CA, and would block the
     // retry the refusal recommends.
@@ -1096,15 +1106,13 @@ pub async fn join_admin_domain(
 
 async fn prompt_identity_name(
     ans: &mut dyn Answerer,
+    explicit_name: Option<&str>,
     suggested_name: Option<&str>,
 ) -> Result<String> {
     ans.text(
         Field::TlsName,
-        None,
+        explicit_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         suggested_name,
-        // Not a required-explicit decision: the enrolling node's identity
-        // defaults to `<user-or-host>.<domain>` (the interactive default),
-        // so a non-interactive join still enrolls without an identity flag.
         false,
     )
     .await?
@@ -1113,9 +1121,10 @@ async fn prompt_identity_name(
 
 async fn planned_tls_client_identity(
     ans: &mut dyn Answerer,
+    explicit_name: Option<&str>,
     suggested_name: Option<&str>,
 ) -> Result<StagedIdentity> {
-    let name = prompt_identity_name(ans, suggested_name).await?;
+    let name = prompt_identity_name(ans, explicit_name, suggested_name).await?;
     Ok(StagedIdentity { spec: planned_identity_spec(&name)?, staging: None })
 }
 
@@ -1125,6 +1134,7 @@ async fn planned_tls_client_identity(
 /// path (that is a self-managed setup, configured by hand).
 pub async fn prompt_tls_client_identity(
     ans: &mut dyn Answerer,
+    explicit_name: Option<&str>,
     suggested_name: Option<&str>,
     kp: Option<KeyProtArg>,
     probe: &AdminServers,
@@ -1133,7 +1143,9 @@ pub async fn prompt_tls_client_identity(
     let identity = if dry_run {
         match selected_ca_server(ans, probe, NodeKind::Client).await? {
             Some((ca_addr, _)) => {
-                let identity = planned_tls_client_identity(ans, suggested_name).await?;
+                let identity =
+                    planned_tls_client_identity(ans, explicit_name, suggested_name)
+                        .await?;
                 ans.note(&format_compact!(
                     "[dry-run] would enroll TLS identity {:?} from admin server {ca_addr}",
                     identity.spec.our_name
@@ -1143,12 +1155,19 @@ pub async fn prompt_tls_client_identity(
             None => None,
         }
     } else {
-        maybe_join_ca_server(ans, probe, NodeKind::Client, suggested_name, kp).await?.map(
-            |(j, staging)| StagedIdentity {
-                spec: joined_to_spec(j),
-                staging: Some(staging),
-            },
+        maybe_join_ca_server(
+            ans,
+            probe,
+            NodeKind::Client,
+            explicit_name,
+            suggested_name,
+            kp,
         )
+        .await?
+        .map(|(j, staging)| StagedIdentity {
+            spec: joined_to_spec(j),
+            staging: Some(staging),
+        })
     };
     match identity {
         Some(identity) => Ok(identity),
@@ -1224,5 +1243,109 @@ mod tests {
         assert_eq!(default_id_map_groups(NodeKind::Publisher), "users");
         assert_eq!(default_id_map_groups(NodeKind::Client), "users");
         assert_eq!(default_id_map_groups(NodeKind::Workstation), "users");
+    }
+
+    #[tokio::test]
+    async fn prompt_identity_name_honors_explicit_name_and_falls_back_to_default() {
+        struct TextOnlyAnswerer;
+
+        #[async_trait::async_trait]
+        impl Answerer for TextOnlyAnswerer {
+            fn interactive(&self) -> bool {
+                false
+            }
+            async fn text(
+                &mut self,
+                field: Field,
+                provided: Option<String>,
+                default: Option<&str>,
+                _required: bool,
+            ) -> Result<Option<String>> {
+                assert_eq!(field, Field::TlsName);
+                Ok(provided.or_else(|| default.map(str::to_string)))
+            }
+            async fn choice(
+                &mut self,
+                _: Field,
+                _: Option<String>,
+                _: &[&str],
+                _: Option<&str>,
+            ) -> Result<String> {
+                unreachable!()
+            }
+            async fn select_admin_domain(
+                &mut self,
+                _: &[AdminDomainOption],
+            ) -> Result<AdminDomainChoice> {
+                unreachable!()
+            }
+            async fn confirm(
+                &mut self,
+                _: Field,
+                _: Option<bool>,
+                _: bool,
+            ) -> Result<bool> {
+                unreachable!()
+            }
+            async fn secret(
+                &mut self,
+                _: Field,
+                _: Option<crate::admin_proto::Secret>,
+            ) -> Result<crate::admin_proto::Secret> {
+                unreachable!()
+            }
+            async fn announce(&mut self, _: &str, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            async fn announce_identity(
+                &mut self,
+                _: &str,
+                _: &crate::fingerprint::Fingerprint,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            async fn confirm_identity(&mut self, _: &CaIdentity) -> Result<bool> {
+                unreachable!()
+            }
+            fn show_verification_code(
+                &mut self,
+                _: &str,
+                _: &crate::fingerprint::Fingerprint,
+            ) {
+            }
+            fn clear_verification_code(&mut self) {}
+            fn progress(&mut self, _: Progress) {}
+            fn note(&mut self, _: &str) {}
+            fn warn(&mut self, _: &str) {}
+            async fn show_one_time_secret(
+                &mut self,
+                _: crate::answer::OneTimeSecret,
+                _: &str,
+            ) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        let mut ans = TextOnlyAnswerer;
+        assert_eq!(
+            prompt_identity_name(
+                &mut ans,
+                Some(" ws-eu.lab.test "),
+                Some("root.lab.test")
+            )
+            .await
+            .unwrap(),
+            "ws-eu.lab.test",
+        );
+        assert_eq!(
+            prompt_identity_name(&mut ans, None, Some("root.lab.test")).await.unwrap(),
+            "root.lab.test",
+        );
+        assert_eq!(
+            prompt_identity_name(&mut ans, Some("   "), Some("root.lab.test"))
+                .await
+                .unwrap(),
+            "root.lab.test",
+        );
     }
 }

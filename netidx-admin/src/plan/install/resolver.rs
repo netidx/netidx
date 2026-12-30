@@ -340,11 +340,7 @@ pub async fn run_resolver(
             .and_then(|topology| topology.members.first().map(resolver_auth_kind))
             .or_else(|| probe.have().and_then(admin_domain_auth_kind))
     };
-    // The auth *choice* itself is deferred until after the control plane
-    // (below): founding a new admin domain sets up the CA first, then asks how
-    // the data plane authenticates.
-    let AuthFromAdminDomain { imported, suggested } =
-        auth_from_admin_domain(delegated_child, cluster_auth);
+    let imported_auth = resolve_cluster_auth(delegated_child, input.auth, cluster_auth)?;
     // Founding a brand-new admin domain stands up the control plane (CA + admin
     // server) up front — before the data-plane auth is chosen (see the control
     // plane block below, after this host's address is resolved).
@@ -463,7 +459,7 @@ pub async fn run_resolver(
     // chosen now that the control plane exists) and the resolver's own identity
     // for it. On the founding TLS path the CA was created above, so
     // `resolver_self_auth` only issues this resolver's certificate from it.
-    let kind: AuthKind = match imported {
+    let kind: AuthKind = match imported_auth {
         Some(k) => {
             ans.note(&format_compact!(
                 "importing auth scheme from the admin domain: {}",
@@ -471,14 +467,12 @@ pub async fn run_resolver(
             ));
             k
         }
-        // `admin_domain_auth_kind` only reports a scheme a resolver can
-        // expose, so a suggestion is always one of these three.
         None => ans
             .choice(
                 Field::Auth,
                 input.auth.map(|k| k.as_str().to_string()),
                 &["anonymous", "krb5", "tls"],
-                Some(suggested.map_or("tls", |k| k.as_str())),
+                Some("tls"),
             )
             .await?
             .parse()?,
@@ -1026,6 +1020,7 @@ async fn resolver_tls_auth(
             ans,
             probe,
             NodeKind::Resolver,
+            None,
             Some(name.as_str()),
             input.key_protection,
         )
@@ -1074,6 +1069,7 @@ async fn resolver_tls_generate(
             ans,
             probe,
             NodeKind::Resolver,
+            None,
             Some(name),
             input.key_protection,
         )
@@ -1240,35 +1236,29 @@ async fn resolver_tls_generate(
     })
 }
 
-/// The auth scheme a discovered admin domain's resolvers use (the first resolver's).
-/// `None` when the admin domain reported no resolvers; the caller falls back to
-/// prompting.
-/// How the data-plane auth question is settled against an admin domain this
-/// install is joining.
-struct AuthFromAdminDomain {
-    /// Settled without asking — the answer *is* the admin domain's.
-    imported: Option<AuthKind>,
-    /// Still asked, but this is what the question offers.
-    suggested: Option<AuthKind>,
-}
-
-/// A plain peer of an existing resolver cluster runs that cluster's scheme by
-/// definition, so it imports it and is never asked.
-///
-/// A delegated child is its own cluster and may legitimately differ — a `/eu`
-/// subtree can run krb5 under a TLS parent — so only the admin-domain/CA
-/// decision comes from the parent, never its auth. It is asked. But running
-/// what the parent runs is the ordinary case, so that is what the question
-/// defaults to; answering it is one keystroke and changing it is still there.
-fn auth_from_admin_domain(
+/// Both peers and delegated children must match the joined/parent cluster's
+/// data-plane auth scheme so clients with a single `DesiredAuth` can traverse
+/// the hierarchy without failing referrals.
+fn resolve_cluster_auth(
     delegated_child: bool,
-    admin_domain: Option<AuthKind>,
-) -> AuthFromAdminDomain {
-    if delegated_child {
-        AuthFromAdminDomain { imported: None, suggested: admin_domain }
-    } else {
-        AuthFromAdminDomain { imported: admin_domain, suggested: None }
+    explicit: Option<AuthKind>,
+    cluster_auth: Option<AuthKind>,
+) -> Result<Option<AuthKind>> {
+    let Some(domain_auth) = cluster_auth else {
+        return Ok(None);
+    };
+    if let Some(explicit) = explicit
+        && explicit != domain_auth
+    {
+        let whose = if delegated_child { "parent cluster's" } else { "cluster's" };
+        bail!(
+            "--auth {} does not match the {whose} auth scheme ({}); configure \
+             mixed-auth referrals manually if intended",
+            explicit.as_str(),
+            domain_auth.as_str(),
+        );
     }
+    Ok(Some(domain_auth))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1976,17 +1966,32 @@ mod tests {
     }
 
     #[test]
-    fn a_delegated_child_is_asked_and_offered_what_its_parent_runs() {
-        let child = auth_from_admin_domain(true, Some(AuthKind::Krb5));
-        assert_eq!(child.imported, None, "a child chooses for itself");
-        assert_eq!(child.suggested, Some(AuthKind::Krb5));
+    fn joining_peer_and_delegated_child_require_compatible_auth() {
+        assert_eq!(
+            resolve_cluster_auth(true, None, Some(AuthKind::Tls)).unwrap(),
+            Some(AuthKind::Tls),
+        );
+        assert_eq!(
+            resolve_cluster_auth(true, Some(AuthKind::Tls), Some(AuthKind::Tls)).unwrap(),
+            Some(AuthKind::Tls),
+        );
+        let err = resolve_cluster_auth(true, Some(AuthKind::Krb5), Some(AuthKind::Tls))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("parent cluster's auth scheme"), "{err:#}");
 
-        let peer = auth_from_admin_domain(false, Some(AuthKind::Krb5));
-        assert_eq!(peer.imported, Some(AuthKind::Krb5));
-        assert_eq!(peer.suggested, None, "nothing to suggest, it was not asked");
+        assert_eq!(
+            resolve_cluster_auth(false, None, Some(AuthKind::Krb5)).unwrap(),
+            Some(AuthKind::Krb5),
+        );
+        let err = resolve_cluster_auth(false, Some(AuthKind::Tls), Some(AuthKind::Krb5))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cluster's auth scheme"), "{err:#}");
 
-        let founding = auth_from_admin_domain(false, None);
-        assert_eq!((founding.imported, founding.suggested), (None, None));
+        assert_eq!(resolve_cluster_auth(false, None, None).unwrap(), None);
+        assert_eq!(
+            resolve_cluster_auth(false, Some(AuthKind::Krb5), None).unwrap(),
+            None
+        );
     }
 
     #[test]

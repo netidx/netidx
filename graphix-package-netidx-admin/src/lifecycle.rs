@@ -109,6 +109,7 @@ fn publisher_input(common: InstallCommon) -> PublisherInput {
         admin_server: None,
         spn: None,
         socket: None,
+        tls_name: None,
         tls_server_name: None,
         default_auth: None,
         base: "/".to_string(),
@@ -201,6 +202,7 @@ impl LocalOp for JoinOp {
             Box::pin(async move {
                 let input = WorkstationJoinInput {
                     mode: install_mode(dry_run).await?,
+                    tls_name: None,
                     key_protection: None,
                     admin_server: None,
                 };
