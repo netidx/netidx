@@ -31,6 +31,28 @@ use std::{
 #[cfg(unix)]
 pub mod ca;
 
+pub(super) fn canonical_subtree_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let path = netidx::path::Path::from_str(trimmed);
+    if !netidx::path::Path::is_absolute(&path) {
+        bail!("subtree path must be absolute (start with '/'), got {trimmed:?}");
+    }
+    Ok(path.as_ref().to_string())
+}
+
+pub(super) fn resolve_joined_base(
+    explicit_base: &str,
+    joined_base: Option<&str>,
+) -> Result<String> {
+    let base = canonical_subtree_path(explicit_base)?;
+    if base == "/"
+        && let Some(joined) = joined_base
+    {
+        return canonical_subtree_path(joined);
+    }
+    Ok(base)
+}
+
 /// The roles this platform can install. The CA needs the unix-only
 /// facilities (openssl, the control socket, the daemon), so a Windows host
 /// is offered the other three.
@@ -924,5 +946,14 @@ mod tests {
         assert!(message.contains("core install completed"));
         assert!(message.contains("simulated admin domain failure"));
         assert_eq!(InstallRecord::load(&record_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn resolve_joined_base_inherits_satellite_base_when_default() {
+        assert_eq!(resolve_joined_base("/", Some("/eu")).unwrap(), "/eu");
+        assert_eq!(resolve_joined_base("/", Some("/eu/west/")).unwrap(), "/eu/west");
+        assert_eq!(resolve_joined_base("/eu/custom", Some("/eu")).unwrap(), "/eu/custom");
+        assert_eq!(resolve_joined_base("/", None).unwrap(), "/");
+        assert!(resolve_joined_base("eu", Some("/eu")).is_err());
     }
 }

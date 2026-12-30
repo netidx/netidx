@@ -42,6 +42,25 @@ async fn record_peer(
     }
 }
 
+pub(super) async fn forget_peer(
+    cfg: &mut crate::admin_server_config::AdminServerConfig,
+    cfg_path: Option<&Path>,
+    config_lock: &ConfigDirLock,
+    peer: SocketAddr,
+) {
+    let before = cfg.peers.len();
+    cfg.peers.retain(|p| *p != peer);
+    if cfg.peers.len() == before {
+        return;
+    }
+    if let Some(path) = cfg_path
+        && let Err(e) =
+            crate::admin_server_config::save_async(config_lock, path, cfg).await
+    {
+        warn!("admin-server: failed to persist removal of peer {peer}: {e:#}");
+    }
+}
+
 pub(super) async fn finish_enrollment(
     state: &mut MutableState,
     cfg_path: Option<&Path>,
@@ -252,15 +271,7 @@ async fn grant_enrollment(
         }
     }
     if let Some(old_addr) = replaced_addr {
-        cfg.peers.retain(|peer| *peer != old_addr);
-        if let Some(path) = cfg_path
-            && let Err(e) =
-                crate::admin_server_config::save_async(config_lock, path, cfg).await
-        {
-            warn!(
-                "admin-server: failed to persist removal of the replaced peer hint: {e:#}"
-            );
-        }
+        forget_peer(cfg, cfg_path, config_lock, old_addr).await;
     }
     Ok(warning)
 }

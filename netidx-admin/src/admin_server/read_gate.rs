@@ -22,6 +22,10 @@ use crate::{
 use anyhow::Context;
 use log::{info, warn};
 use netidx::resolver_server::config::ReadGate;
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 /// CA-side: authenticate, authorize by the target's resolver cluster base, and
@@ -164,12 +168,16 @@ pub(super) async fn handle_apply_set_read_gate(
     );
     let resp = apply_local(state, req.gate).await;
     if let ApplySetReadGateResponse::Ok(()) = resp {
+        let cfg = state.read(move |s| s.cfg.clone()).await;
+        let status = super::topology::running_resolver_status(&cfg, false).await;
+        if let Some(netidx_activation::control::UnitState::Running { pid: Some(pid) }) =
+            status.as_ref().map(|st| &st.state)
+            && let Err(e) = kill(Pid::from_raw(*pid as i32), Signal::SIGHUP)
+        {
+            warn!("admin-server: sending SIGHUP to resolver pid {pid} failed: {e}");
+        }
         if req.gate == ReadGate::No {
-            let cfg = state.read(move |s| s.cfg.clone()).await;
-            let started = super::topology::running_resolver_status(&cfg)
-                .await
-                .and_then(|st| st.started_unix);
-            state.set_cleared_startup_gate_for(started);
+            state.set_cleared_startup_gate_for(status.and_then(|st| st.started_unix));
         } else {
             state.set_cleared_startup_gate_for(None);
         }

@@ -135,39 +135,6 @@ async fn confine_local_perms(
     }
 }
 
-/// This host's own cluster's perms as the CA records them, when this host
-/// holds the CA and has recorded them.
-///
-/// `None` on a satellite — it holds no model, and its cached map is a remote
-/// hint the local socket deliberately does not trust — and `None` at a CA that
-/// has never recorded perms for this cluster, where the local file is still
-/// the only answer there is.
-async fn own_cluster_model_perms(
-    state: &Arc<Server>,
-) -> Option<(u64, crate::perms::PMap)> {
-    if !state.has_ca().await {
-        return None;
-    }
-    let cluster = state
-        .read(move |state| {
-            state
-                .map
-                .admin_servers
-                .iter()
-                .find(|server| server.id == state.cfg.server_id)?
-                .cluster
-        })
-        .await?;
-    state
-        .read_async(async move |state| match state.ca.as_ref() {
-            Some(ca) => ca.store.perms_model().await.ok(),
-            None => None,
-        })
-        .await?
-        .get(cluster)
-        .map(|p| (p.version, p.perms.clone()))
-}
-
 /// Admin → CA permissions read. Authentication and policy are checked
 /// once at the CA, then registered resolver cluster members are tried in stable
 /// server-ID order using the CA certificate and exact target pinning.
@@ -178,7 +145,8 @@ pub(super) async fn handle_read_perms(
     local: bool,
 ) -> ReadPermsResponse {
     let err = |reason: String| ReadPermsResponse::Err { reason };
-    if !local && !state.has_ca().await {
+    let has_ca = state.has_ca().await;
+    if !local && !has_ca {
         return err("a remote perms read must be sent to the CA".to_string());
     }
     let authd =
@@ -188,36 +156,20 @@ pub(super) async fn handle_read_perms(
             Ok(authd) => authd,
             Err(reason) => return err(reason),
         };
-    if local && let Err(e) = confine_local_perms(state, &req.target_path, "read").await {
+    if local
+        && !has_ca
+        && let Err(e) = confine_local_perms(state, &req.target_path, "read").await
+    {
         return err(format!("{e:#}"));
     }
     if let Err(reason) = authorize_perms_scope(&authd, &req.target_path, "read") {
         return err(reason);
     }
-    // The protected local socket is deliberately useful on every resolver,
-    // including satellites that do not have the CA role. It may read only the
-    // host's own resolver cluster and never consults or trusts remote map hints.
-    //
-    // On the host that *holds* the CA, though, the model is not a hint — it is
-    // the authority, and it is on this disk. Answering from the local perms
-    // file there hands back a document up to a poll interval stale, and since
-    // every `perms set` / `perms remove` is a read-modify-write, two edits
-    // inside that window silently drop the first. That is the same failure the
-    // remote path below documents and avoids; the local path must not have its
-    // own answer to it.
-    if local {
+    // A satellite holds no authoritative model and does not trust its cached
+    // map over the local socket, so it answers only for its own resolver file.
+    if local && !has_ca {
         let (server, addr) =
             state.read(move |state| (state.cfg.server_id, state.cfg.listen)).await;
-        if let Some((version, perms)) = own_cluster_model_perms(state).await {
-            return ReadPermsResponse::Ok(ReadPermsOk {
-                server,
-                addr,
-                perms,
-                version: Some(version),
-            });
-        }
-        // No model, so no version: an edit built on this is based on the CA
-        // holding nothing, and stays valid only while that is true.
         let read = handle_get_perms(state).await;
         return match read {
             GetPermsResponse::Ok(perms) => {
@@ -238,11 +190,6 @@ pub(super) async fn handle_read_perms(
             }
         }
     };
-    // The model, once the CA has one. Reading a member instead is how a
-    // missed edit became the basis of the next one: the read walks members and
-    // takes the first that answers, so a member that was down for an edit and
-    // is up now hands back its stale document, and whatever is built on it
-    // gets propagated over everyone else's correct one.
     if let Some(recorded) = state
         .read_async(async move |state| match state.ca.as_ref() {
             Some(ca) => ca.store.perms_model().await.ok(),
@@ -259,6 +206,17 @@ pub(super) async fn handle_read_perms(
             perms: recorded.perms,
             version: Some(recorded.version),
         });
+    }
+    if local && own_base(state).await.as_deref() == Some(req.target_path.as_str()) {
+        let (server, addr) =
+            state.read(move |state| (state.cfg.server_id, state.cfg.listen)).await;
+        let read = handle_get_perms(state).await;
+        return match read {
+            GetPermsResponse::Ok(perms) => {
+                ReadPermsResponse::Ok(ReadPermsOk { server, addr, perms, version: None })
+            }
+            GetPermsResponse::Err { reason } => err(reason),
+        };
     }
     audit(
         &state.ca_dir().await.expect("CA role held"),
@@ -487,9 +445,6 @@ pub(super) async fn handle_edit_perms(
             Ok(authd) => authd,
             Err(reason) => return err(reason),
         };
-    if local && let Err(e) = confine_local_perms(state, &req.target_path, "edit").await {
-        return err(format!("{e:#}"));
-    }
     if let Err(reason) = authorize_perms_scope(&authd, &req.target_path, "edit") {
         return err(reason);
     }

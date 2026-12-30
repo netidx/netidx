@@ -432,3 +432,33 @@ async fn a_krb5_member_is_granted_by_its_principal() {
         "that was the only member, so the cluster and its document both go"
     );
 }
+
+#[tokio::test]
+async fn forget_peer_removes_and_persists_removed_peer_addr() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("admin-server.json");
+    let lock = crate::config_lock::ConfigDirLock::acquire(dir.path()).unwrap();
+    let keep: SocketAddr = "10.0.0.12:4565".parse().unwrap();
+    let drop_peer: SocketAddr = "10.0.0.71:4565".parse().unwrap();
+    let mut cfg = crate::admin_server_config::AdminServerConfig {
+        domain: "example.com".into(),
+        server_id: admin_proto::AdminServerId::new(),
+        home_ca_fingerprint: String::new(),
+        listen: "10.0.0.11:4565".parse().unwrap(),
+        serving_cert: dir.path().join("cert.pem"),
+        serving_key: dir.path().join("key.pem"),
+        trusted: dir.path().join("trusted.pem"),
+        roles: crate::admin_server_config::Roles::default(),
+        ca_addr: Some("10.0.0.11:4565".parse().unwrap()),
+        peers: vec![keep, drop_peer],
+        mdns: false,
+        activation_units_dir: None,
+    };
+    crate::admin_server_config::save_async(&lock, &cfg_path, &cfg).await.unwrap();
+    forget_peer(&mut cfg, Some(&cfg_path), &lock, drop_peer).await;
+    assert_eq!(cfg.peers, vec![keep]);
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    let reloaded: crate::admin_server_config::AdminServerConfig =
+        serde_json::from_str(&raw).unwrap();
+    assert_eq!(reloaded.peers, vec![keep]);
+}

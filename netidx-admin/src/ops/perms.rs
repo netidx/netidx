@@ -203,13 +203,17 @@ pub async fn remove_entry(
     edit_one(target, at, |pmap| Ok(crate::perms::remove_entry(pmap, path, entity))).await
 }
 
+fn active_cluster_bases(map: &netidx_admin_proto::AdminDomainMap) -> Vec<String> {
+    let bases: BTreeSet<String> = map
+        .resolver_clusters
+        .iter()
+        .filter(|c| c.state == netidx_admin_proto::ResolverClusterState::Active)
+        .map(|c| c.base.clone())
+        .collect();
+    bases.into_iter().collect()
+}
+
 /// The exact `--at` targets a perms read or edit can route to.
-///
-/// A remote admin may reach every active resolver cluster in the admin domain.
-/// A local one is confined by its own daemon to this host's resolver cluster,
-/// so that base is the only answer — and if this host's resolver config cannot
-/// be read there is no answer at all. Guessing `/` there would tell the
-/// operator they were editing the root of the namespace.
 pub async fn list_resolver_clusters(target: &AdminTarget) -> Result<Vec<String>> {
     match target {
         AdminTarget::Remote { session } => {
@@ -220,16 +224,18 @@ pub async fn list_resolver_clusters(target: &AdminTarget) -> Result<Vec<String>>
             )
             .await
             .context("fetching the admin domain map")?;
-            let bases: BTreeSet<String> = map
-                .resolver_clusters
-                .iter()
-                .filter(|c| c.state == netidx_admin_proto::ResolverClusterState::Active)
-                .map(|c| c.base.clone())
-                .collect();
-            Ok(bases.into_iter().collect())
+            Ok(active_cluster_bases(&map))
         }
         #[cfg(unix)]
-        AdminTarget::Local { .. } => {
+        AdminTarget::Local { cfg_path } => {
+            if crate::admin_server_config::load(cfg_path)
+                .is_ok_and(|cfg| cfg.roles.ca.is_some())
+            {
+                let map = local::get_map(cfg_path)
+                    .await
+                    .context("fetching the admin domain map from the local CA")?;
+                return Ok(active_cluster_bases(&map));
+            }
             let cfg = crate::resolver::ResolverConfig::load_default().context(
                 "reading this host's resolver config to find the resolver cluster a \
                  local perms edit is confined to",

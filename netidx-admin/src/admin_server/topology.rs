@@ -412,18 +412,27 @@ fn unit_config_arg(args: &[String]) -> Option<&str> {
     None
 }
 
-fn resolver_delay_reads_unit_name(
+fn resolver_unit_name(
     defs: &std::collections::BTreeMap<String, netidx_activation::file::Unit>,
     resolver_config: &Path,
+    require_delay_reads: bool,
 ) -> Option<String> {
     defs.iter().find_map(|(name, unit)| {
         let args = &unit.process.args;
         let is_resolver = args.iter().any(|a| a == "resolver-server");
-        let delays = args.iter().any(|a| a == "--delay-reads");
+        let delays = !require_delay_reads || args.iter().any(|a| a == "--delay-reads");
         let matches_cfg = unit_config_arg(args)
             .is_some_and(|cfg| paths_match(Path::new(cfg), resolver_config));
         (is_resolver && delays && matches_cfg).then(|| name.clone())
     })
+}
+
+#[cfg(test)]
+fn resolver_delay_reads_unit_name(
+    defs: &std::collections::BTreeMap<String, netidx_activation::file::Unit>,
+    resolver_config: &Path,
+) -> Option<String> {
+    resolver_unit_name(defs, resolver_config, true)
 }
 
 fn startup_read_gate_from_status(
@@ -452,6 +461,7 @@ fn startup_read_gate_from_status(
 
 pub(super) async fn running_resolver_status(
     cfg: &AdminServerConfig,
+    require_delay_reads: bool,
 ) -> Option<netidx_activation::control::UnitStatus> {
     let role = cfg.roles.resolver.as_ref()?;
     let units_dir = cfg
@@ -461,7 +471,7 @@ pub(super) async fn running_resolver_status(
     let defs = crate::activation::ActivationDir::open(Some(&units_dir))
         .and_then(|ad| ad.list())
         .ok()?;
-    let unit_name = resolver_delay_reads_unit_name(&defs, &role.config)?;
+    let unit_name = resolver_unit_name(&defs, &role.config, require_delay_reads)?;
     let req = netidx_activation::control::ControlRequest {
         op: netidx_activation::control::ControlOp::Status,
         units: vec![unit_name],
@@ -489,7 +499,7 @@ pub(super) async fn local_resolver_data(
     match crate::resolver::ResolverConfig::load_async(&role.config).await {
         Ok(config) => {
             let mut facts = config.cluster_facts();
-            if let Some(status) = running_resolver_status(cfg).await {
+            if let Some(status) = running_resolver_status(cfg, true).await {
                 let startup = startup_read_gate_from_status(
                     &status,
                     config.max_writer_ttl(),
@@ -1100,10 +1110,12 @@ async fn remove_server_prepare(
     operation_id: admin_proto::OperationId,
 ) -> std::result::Result<RemoveServerPrepare, RemoveServerResponse> {
     let req = req.clone();
+    let cfg_path = state.cfg_path.clone();
     state
         .write_async(async move |state| {
             remove_server_prepare_inner(
                 state,
+                cfg_path.as_deref(),
                 &req,
                 authentication,
                 prepared_server_unlock,
@@ -1116,13 +1128,14 @@ async fn remove_server_prepare(
 
 async fn remove_server_prepare_inner(
     state: &mut MutableState,
+    cfg_path: Option<&Path>,
     req: &RemoveServerRequest,
     authentication: &PreparedAdminAuthentication,
     prepared_server_unlock: &PreparedServerUnlock,
     operation_id: admin_proto::OperationId,
 ) -> std::result::Result<RemoveServerPrepare, RemoveServerResponse> {
     let err = |reason: String| RemoveServerResponse::Err { reason };
-    let MutableState { map, ca, .. } = state;
+    let MutableState { cfg, map, ca, .. } = state;
     let ca = match ca.as_mut() {
         Some(ca) => ca,
         None => return Err(err("this host does not hold the CA".to_string())),
@@ -1192,6 +1205,11 @@ async fn remove_server_prepare_inner(
             .collect();
         affected_clusters.sort();
         affected_clusters.dedup();
+        let removed_addr = map
+            .admin_servers
+            .iter()
+            .find(|server| server.id == req.server)
+            .map(|server| server.addr);
         let mut next = map.clone();
         let removed = match admin_domain::remove(&mut next, req.server) {
             Ok(removed) => removed,
@@ -1252,6 +1270,11 @@ async fn remove_server_prepare_inner(
                 return Err(err(format!("persisting the admin domain map: {e:#}")));
             }
             *map = next;
+            if let Some(addr) = removed_addr
+                && !map.admin_servers.iter().any(|server| server.addr == addr)
+            {
+                super::enrollment::forget_peer(cfg, cfg_path, &config_lock, addr).await;
+            }
             audit(
                 &ca_dir,
                 &authd.admin,

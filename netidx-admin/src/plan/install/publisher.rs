@@ -8,7 +8,7 @@
 use super::{
     InstallCommon, PostApply, admin_domain_provenance, finish_with, install_agent_unit,
     prompt_resolver_port, prompt_resolver_tls_name, publisher_bind_shape,
-    resolve_units_dir, suggest_client_san,
+    resolve_joined_base, resolve_units_dir, suggest_client_san,
 };
 use crate::{
     admin_proto::NodeKind,
@@ -144,6 +144,10 @@ pub async fn run_publisher(
     } else {
         AdminServers::NotProbed
     };
+    let base = resolve_joined_base(
+        &base,
+        probe.have().and_then(|net| net.info.resolver_base.as_deref()),
+    )?;
     let resolved_addrs: Vec<(SocketAddr, ReferralAuth)> = match &probe {
         AdminServers::Have(net) => {
             let have_identity = !tls_identities.is_empty();

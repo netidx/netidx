@@ -9,8 +9,9 @@
 //! strict CLI, the TUI, and Atlas drive the identical flow.
 
 use super::{
-    DEFAULT_RESOLVER_NAME, InstallCommon, admin_domain_provenance, detect_resolver_shape,
-    finish_with, prompt_ip_or_addr, prompt_resolver_own_tls_name, resolve_netidx_binary,
+    DEFAULT_RESOLVER_NAME, InstallCommon, admin_domain_provenance,
+    canonical_subtree_path, detect_resolver_shape, finish_with, prompt_ip_or_addr,
+    prompt_resolver_own_tls_name, resolve_joined_base, resolve_netidx_binary,
     resolve_units_dir, warn_incomplete_resolver_address,
 };
 
@@ -180,13 +181,14 @@ pub async fn run_resolver(
     } else {
         AdminServers::NotProbed
     };
-    input.base = canonical_subtree_path(&input.base)?;
-    if input.parent_admin_server.is_none()
-        && input.base == "/"
-        && let Some(base) = probe.have().and_then(|net| net.info.resolver_base.as_ref())
-    {
-        input.base = canonical_subtree_path(base)?;
-    }
+    input.base = if input.parent_admin_server.is_none() {
+        resolve_joined_base(
+            &input.base,
+            probe.have().and_then(|net| net.info.resolver_base.as_deref()),
+        )?
+    } else {
+        canonical_subtree_path(&input.base)?
+    };
     let mut ca_map: Option<AdminDomainMap> = None;
     if let Some(raw) = input.delegate_subtree.clone()
         && let Some(net) = probe.have()
@@ -1273,16 +1275,6 @@ fn auth_from_admin_domain(
 enum SubtreePlacement {
     JoinPeer { base: String },
     DelegateNew { base: String, parent_admin_server: SocketAddr },
-}
-
-fn canonical_subtree_path(raw: &str) -> Result<String> {
-    use netidx::path::Path as NPath;
-    let trimmed = raw.trim();
-    let path = NPath::from_str(trimmed);
-    if !NPath::is_absolute(&path) {
-        bail!("resolver subtree path must be absolute (start with '/'), got {trimmed:?}");
-    }
-    Ok(path.as_ref().to_string())
 }
 
 fn default_parent_addr(net: &DiscoveredAdminDomain) -> Option<SocketAddr> {
