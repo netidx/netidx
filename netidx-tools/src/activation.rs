@@ -2,11 +2,9 @@ use anyhow::{Context, Result};
 use clap::Args;
 #[cfg(unix)]
 use daemonize::Daemonize;
-use netidx::{
-    config::Config,
-    publisher::{BindCfg, DesiredAuth},
-};
+use netidx::publisher::BindCfg;
 use netidx_activation::runtime::{Server, ServerParams};
+use netidx_tools_core::ClientParams;
 use std::path::PathBuf;
 
 #[derive(Args, Debug)]
@@ -29,8 +27,10 @@ pub(crate) struct Params {
 }
 
 #[tokio::main]
-async fn tokio_run(cfg: Config, auth: DesiredAuth, params: ServerParams) -> Result<()> {
-    let server = Server::new(cfg, auth, params).await.context("activation startup")?;
+async fn tokio_run(common: ClientParams, params: ServerParams) -> Result<()> {
+    let server = Server::new(Box::new(move || common.try_load()), params)
+        .await
+        .context("activation startup")?;
     server.run().await.context("activation")
 }
 
@@ -39,13 +39,9 @@ async fn tokio_run(cfg: Config, auth: DesiredAuth, params: ServerParams) -> Resu
 /// (`netidx-activation.exe`). The caller initializes logging first — to a
 /// console (unix / `--foreground`) or to a file (the windowless Windows
 /// binary, which has no console).
-pub(crate) fn run_supervisor(
-    cfg: Config,
-    auth: DesiredAuth,
-    params: Params,
-) -> Result<()> {
+pub(crate) fn run_supervisor(common: ClientParams, params: Params) -> Result<()> {
     let server_params = ServerParams { bind: params.bind, units_dir: params.units };
-    tokio_run(cfg, auth, server_params)
+    tokio_run(common, server_params)
 }
 
 /// The `netidx activation` subcommand.
@@ -58,7 +54,7 @@ pub(crate) fn run_supervisor(
 ///   Terminal). The per-user logon Scheduled Task points at that binary
 ///   directly; this delegation keeps `netidx activation` a uniform entry
 ///   point across platforms.
-pub(crate) fn run(cfg: Config, auth: DesiredAuth, params: Params) -> Result<()> {
+pub(crate) fn run(common: ClientParams, params: Params) -> Result<()> {
     env_logger::init();
     #[cfg(unix)]
     {
@@ -69,16 +65,14 @@ pub(crate) fn run(cfg: Config, auth: DesiredAuth, params: Params) -> Result<()> 
             }
             d.start().context("failed to daemonize")?
         }
-        run_supervisor(cfg, auth, params)
+        run_supervisor(common, params)
     }
     #[cfg(windows)]
     {
         if params.foreground {
-            run_supervisor(cfg, auth, params)
+            run_supervisor(common, params)
         } else {
-            // The background binary re-derives cfg/auth from the forwarded
-            // args, so the copies we loaded here are unused.
-            let _ = (cfg, auth);
+            let _ = common;
             spawn_background_supervisor()
         }
     }

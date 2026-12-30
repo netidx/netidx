@@ -1,3 +1,4 @@
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use netidx::{config::Config, resolver_client::DesiredAuth};
 
@@ -21,11 +22,11 @@ pub struct ClientParams {
 }
 
 impl ClientParams {
-    pub fn load(&self) -> (Config, DesiredAuth) {
+    pub fn try_load(&self) -> Result<(Config, DesiredAuth)> {
         let cfg = match &self.config {
             None => Config::load_default_or_local_only()
-                .expect("failed to load default netidx config"),
-            Some(path) => Config::load(path).expect("failed to load netidx config"),
+                .context("failed to load default netidx config")?,
+            Some(path) => Config::load(path).context("failed to load netidx config")?,
         };
         let auth = match self.auth.clone().unwrap_or_else(|| cfg.default_auth()) {
             auth @ (DesiredAuth::Anonymous | DesiredAuth::Local) => auth,
@@ -40,7 +41,7 @@ impl ClientParams {
             DesiredAuth::Krb5 { .. } => (),
             DesiredAuth::Anonymous | DesiredAuth::Local | DesiredAuth::Tls { .. } => {
                 if self.upn.is_some() || self.spn.is_some() {
-                    panic!("upn/spn may only be specified for krb5 auth")
+                    bail!("upn/spn may only be specified for krb5 auth")
                 }
             }
         }
@@ -48,10 +49,14 @@ impl ClientParams {
             DesiredAuth::Tls { .. } => (),
             DesiredAuth::Anonymous | DesiredAuth::Local | DesiredAuth::Krb5 { .. } => {
                 if self.identity.is_some() {
-                    panic!("identity may only be specified for tls auth")
+                    bail!("identity may only be specified for tls auth")
                 }
             }
         }
-        (cfg, auth)
+        Ok((cfg, auth))
+    }
+
+    pub fn load(&self) -> (Config, DesiredAuth) {
+        self.try_load().unwrap_or_else(|e| panic!("{e:#}"))
     }
 }

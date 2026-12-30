@@ -168,10 +168,7 @@ fn main() -> Result<()> {
     match Opt::parse() {
         Opt::ResolverServer(p) => resolver_server::run(p),
         #[cfg(any(unix, windows))]
-        Opt::Activation { common, params } => {
-            let (cfg, auth) = common.load();
-            activation::run(cfg, auth, params)
-        }
+        Opt::Activation { common, params } => activation::run(common, params),
         #[cfg(unix)]
         Opt::IdMap { cmd } => match cmd {
             IdMapCmd::Serve(p) => id_map::run(p),

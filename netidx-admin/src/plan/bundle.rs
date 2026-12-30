@@ -694,7 +694,7 @@ pub async fn start_restored_units(root: &Path) -> Result<()> {
     }
     let statuses = match control(
         &units_dir,
-        &ControlRequest { op: ControlOp::Status, units: Vec::new() },
+        &ControlRequest { op: ControlOp::Reload, units: Vec::new() },
     )
     .await?
     {

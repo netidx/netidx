@@ -169,7 +169,7 @@ fn now_unix() -> u64 {
 
 enum ToProcess {
     Shutdown,
-    Reconfigure(Unit),
+    Reconfigure(Unit, Option<Publisher>),
     /// A control-socket op; the resulting [`UnitStatus`] is sent back on
     /// `reply` so the caller can report what happened.
     Control {
@@ -218,7 +218,7 @@ struct Process {
 
 impl Process {
     async fn run(
-        publisher: Publisher,
+        mut publisher: Option<Publisher>,
         name: String,
         mut unit: Unit,
         mut rx: mpsc::UnboundedReceiver<ToProcess>,
@@ -226,20 +226,30 @@ impl Process {
     ) -> Result<()> {
         let mut proc: ProcStatus = ProcStatus::NotStarted;
         let mut default: Option<SelectAll<DefaultHandle>> =
-            publish(&publisher, &unit.trigger)?;
+            publish(&publisher, &name, &unit.trigger)?;
         fn publish(
-            publisher: &Publisher,
+            publisher: &Option<Publisher>,
+            name: &str,
             trigger: &Trigger,
         ) -> Result<Option<SelectAll<DefaultHandle>>> {
             match trigger {
                 Trigger::OnStart => Ok(None),
-                Trigger::OnAccess(paths) => {
-                    let handles = paths
-                        .iter()
-                        .map(|path| publisher.publish_default(path.clone()))
-                        .collect::<Result<SelectAll<_>>>()?;
-                    Ok(Some(handles))
-                }
+                Trigger::OnAccess(paths) => match publisher {
+                    Some(publisher) => {
+                        let handles = paths
+                            .iter()
+                            .map(|path| publisher.publish_default(path.clone()))
+                            .collect::<Result<SelectAll<_>>>()?;
+                        Ok(Some(handles))
+                    }
+                    None => {
+                        warn!(
+                            "unit {name}: OnAccess trigger unavailable until client \
+                             config is ready"
+                        );
+                        Ok(None)
+                    }
+                },
             }
         }
         async fn wait_proc(proc: &mut ProcStatus) -> Result<ExitStatus> {
@@ -326,14 +336,15 @@ impl Process {
         loop {
             select_biased! {
                 m = rx.recv().fuse() => match m {
-                    Some(ToProcess::Reconfigure(new_unit)) => {
+                    Some(ToProcess::Reconfigure(new_unit, new_publisher)) => {
                         unit = new_unit;
+                        publisher = new_publisher;
                         match proc {
                             // A manually-stopped unit stays stopped across a
                             // reconfigure; a running one keeps running.
                             ProcStatus::Running { .. } | ProcStatus::Stopped => (),
                             ProcStatus::NotStarted | ProcStatus::Died(_) => {
-                                default = publish(&publisher, &unit.trigger)?;
+                                default = publish(&publisher, &name, &unit.trigger)?;
                                 maybe_restart(&mut proc, &mut default, &unit, &job).await
                             }
                         }
@@ -381,7 +392,7 @@ impl Process {
                     Ok(e) => {
                         warn!("process for unit {} shutdown with {:?}", name, e);
                         proc = ProcStatus::Died(Instant::now());
-                        default = publish(&publisher, &unit.trigger)?;
+                        default = publish(&publisher, &name, &unit.trigger)?;
                         maybe_restart(&mut proc, &mut default, &unit, &job).await
                     }
                 },
@@ -398,7 +409,12 @@ impl Process {
         }
     }
 
-    fn new(publisher: Publisher, name: String, unit: Unit, job: platform::Job) -> Self {
+    fn new(
+        publisher: Option<Publisher>,
+        name: String,
+        unit: Unit,
+        job: platform::Job,
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let join_handle = task::spawn(async move {
             match Self::run(publisher, name.clone(), unit, rx, job).await {
@@ -409,8 +425,8 @@ impl Process {
         Self { join_handle, tx }
     }
 
-    fn reconfigure(&self, unit: Unit) {
-        let _ = self.tx.send(ToProcess::Reconfigure(unit));
+    fn reconfigure(&self, unit: Unit, publisher: Option<Publisher>) {
+        let _ = self.tx.send(ToProcess::Reconfigure(unit, publisher));
     }
 
     async fn shutdown(self) {
@@ -419,8 +435,12 @@ impl Process {
     }
 }
 
+fn has_on_access(units: &HashMap<String, Unit>) -> bool {
+    units.values().any(|u| matches!(u.trigger, Trigger::OnAccess(_)))
+}
+
 async fn start_processes(
-    publisher: &Publisher,
+    publisher: &Option<Publisher>,
     units: &HashMap<String, Unit>,
     processes: &mut HashMap<String, Process>,
     job: &platform::Job,
@@ -436,7 +456,7 @@ async fn start_processes(
     .await;
     for (name, unit) in units {
         match processes.get_mut(name) {
-            Some(proc) => proc.reconfigure(unit.clone()),
+            Some(proc) => proc.reconfigure(unit.clone(), publisher.clone()),
             None => {
                 processes.insert(
                     name.clone(),
@@ -567,14 +587,21 @@ pub struct ServerParams {
     pub units_dir: Option<PathBuf>,
 }
 
+/// Loads the netidx client config and desired auth on demand for `OnAccess`
+/// units. `OnStart` units do not require a publisher, so the supervisor does
+/// not invoke this unless at least one `OnAccess` unit is configured.
+pub type ClientLoader = Box<dyn Fn() -> Result<(Config, DesiredAuth)> + Send + Sync>;
+
 /// A running activation supervisor.
 ///
-/// Construct with [`Server::new`]; that brings up the publisher,
-/// loads the unit directory, and spawns a supervisor task for each
-/// unit. Call [`Server::run`] to drive the shutdown / reload loop
-/// until the server is asked to terminate.
+/// Construct with [`Server::new`]; that loads the unit directory, lazily
+/// brings up the publisher when any `OnAccess` unit is present, and spawns a
+/// supervisor task for each unit. Call [`Server::run`] to drive the shutdown /
+/// reload loop until the server is asked to terminate.
 pub struct Server {
-    publisher: Publisher,
+    load_client: ClientLoader,
+    bind: Option<BindCfg>,
+    publisher: Option<Publisher>,
     processes: HashMap<String, Process>,
     units: HashMap<String, Unit>,
     units_dir: Option<PathBuf>,
@@ -582,22 +609,57 @@ pub struct Server {
 }
 
 impl Server {
-    /// Build the publisher, load units, and spawn supervisor tasks.
-    pub async fn new(
-        cfg: Config,
-        auth: DesiredAuth,
-        params: ServerParams,
-    ) -> Result<Self> {
-        let publisher = PublisherBuilder::new(cfg)
+    async fn ensure_publisher(&mut self) {
+        if self.publisher.is_some() || !has_on_access(&self.units) {
+            return;
+        }
+        let (cfg, auth) = match (self.load_client)() {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                error!(
+                    "activation: cannot load client config for OnAccess units \
+                     (OnStart units continue running): {e:#}"
+                );
+                return;
+            }
+        };
+        match PublisherBuilder::new(cfg)
             .desired_auth(auth)
-            .bind_cfg(params.bind)
+            .bind_cfg(self.bind)
             .build()
-            .await?;
+            .await
+        {
+            Ok(publisher) => self.publisher = Some(publisher),
+            Err(e) => error!(
+                "activation: cannot start publisher for OnAccess units \
+                 (OnStart units continue running): {e:#}"
+            ),
+        }
+    }
+
+    /// Load units, bring up the publisher if any unit needs `OnAccess`, and
+    /// spawn supervisor tasks.
+    pub async fn new(load_client: ClientLoader, params: ServerParams) -> Result<Self> {
         let job = platform::Job::new()?;
         let units = load_units(params.units_dir.as_ref()).await?;
-        let mut processes: HashMap<String, Process> = HashMap::new();
-        start_processes(&publisher, &units, &mut processes, &job).await;
-        Ok(Self { publisher, processes, units, units_dir: params.units_dir, job })
+        let mut server = Self {
+            load_client,
+            bind: params.bind,
+            publisher: None,
+            processes: HashMap::new(),
+            units,
+            units_dir: params.units_dir,
+            job,
+        };
+        server.ensure_publisher().await;
+        start_processes(
+            &server.publisher,
+            &server.units,
+            &mut server.processes,
+            &server.job,
+        )
+        .await;
+        Ok(server)
     }
 
     /// Reload the unit directory from disk and reconcile. Driven on unix
@@ -607,6 +669,7 @@ impl Server {
             Err(e) => error!("could not reconfigure, could not load units {}", e),
             Ok(u) => {
                 self.units = u;
+                self.ensure_publisher().await;
                 start_processes(
                     &self.publisher,
                     &self.units,
@@ -681,5 +744,132 @@ impl Server {
             platform::remove_control(d);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::file::{ProcessCfgBuilder, UnitBuilder};
+    use netidx_core::path::Path as NetidxPath;
+    use std::{
+        collections::BTreeSet,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    fn write_unit(dir: &std::path::Path, name: &str, trigger: Trigger) {
+        let process = ProcessCfgBuilder::default()
+            .exe("/bin/sleep".to_string())
+            .args(vec!["60".to_string()])
+            .restart(Restart::No)
+            .build()
+            .unwrap();
+        let unit =
+            UnitBuilder::default().trigger(trigger).process(process).build().unwrap();
+        std::fs::write(
+            dir.join(format!("{name}.unit")),
+            serde_json::to_vec_pretty(&unit).unwrap(),
+        )
+        .unwrap();
+    }
+
+    async fn query_status(server: &Server, name: &str) -> UnitStatus {
+        let (tx, rx) = oneshot::channel();
+        server.processes[&format!("{name}.unit")]
+            .tx
+            .send(ToProcess::Control { op: ControlOp::Status, reply: tx })
+            .unwrap();
+        rx.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_start_units_do_not_load_client_config() {
+        let dir = tempfile::tempdir().unwrap();
+        write_unit(dir.path(), "daemon", Trigger::OnStart);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let mut server = Server::new(
+            Box::new(move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                bail!("missing private.key")
+            }),
+            ServerParams { bind: None, units_dir: Some(dir.path().to_path_buf()) },
+        )
+        .await
+        .expect("OnStart-only supervisor must start even if client config is broken");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(server.publisher.is_none());
+
+        // Wait briefly for the OnStart unit task to spawn the process.
+        let mut running = false;
+        for _ in 0..40 {
+            if matches!(
+                query_status(&server, "daemon").await.state,
+                UnitState::Running { .. }
+            ) {
+                running = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(running, "OnStart unit did not start");
+
+        start_processes(
+            &server.publisher,
+            &HashMap::new(),
+            &mut server.processes,
+            &server.job,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn broken_client_config_for_on_access_does_not_block_on_start() {
+        let dir = tempfile::tempdir().unwrap();
+        write_unit(dir.path(), "daemon", Trigger::OnStart);
+        let mut paths = BTreeSet::new();
+        paths.insert(NetidxPath::from("/local/lazy"));
+        write_unit(dir.path(), "lazy", Trigger::OnAccess(paths));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let mut server = Server::new(
+            Box::new(move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                bail!("missing private.key")
+            }),
+            ServerParams { bind: None, units_dir: Some(dir.path().to_path_buf()) },
+        )
+        .await
+        .expect("client load failure for OnAccess must not abort supervisor startup");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(server.publisher.is_none());
+
+        let mut running = false;
+        for _ in 0..40 {
+            if matches!(
+                query_status(&server, "daemon").await.state,
+                UnitState::Running { .. }
+            ) {
+                running = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(running, "OnStart unit did not start when OnAccess client config failed");
+        assert!(matches!(
+            query_status(&server, "lazy").await.state,
+            UnitState::NotStarted
+        ));
+
+        start_processes(
+            &server.publisher,
+            &HashMap::new(),
+            &mut server.processes,
+            &server.job,
+        )
+        .await;
     }
 }

@@ -49,8 +49,7 @@ struct Opt {
 fn main() -> Result<()> {
     let opt = Opt::parse();
     init_logging();
-    let (cfg, auth) = opt.common.load();
-    activation::run_supervisor(cfg, auth, opt.params)
+    activation::run_supervisor(opt.common, opt.params)
 }
 
 /// Windows: this binary has no console (GUI subsystem), so env_logger's default
