@@ -402,11 +402,11 @@ impl Field {
             },
             DelegateSubtree => FieldInfo {
                 flag: "--delegate-subtree",
-                label: "delegated subtree",
-                help: "Leave blank to install this resolver as a member of the \
-                       base resolver cluster, or name a subtree (e.g. /eu) to \
-                       request that it be delegated to this resolver as a \
-                       cluster of its own — the parent's admin must approve.",
+                label: "resolver subtree",
+                help: "The namespace path this resolver will serve (e.g. / or /eu). \
+                       Keep or enter an existing cluster's path to join it as a peer, \
+                       or enter a new subtree path to request a delegation from its \
+                       parent cluster (the parent's admin must approve).",
             },
             AdminServerAddr => FieldInfo {
                 flag: "--server",

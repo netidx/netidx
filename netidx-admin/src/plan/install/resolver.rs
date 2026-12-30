@@ -15,7 +15,10 @@ use super::{
 };
 
 use crate::{
-    admin_proto::{InfoAuth, NodeKind, ResolverAddr, ResolverClusterEdge},
+    admin_proto::{
+        AdminDomainMap, InfoAuth, NodeKind, ResolverAddr, ResolverClusterEdge,
+        ResolverClusterState, Role, ServerState,
+    },
     answer::{Answerer, Field},
     plan::{
         AuthKind,
@@ -42,7 +45,6 @@ use std::{
 use super::{DEFAULT_TLS_DOMAIN, install_agent_unit};
 #[cfg(unix)]
 use crate::{
-    admin_proto::Role,
     admin_server_config::{AdminServerConfig, IdMapRole, ResolverRole, Roles},
     atomic,
     config_lock::ConfigDirLock,
@@ -178,54 +180,169 @@ pub async fn run_resolver(
     } else {
         AdminServers::NotProbed
     };
+    input.base = canonical_subtree_path(&input.base)?;
     if input.parent_admin_server.is_none()
         && input.base == "/"
         && let Some(base) = probe.have().and_then(|net| net.info.resolver_base.as_ref())
     {
-        input.base = base.clone();
+        input.base = canonical_subtree_path(base)?;
     }
-    // Interactive delegation offer: if we joined an EXISTING admin domain that runs a
-    // resolver, offer to become a delegated SUBTREE of it (its own /path,
-    // referred up to the parent) instead of a plain peer member of the root
-    // resolver cluster. Only a resolver can delegate, so the parent is the
-    // reached admin server when it runs one, else the first of the
-    // bootstrap cluster's members; a dedicated CA is never the parent, and
-    // a domain with no resolver has nothing to delegate FROM. The strict
-    // CLI drives this with --parent-admin-server/--delegate-subtree, so it
-    // only fires interactively and when neither is already set. Setting
-    // these three inputs routes the rest of the install down the existing
-    // delegated-child path.
+    let mut ca_map: Option<AdminDomainMap> = None;
+    if let Some(raw) = input.delegate_subtree.clone()
+        && let Some(net) = probe.have()
+    {
+        let fallback_parent =
+            input.parent_admin_server.or_else(|| default_parent_addr(net));
+        match net.info.ca_addr {
+            Some(ca) => {
+                let map = transport::get_map_pinned(
+                    ca,
+                    NodeKind::Resolver,
+                    &net.identity,
+                )
+                .await
+                .context(
+                    "fetching the authoritative map to validate delegation subtree",
+                )?;
+                let placement = resolve_subtree_placement(&map, &raw, fallback_parent)?;
+                ca_map = Some(map);
+                match placement {
+                    SubtreePlacement::JoinPeer { base } => bail!(
+                        "resolver cluster {base} already exists; omit \
+                         --delegate-subtree and pass --base {base} to add a peer member"
+                    ),
+                    SubtreePlacement::DelegateNew { base, parent_admin_server } => {
+                        if input.base != "/" && input.base != base {
+                            bail!(
+                                "--base ({}) conflicts with --delegate-subtree ({base})",
+                                input.base
+                            );
+                        }
+                        input.parent_admin_server = Some(parent_admin_server);
+                        input.delegate_subtree = Some(base.clone());
+                        input.base = base;
+                    }
+                }
+            }
+            None => {
+                let base = canonical_subtree_path(&raw)?;
+                if input.base != "/" && input.base != base {
+                    bail!(
+                        "--base ({}) conflicts with --delegate-subtree ({base})",
+                        input.base
+                    );
+                }
+                input.delegate_subtree = Some(base.clone());
+                input.base = base;
+            }
+        }
+    }
     #[cfg(unix)]
     if ans.interactive()
         && input.parent_admin_server.is_none()
         && input.delegate_subtree.is_none()
         && let Some(net) = probe.have()
-        && let Some(parent_addr) = net
-            .info
-            .reached
-            .first()
-            .filter(|_| net.identity.roles.contains(Role::Resolver))
-            .or(net.info.resolver_admin_servers.first())
-            .copied()
+        && let Some(parent_addr) = default_parent_addr(net)
     {
-        if let Some(subtree) = ans
-            .text(Field::DelegateSubtree, None, None, false)
+        if let Some(raw) = ans
+            .text(Field::DelegateSubtree, None, Some(&input.base), false)
             .await?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            input.parent_admin_server = Some(parent_addr);
-            input.delegate_subtree = Some(subtree.clone());
-            input.base = subtree;
+            let placement = match net.info.ca_addr {
+                Some(ca) => {
+                    let map = transport::get_map_pinned(
+                        ca,
+                        NodeKind::Resolver,
+                        &net.identity,
+                    )
+                    .await
+                    .context(
+                        "fetching the authoritative map to resolve resolver subtree",
+                    )?;
+                    let placement =
+                        resolve_subtree_placement(&map, &raw, Some(parent_addr))?;
+                    ca_map = Some(map);
+                    placement
+                }
+                None => {
+                    let base = canonical_subtree_path(&raw)?;
+                    if base == input.base {
+                        SubtreePlacement::JoinPeer { base }
+                    } else {
+                        bail!(
+                            "cannot delegate {base}: admin domain {:?} reported no CA",
+                            net.identity.domain,
+                        );
+                    }
+                }
+            };
+            match placement {
+                SubtreePlacement::JoinPeer { base } => {
+                    ans.note(&format_compact!(
+                        "joining existing resolver cluster {base} as a peer"
+                    ));
+                    input.base = base;
+                }
+                SubtreePlacement::DelegateNew { base, parent_admin_server } => {
+                    input.parent_admin_server = Some(parent_admin_server);
+                    input.delegate_subtree = Some(base.clone());
+                    input.base = base;
+                }
+            }
         }
     }
+    let delegated_child = input.delegate_subtree.is_some();
+    if delegated_child && input.parent_admin_server.is_none() {
+        bail!("--delegate-subtree requires --parent-admin-server or --admin-server");
+    }
+    let authoritative_peer_topology = if !delegated_child
+        && let Some(net) = probe.have()
+        && match net.info.resolver_base.as_deref() {
+            Some(reached_base) => reached_base != input.base.as_str(),
+            None => input.base != "/",
+        } {
+        let map = match &ca_map {
+            Some(map) => map,
+            None => {
+                let ca = net
+                    .info
+                    .ca_addr
+                    .context("the verified admin domain reported no CA address")?;
+                let fetched = transport::get_map_pinned(
+                    ca,
+                    NodeKind::Resolver,
+                    &net.identity,
+                )
+                .await
+                .context(
+                    "fetching the authoritative map for peer resolver-cluster topology",
+                )?;
+                ca_map.insert(fetched)
+            }
+        };
+        Some(transport::cluster_topology_by_base(map, &input.base)?)
+    } else {
+        None
+    };
+    let cluster_auth = if delegated_child {
+        ca_map
+            .as_ref()
+            .zip(input.parent_admin_server)
+            .and_then(|(map, parent)| server_auth_kind(map, parent))
+            .or_else(|| probe.have().and_then(admin_domain_auth_kind))
+    } else {
+        authoritative_peer_topology
+            .as_ref()
+            .and_then(|topology| topology.members.first().map(resolver_auth_kind))
+            .or_else(|| probe.have().and_then(admin_domain_auth_kind))
+    };
     // The auth *choice* itself is deferred until after the control plane
     // (below): founding a new admin domain sets up the CA first, then asks how
     // the data plane authenticates.
-    let AuthFromAdminDomain { imported, suggested } = auth_from_admin_domain(
-        input.parent_admin_server.is_some(),
-        probe.have().and_then(admin_domain_auth_kind),
-    );
+    let AuthFromAdminDomain { imported, suggested } =
+        auth_from_admin_domain(delegated_child, cluster_auth);
     // Founding a brand-new admin domain stands up the control plane (CA + admin
     // server) up front — before the data-plane auth is chosen (see the control
     // plane block below, after this host's address is resolved).
@@ -370,7 +487,14 @@ pub async fn run_resolver(
     // cert/key survive until `apply()` copies them into place.
     let ResolvedAuth { choice: auth, staging: _tls_staging, netidx_ca } =
         match probe.have() {
-            Some(net) => resolver_auth_from_admin_domain(ans, &input, net, kind).await?,
+            Some(net) => {
+                let peer_resolvers = authoritative_peer_topology
+                    .as_ref()
+                    .map(|t| t.members.as_slice())
+                    .unwrap_or(&net.info.resolvers);
+                resolver_auth_from_admin_domain(ans, &input, net, peer_resolvers, kind)
+                    .await?
+            }
             None => {
                 resolver_self_auth(
                     ans,
@@ -470,58 +594,17 @@ pub async fn run_resolver(
         admin_domain,
         admin_server,
     );
-    // Install-time child: collect the delegation request now, but do not send it
-    // until after apply() has written the resolver config and the post-apply
-    // step has enrolled this host's admin server. The CA owns resolver cluster identity,
-    // so delegation must reference that already-enrolled pending resolver cluster; the
-    // previous order sent the request first and was correctly rejected by the
-    // CA because no child resolver cluster existed yet.
+    // The CA owns resolver cluster identity, so install-time delegation runs
+    // after apply() and post-apply admin-server enrollment create the child's
+    // pending cluster.
     #[cfg(unix)]
     let mut install_delegation = None;
-    // `--parent-admin-server` is also the strict/non-mDNS way to name the
-    // existing admin domain we are joining.  It only means "delegated child" when
-    // a subtree was supplied; without one this resolver is a peer in the
-    // resolver cluster at `input.base`, exactly like the interactive blank-subtree
-    // choice above.
-    let delegated_child = input.delegate_subtree.is_some();
-    // An explicit bootstrap can be a CA in some other resolver cluster (the
-    // common strict-CLI case is adding EU-B through HQ-A). Discovery facts are
-    // intentionally scoped to that bootstrap server's own resolver cluster, so select
-    // the requested peer resolver cluster from the verified CA map before
-    // rendering referrals. Otherwise HQ-A's `/eu` child would become a
-    // nonsensical self-child on a resolver whose own base is `/eu`.
-    let authoritative_peer_topology = if !delegated_child
-        && input.parent_admin_server.is_some()
-        && probe.have().and_then(|net| net.info.resolver_base.as_deref())
-            != Some(input.base.as_str())
-    {
-        let net = probe
-            .have()
-            .context("the explicit bootstrap admin domain was not verified")?;
-        let ca = net
-            .info
-            .ca_addr
-            .context("the verified admin domain reported no CA address")?;
-        let map = transport::get_map_pinned(ca, NodeKind::Resolver, &net.identity)
-            .await
-            .context(
-                "fetching the authoritative map for peer resolver-cluster topology",
-            )?;
-        Some(transport::cluster_topology_by_base(&map, &input.base)?)
-    } else {
-        None
-    };
     let mut parent = match input.parent_admin_server {
         None => input.explicit_parent.take(),
         Some(parent_conf) if delegated_child => {
             #[cfg(unix)]
             {
                 if input.common.mode.is_dry_run() {
-                    // delegate_under_parent runs the real ceremony — it
-                    // enqueues a request on the parent and blocks until a
-                    // remote admin approves (which mutates the parent
-                    // resolver cluster). That is not a no-op, so it cannot honor
-                    // --dry-run's "write nothing" contract.
                     bail!(
                         "--dry-run can't preview an install-time delegation: \
                          --parent-admin-server runs a live, interactive approval \
@@ -544,9 +627,6 @@ pub async fn run_resolver(
                     .context(
                         "a subtree this resolver will own under the parent is required",
                     )?;
-                // The probe already glyph-confirmed this parent (it had to,
-                // to enroll our cert from its CA), so pass that identity in —
-                // the operator confirms the parent's glyph exactly once.
                 install_delegation = Some((
                     parent_conf,
                     subtree,
@@ -565,47 +645,49 @@ pub async fn run_resolver(
     };
     if parent.is_none()
         && !delegated_child
-        && let Some(edge) = authoritative_peer_topology
-            .as_ref()
-            .and_then(|topology| topology.parent.as_ref())
-            .or_else(|| probe.have().and_then(|net| net.info.resolver_parent.as_ref()))
+        && let Some(edge) = match authoritative_peer_topology.as_ref() {
+            Some(topology) => topology.parent.as_ref(),
+            None => probe.have().and_then(|net| net.info.resolver_parent.as_ref()),
+        }
     {
         parent = Some(edge_to_parent_ref(edge));
     }
     let joining_children = if !delegated_child {
-        authoritative_peer_topology
-            .as_ref()
-            .map(|topology| topology.children.clone())
-            .or_else(|| probe.have().map(|net| net.info.resolver_children.clone()))
-            .unwrap_or_default()
+        match authoritative_peer_topology.as_ref() {
+            Some(topology) => topology.children.clone(),
+            None => probe
+                .have()
+                .map(|net| net.info.resolver_children.clone())
+                .unwrap_or_default(),
+        }
     } else {
         Vec::new()
     };
     let joining_peers: Vec<ResolverAddr> = if !delegated_child {
-        authoritative_peer_topology
-            .as_ref()
-            .map(|topology| topology.members.clone())
-            .or_else(|| {
-                probe.have().and_then(|net| {
+        match authoritative_peer_topology.as_ref() {
+            Some(topology) => topology.members.clone(),
+            None => probe
+                .have()
+                .and_then(|net| {
                     (net.info.resolver_base.as_deref() == Some(input.base.as_str()))
                         .then(|| net.info.resolvers.clone())
                 })
-            })
-            .unwrap_or_default()
+                .unwrap_or_default(),
+        }
     } else {
         Vec::new()
     };
     // A resolver holds only what publishers have told it, so a member that
     // joins a cluster which is already serving is empty until every publisher
     // has found it and republished. Hold reads off until they can have; the
-    // first member of a cluster has nothing to wait for. The bound is what the
-    // admin agent's own cadence allows for, plus a writer ttl for the
-    // republish itself.
-    let joining_a_serving_cluster = authoritative_peer_topology.is_some()
-        || probe.have().is_some_and(|net| {
+    // first member of a cluster has nothing to wait for.
+    let joining_a_serving_cluster = match authoritative_peer_topology.as_ref() {
+        Some(topology) => topology.members.iter().any(|r| r.addr != listen),
+        None => probe.have().is_some_and(|net| {
             net.info.resolver_base.as_deref() == Some(input.base.as_str())
                 && net.info.resolvers.iter().any(|r| r.addr != listen)
-        });
+        }),
+    };
     let read_gated = match input.read_gate {
         Some(gate) => gate,
         None if joining_a_serving_cluster => crate::ops::servers::read_gate_for(
@@ -1187,12 +1269,107 @@ fn auth_from_admin_domain(
     }
 }
 
-fn admin_domain_auth_kind(net: &DiscoveredAdminDomain) -> Option<AuthKind> {
-    net.info.resolvers.first().map(|r| match &r.auth {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubtreePlacement {
+    JoinPeer { base: String },
+    DelegateNew { base: String, parent_admin_server: SocketAddr },
+}
+
+fn canonical_subtree_path(raw: &str) -> Result<String> {
+    use netidx::path::Path as NPath;
+    let trimmed = raw.trim();
+    let path = NPath::from_str(trimmed);
+    if !NPath::is_absolute(&path) {
+        bail!("resolver subtree path must be absolute (start with '/'), got {trimmed:?}");
+    }
+    Ok(path.as_ref().to_string())
+}
+
+fn default_parent_addr(net: &DiscoveredAdminDomain) -> Option<SocketAddr> {
+    net.info
+        .reached
+        .first()
+        .filter(|_| net.identity.roles.contains(Role::Resolver))
+        .or(net.info.resolver_admin_servers.first())
+        .copied()
+}
+
+fn resolve_subtree_placement(
+    map: &AdminDomainMap,
+    raw_subtree: &str,
+    fallback_parent: Option<SocketAddr>,
+) -> Result<SubtreePlacement> {
+    use netidx::path::Path as NPath;
+    let base = canonical_subtree_path(raw_subtree)?;
+    if let Some(existing) = map.resolver_clusters.iter().find(|c| c.base == base) {
+        return match existing.state {
+            ResolverClusterState::Active => Ok(SubtreePlacement::JoinPeer { base }),
+            ResolverClusterState::Pending => bail!(
+                "a pending (not yet delegated) resolver cluster already exists at \
+                 {base}; finish its delegation or decommission its servers before \
+                 installing another resolver at {base}"
+            ),
+        };
+    }
+    if base == "/" {
+        bail!(
+            "the root path \"/\" cannot be delegated (no active root resolver \
+             cluster exists)"
+        );
+    }
+    let parent_cluster = map
+        .resolver_clusters
+        .iter()
+        .filter(|c| {
+            c.state == ResolverClusterState::Active
+                && NPath::is_parent(&c.base, &base)
+                && c.base != base
+        })
+        .max_by_key(|c| c.base.len())
+        .with_context(|| {
+            format!(
+                "no active ancestor resolver cluster in the admin domain can \
+                 delegate {base}"
+            )
+        })?;
+    let parent_admin_server = map
+        .admin_servers
+        .iter()
+        .filter(|s| {
+            s.cluster == Some(parent_cluster.id)
+                && s.roles.contains(Role::Resolver)
+                && s.state == ServerState::Registered
+        })
+        .min_by_key(|s| (Some(s.addr) != fallback_parent, s.addr))
+        .map(|s| s.addr)
+        .with_context(|| {
+            format!(
+                "parent resolver cluster {:?} has no registered admin server to \
+                 delegate {base}",
+                parent_cluster.base,
+            )
+        })?;
+    Ok(SubtreePlacement::DelegateNew { base, parent_admin_server })
+}
+
+fn resolver_auth_kind(resolver: &ResolverAddr) -> AuthKind {
+    match &resolver.auth {
         InfoAuth::Anonymous => AuthKind::Anonymous,
         InfoAuth::Krb5 { .. } => AuthKind::Krb5,
         InfoAuth::Tls { .. } => AuthKind::Tls,
-    })
+    }
+}
+
+fn server_auth_kind(map: &AdminDomainMap, addr: SocketAddr) -> Option<AuthKind> {
+    map.admin_servers
+        .iter()
+        .find(|s| s.addr == addr)
+        .and_then(|s| s.resolver.as_ref())
+        .map(resolver_auth_kind)
+}
+
+fn admin_domain_auth_kind(net: &DiscoveredAdminDomain) -> Option<AuthKind> {
+    net.info.resolvers.first().map(resolver_auth_kind)
 }
 
 fn info_to_template_referral(auth: &InfoAuth) -> ReferralAuth {
@@ -1245,6 +1422,7 @@ async fn resolver_auth_from_admin_domain(
     ans: &mut dyn Answerer,
     input: &ResolverInput,
     net: &DiscoveredAdminDomain,
+    peer_resolvers: &[ResolverAddr],
     kind: AuthKind,
 ) -> Result<ResolvedAuth> {
     match kind {
@@ -1254,7 +1432,7 @@ async fn resolver_auth_from_admin_domain(
              by definition)"
         ),
         AuthKind::Krb5 => {
-            if let Some(example) = net.info.resolvers.iter().find_map(|r| match &r.auth {
+            if let Some(example) = peer_resolvers.iter().find_map(|r| match &r.auth {
                 InfoAuth::Krb5 { spn } => Some(spn.as_str()),
                 InfoAuth::Anonymous | InfoAuth::Tls { .. } => None,
             }) {
@@ -1729,26 +1907,200 @@ pub async fn enroll_admin_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin_proto::{
+        AdminServerEntry, AdminServerId, ResolverClusterEntry, ResolverClusterId,
+    };
 
-    /// A delegated child is asked, because it may legitimately differ from its
-    /// parent; the question defaults to the parent's scheme, because usually
-    /// it does not. It used to default to `tls` regardless, so pressing Enter
-    /// through a krb5 domain silently produced a TLS child.
+    fn tls_resolver(addr: &str, name: &str) -> ResolverAddr {
+        ResolverAddr {
+            addr: addr.parse().unwrap(),
+            auth: InfoAuth::Tls { name: name.into() },
+        }
+    }
+
+    fn krb5_resolver(addr: &str, spn: &str) -> ResolverAddr {
+        ResolverAddr {
+            addr: addr.parse().unwrap(),
+            auth: InfoAuth::Krb5 { spn: spn.into() },
+        }
+    }
+
+    fn server(
+        id: AdminServerId,
+        admin: &str,
+        resolver: ResolverAddr,
+        cluster: ResolverClusterId,
+        state: ServerState,
+    ) -> AdminServerEntry {
+        AdminServerEntry::granted(
+            id,
+            admin.parse().unwrap(),
+            Role::Resolver.into(),
+            Some(resolver),
+            Some(cluster),
+            state,
+        )
+    }
+
+    fn hq_and_eu_map() -> AdminDomainMap {
+        let hq0 = AdminServerId::new();
+        let hq1 = AdminServerId::new();
+        let eu0 = AdminServerId::new();
+        let root = ResolverClusterId::new();
+        let eu = ResolverClusterId::new();
+        let hq0_r = tls_resolver("192.168.50.11:4564", "hq0.example.test");
+        let hq1_r = tls_resolver("192.168.50.12:4564", "hq1.example.test");
+        let eu0_r = krb5_resolver("192.168.60.15:4564", "netidx/eu0@EXAMPLE.TEST");
+        AdminDomainMap {
+            id_map_version: None,
+            version: 3,
+            ca: hq0,
+            resolver_clusters: vec![
+                ResolverClusterEntry {
+                    perms_version: None,
+                    id: root,
+                    base: "/".into(),
+                    state: ResolverClusterState::Active,
+                    members: vec![hq0_r.clone(), hq1_r.clone()],
+                    parent: None,
+                    children: vec![eu],
+                },
+                ResolverClusterEntry {
+                    perms_version: None,
+                    id: eu,
+                    base: "/eu".into(),
+                    state: ResolverClusterState::Active,
+                    members: vec![eu0_r.clone()],
+                    parent: Some(root),
+                    children: vec![],
+                },
+            ],
+            admin_servers: vec![
+                server(hq0, "192.168.50.11:4565", hq0_r, root, ServerState::Registered),
+                server(hq1, "192.168.50.12:4565", hq1_r, root, ServerState::Registered),
+                server(eu0, "192.168.60.15:4565", eu0_r, eu, ServerState::Registered),
+            ],
+        }
+    }
+
     #[test]
     fn a_delegated_child_is_asked_and_offered_what_its_parent_runs() {
         let child = auth_from_admin_domain(true, Some(AuthKind::Krb5));
         assert_eq!(child.imported, None, "a child chooses for itself");
         assert_eq!(child.suggested, Some(AuthKind::Krb5));
 
-        // A peer of an existing cluster runs that cluster's scheme by
-        // definition, so it is settled rather than offered.
         let peer = auth_from_admin_domain(false, Some(AuthKind::Krb5));
         assert_eq!(peer.imported, Some(AuthKind::Krb5));
         assert_eq!(peer.suggested, None, "nothing to suggest, it was not asked");
 
-        // Founding a new admin domain: nothing to import or suggest, and the
-        // caller falls back to its own default.
         let founding = auth_from_admin_domain(false, None);
         assert_eq!((founding.imported, founding.suggested), (None, None));
+    }
+
+    #[test]
+    fn existing_active_cluster_resolves_to_peer_join() {
+        let map = hq_and_eu_map();
+        let eu0: SocketAddr = "192.168.60.15:4565".parse().unwrap();
+        let hq0: SocketAddr = "192.168.50.11:4565".parse().unwrap();
+
+        assert_eq!(
+            resolve_subtree_placement(&map, "/eu", Some(eu0)).unwrap(),
+            SubtreePlacement::JoinPeer { base: "/eu".into() }
+        );
+        assert_eq!(
+            resolve_subtree_placement(&map, "/eu/", Some(hq0)).unwrap(),
+            SubtreePlacement::JoinPeer { base: "/eu".into() }
+        );
+        assert_eq!(
+            resolve_subtree_placement(&map, "/", Some(eu0)).unwrap(),
+            SubtreePlacement::JoinPeer { base: "/".into() }
+        );
+    }
+
+    #[test]
+    fn new_subtree_picks_deepest_active_ancestor_parent() {
+        let map = hq_and_eu_map();
+        let hq0: SocketAddr = "192.168.50.11:4565".parse().unwrap();
+        let hq1: SocketAddr = "192.168.50.12:4565".parse().unwrap();
+        let eu0: SocketAddr = "192.168.60.15:4565".parse().unwrap();
+
+        // Delegating /ap while discovered through eu0 routes to / (hq0), not eu0.
+        assert_eq!(
+            resolve_subtree_placement(&map, "/ap", Some(eu0)).unwrap(),
+            SubtreePlacement::DelegateNew {
+                base: "/ap".into(),
+                parent_admin_server: hq0,
+            }
+        );
+        // If the fallback server already belongs to the parent cluster, keep it.
+        assert_eq!(
+            resolve_subtree_placement(&map, "/ap/", Some(hq1)).unwrap(),
+            SubtreePlacement::DelegateNew {
+                base: "/ap".into(),
+                parent_admin_server: hq1,
+            }
+        );
+        // Delegating /eu/west while discovered through hq0 routes to /eu (eu0).
+        assert_eq!(
+            resolve_subtree_placement(&map, "/eu/west", Some(hq0)).unwrap(),
+            SubtreePlacement::DelegateNew {
+                base: "/eu/west".into(),
+                parent_admin_server: eu0,
+            }
+        );
+        assert_eq!(server_auth_kind(&map, eu0), Some(AuthKind::Krb5));
+        assert_eq!(server_auth_kind(&map, hq0), Some(AuthKind::Tls));
+    }
+
+    #[test]
+    fn pending_cluster_and_invalid_paths_are_rejected_early() {
+        let mut map = hq_and_eu_map();
+        let ap_id = ResolverClusterId::new();
+        let ap0 = AdminServerId::new();
+        let ap0_r = tls_resolver("192.168.70.15:4564", "ap0.example.test");
+        map.resolver_clusters.push(ResolverClusterEntry {
+            perms_version: None,
+            id: ap_id,
+            base: "/ap".into(),
+            state: ResolverClusterState::Pending,
+            members: vec![ap0_r.clone()],
+            parent: None,
+            children: vec![],
+        });
+        map.admin_servers.push(server(
+            ap0,
+            "192.168.70.15:4565",
+            ap0_r,
+            ap_id,
+            ServerState::Enrolled,
+        ));
+
+        let err = resolve_subtree_placement(&map, "/ap", None).unwrap_err();
+        assert!(err.to_string().contains("pending"), "unexpected error: {err:#}");
+
+        // A pending cluster cannot act as a parent either: /ap/east falls back to /.
+        let hq0: SocketAddr = "192.168.50.11:4565".parse().unwrap();
+        assert_eq!(
+            resolve_subtree_placement(&map, "/ap/east", None).unwrap(),
+            SubtreePlacement::DelegateNew {
+                base: "/ap/east".into(),
+                parent_admin_server: hq0,
+            }
+        );
+
+        let err = resolve_subtree_placement(&map, "eu", None).unwrap_err();
+        assert!(err.to_string().contains("absolute"), "unexpected error: {err:#}");
+
+        // Parent cluster with no registered server is rejected up front.
+        for s in &mut map.admin_servers {
+            if s.addr == "192.168.60.15:4565".parse::<SocketAddr>().unwrap() {
+                s.state = ServerState::Enrolled;
+            }
+        }
+        let err = resolve_subtree_placement(&map, "/eu/west", None).unwrap_err();
+        assert!(
+            err.to_string().contains("no registered admin server"),
+            "unexpected error: {err:#}"
+        );
     }
 }

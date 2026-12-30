@@ -126,11 +126,17 @@ let gate_label = |g: [ReadGate, null], now: datetime| select g {
   `Until(_) => "open (expired)"
 };
 
-let gate_detail = |g: [ReadGate, null]| select g {
+let gate_detail = |s: ServerInfo| select s.resolver {
   null as _ => "no resolver, so no read gate",
-  `Open => "open — answering read clients",
-  `Shut => "shut — refusing read clients until opened",
-  `Until(t) => "shut — refusing read clients until [t]"
+  _ => select s.read_gate {
+    null as _ => select s.state {
+      "Registered" => "not reported yet",
+      st => "not reported yet ([st], not registered)"
+    },
+    `Open => "open — answering read clients",
+    `Shut => "shut — refusing read clients until opened",
+    `Until(t) => "shut — refusing read clients until [t]"
+  }
 };
 
 // what a gate change risks, or null when it changes nothing worth a stop
@@ -776,7 +782,14 @@ let panels = |
             lines: ["[s.id] runs no resolver, so it has no read gate to set."],
             error: true
           },
-          _ => { gate_for <- s; gate_sel <- 0 }
+          _ => select s.state {
+            "Registered" => { gate_for <- s; gate_sel <- 0 },
+            st => toast <- {
+              title: "Server not registered",
+              lines: ["[s.id] is [st] and has not registered with the CA yet; start its service first."],
+              error: true
+            }
+          }
         };
         `Stop
       },
@@ -929,7 +942,7 @@ let panels = |
       let items = array::map(gate_choices, |c| line(c.label));
       let detail = [
         line(#style: hint, "server: [s.id] at [s.addr]"),
-        line(#style: hint, "now: [gate_detail(s.read_gate)]")
+        line(#style: hint, "now: [gate_detail(s)]")
       ];
       theme::panel(
         #title: "Read gate",
@@ -1152,7 +1165,7 @@ let panels = |
   };
   let server_detail = select server_sel {
     null as _ => [],
-    s => [line(#style: hint, "read gate: [gate_detail(s.read_gate)]")]
+    s => [line(#style: hint, "read gate: [gate_detail(s)]")]
   };
   let servers_view = layout(#direction: &`Vertical, &[
     child(#constraint: `Min(3), table(
