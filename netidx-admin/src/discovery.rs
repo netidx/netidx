@@ -331,14 +331,20 @@ pub fn admin_servers_blocking() -> Vec<SocketAddr> {
 }
 
 fn recorded_admin_servers() -> Vec<SocketAddr> {
-    match crate::provenance::InstallRecord::load_default() {
+    let mut out = match crate::provenance::InstallRecord::load_default() {
         Ok(Some(rec)) => rec.admin_servers,
         Ok(None) => Vec::new(),
         Err(e) => {
             warn!("could not read the install record: {e:#}");
             Vec::new()
         }
+    };
+    if let Some(local) = crate::ops::local_admin_server_listen()
+        && !out.contains(&local)
+    {
+        out.push(local);
     }
+    out
 }
 
 #[cfg(test)]

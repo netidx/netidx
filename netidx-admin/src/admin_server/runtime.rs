@@ -82,7 +82,9 @@ async fn spawn_facts_poll(state: &Arc<Server>) {
             let Some(state) = weak.upgrade() else { break };
             let reached = report_facts(&state).await;
             if !state.has_ca().await {
-                refresh_map_cache(&state).await;
+                if let Err(e) = refresh_map_cache(&state).await {
+                    warn!("admin-server: {e:#} (serving the cached copy)");
+                }
                 if reached {
                     consecutive_failures = 0;
                 } else {
@@ -92,6 +94,15 @@ async fn spawn_facts_poll(state: &Arc<Server>) {
                             consecutive_failures = 0;
                         }
                     }
+                }
+            }
+            match sync_local_host(&state).await {
+                Ok(true) => info!(
+                    "admin-server: reconciled local client config and install record"
+                ),
+                Ok(false) => (),
+                Err(e) => {
+                    warn!("admin-server: reconciling local client config failed: {e:#}")
                 }
             }
             drop(state);
@@ -290,39 +301,64 @@ pub(super) async fn report_facts(state: &Arc<Server>) -> bool {
 /// Cheap version check, full pull only when it moved. The CA owns the map; we
 /// are a read-replica, and if the CA is unreachable we keep serving the last
 /// copy we cached.
-async fn refresh_map_cache(state: &Arc<Server>) {
-    let Some(ca_addr) = state.read(move |state| state.cfg.ca_addr).await else { return };
-    match transport::get_map_version_from_ca(
+pub(super) async fn refresh_map_cache(state: &Arc<Server>) -> Result<()> {
+    let Some(ca_addr) = state.read(move |state| state.cfg.ca_addr).await else {
+        return Ok(());
+    };
+    let v = transport::get_map_version_from_ca(
         &state.pki_client,
         ca_addr,
         state.home_ca_der.clone(),
         NodeKind::AdminServer,
     )
     .await
+    .with_context(|| format!("map version check against {ca_addr} failed"))?;
+    let stale = state.read(move |state| state.map.version != v).await;
+    if stale {
+        let map = transport::get_map_from_ca(
+            &state.pki_client,
+            ca_addr,
+            state.home_ca_der.clone(),
+            NodeKind::AdminServer,
+        )
+        .await
+        .with_context(|| format!("pulling the admin domain map from {ca_addr} failed"))?;
+        state.write(move |state| state.map = map).await;
+    }
+    Ok(())
+}
+
+/// Reconcile this host's local `client.json` and `install.json` against the
+/// daemon's current map under `state.config_lock`.
+pub(super) async fn sync_local_host(state: &Arc<Server>) -> Result<bool> {
+    let map = state.read(|state| state.map.clone()).await;
+    let config_lock = state.config_lock.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::sync::reconcile_local_from_map(&config_lock, &map)
+    })
+    .await
+    .context("local sync task panicked")?
+}
+
+pub(super) async fn handle_sync_local(
+    state: &Arc<Server>,
+    local: bool,
+) -> crate::admin_proto::SyncLocalResponse {
+    use crate::admin_proto::SyncLocalResponse;
+    if !local {
+        return SyncLocalResponse::Err {
+            reason: "local sync is local-control-only".to_string(),
+        };
+    }
+    let _ = report_facts(state).await;
+    if !state.has_ca().await
+        && let Err(e) = refresh_map_cache(state).await
     {
-        Ok(v) => {
-            let stale = state.read(move |state| state.map.version != v).await;
-            if stale {
-                match transport::get_map_from_ca(
-                    &state.pki_client,
-                    ca_addr,
-                    state.home_ca_der.clone(),
-                    NodeKind::AdminServer,
-                )
-                .await
-                {
-                    Ok(map) => state.write(move |state| state.map = map).await,
-                    Err(e) => warn!(
-                        "admin-server: pulling the admin domain map from {ca_addr} failed \
-                         (serving the cached copy): {e:#}"
-                    ),
-                }
-            }
-        }
-        Err(e) => warn!(
-            "admin-server: map version check against {ca_addr} failed \
-             (serving the cached copy): {e:#}"
-        ),
+        return SyncLocalResponse::Err { reason: format!("{e:#}") };
+    }
+    match sync_local_host(state).await {
+        Ok(changed) => SyncLocalResponse::Ok(changed),
+        Err(e) => SyncLocalResponse::Err { reason: format!("{e:#}") },
     }
 }
 

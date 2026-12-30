@@ -883,7 +883,7 @@ pub(super) async fn handle_register(
     };
     let super::desired::Missing { updates, config_version } = missing;
     let config_lock = state.config_lock.clone();
-    let (response, fanout) = state
+    let (response, fanout, updated) = state
         .write_async(async move |state| {
             let updated = match admin_domain::register(
                 &mut state.map,
@@ -893,7 +893,11 @@ pub(super) async fn handle_register(
             ) {
                 Ok(updated) => updated,
                 Err(e) => {
-                    return (RegisterResponse::Err { reason: format!("{e:#}") }, None);
+                    return (
+                        RegisterResponse::Err { reason: format!("{e:#}") },
+                        None,
+                        false,
+                    );
                 }
             };
             if updated
@@ -905,6 +909,7 @@ pub(super) async fn handle_register(
                         reason: format!("persisting the admin domain map: {e:#}"),
                     },
                     None,
+                    false,
                 );
             }
             let fanout = updated
@@ -916,6 +921,7 @@ pub(super) async fn handle_register(
                     updates,
                 }),
                 fanout,
+                updated,
             )
         })
         .await;
@@ -929,6 +935,11 @@ pub(super) async fn handle_register(
                 );
             }
         }
+    }
+    if updated && let Err(e) = super::runtime::sync_local_host(state).await {
+        warn!(
+            "admin-server: reconciling local client config after register failed: {e:#}"
+        );
     }
     response
 }

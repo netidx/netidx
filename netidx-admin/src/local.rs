@@ -21,6 +21,7 @@ use netidx_admin_proto::{
     PropagationOk, ReadPermsOk, ReadPermsRequest, ReadPermsResponse, ReconcileCaRequest,
     ReconcileCaResponse, RemoveAdminRequest, Request, RotateAutorenewResponse,
     RotateRecoveryResponse, Secret, ServerHello, SetAdminPolicyRequest, SignResponse,
+    SyncLocalResponse,
 };
 use std::{
     net::SocketAddr,
@@ -146,6 +147,19 @@ pub async fn ca_status(cfg_path: &Path) -> Result<CaStatus> {
     match netidx_admin_proto::read_msg::<_, CaStatusResponse>(&mut s).await? {
         CaStatusResponse::Ok(status) => Ok(status),
         CaStatusResponse::Err { reason } => bail!("the CA refused status: {reason}"),
+    }
+}
+
+/// Ask this host's running admin daemon to pull fresh state and reconcile
+/// local client/install configs under the config-directory lock it holds.
+pub async fn sync_local(cfg_path: &Path) -> Result<bool> {
+    let mut s = connect(cfg_path).await?;
+    netidx_admin_proto::write_msg(&mut s, &Request::SyncLocal).await?;
+    match netidx_admin_proto::read_msg::<_, SyncLocalResponse>(&mut s).await? {
+        SyncLocalResponse::Ok(changed) => Ok(changed),
+        SyncLocalResponse::Err { reason } => {
+            bail!("the admin daemon refused local sync: {reason}")
+        }
     }
 }
 

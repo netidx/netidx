@@ -34,6 +34,7 @@ use super::{
     },
     read_gate::{handle_apply_set_read_gate, handle_set_read_gate},
     revocation::{handle_apply_crl, handle_get_crl, handle_revoke},
+    runtime::handle_sync_local,
     service_control::{handle_apply_service_control, handle_control_service},
     topology::{
         get_info, handle_apply_ca_state, handle_apply_referral_edit,
@@ -703,6 +704,12 @@ where
                 .await
                 .context("writing CaStatusResponse")
         }
+        Request::SyncLocal => {
+            let resp = handle_sync_local(state, local).await;
+            admin_proto::write_msg(&mut tls, &resp)
+                .await
+                .context("writing SyncLocalResponse")
+        }
     };
     drop(password_attempt);
     result
@@ -770,7 +777,7 @@ fn request_requirements(req: &Request) -> RequestRequirements<'_> {
         | ApplyServiceControl(_)
         | ApplySetReadGate(_) => RequestRequirements::CaOnly,
         Register(_) | Deregister => RequestRequirements::NodeSelf,
-        RotateRecovery | RotateAutorenew | CaStatus => {
+        RotateRecovery | RotateAutorenew | CaStatus | SyncLocal => {
             RequestRequirements::LocalOnly { server_key: NotNeeded }
         }
         Backup(_) | ExternalCaCsr | ExternalCaInstall(_) => {

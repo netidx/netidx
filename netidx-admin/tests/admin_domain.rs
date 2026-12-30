@@ -133,3 +133,55 @@ async fn founding_serving_and_ops_round_trip() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_locked_syncs_through_running_admin_daemon() -> Result<()> {
+    use netidx::resolver_server::config::file as rfile;
+    use netidx_admin::{
+        provenance::{AdminDomainIdentity, InstallRecord, InstallRole},
+        resolver::ResolverConfig,
+        sync,
+    };
+
+    let d = TestAdminDomain::start().await?;
+    let root = d.cfg_path.parent().unwrap();
+    let rpath = root.join("resolver.json");
+    let rec_path = root.join("install.json");
+    let member = rfile::MemberServerBuilder::default()
+        .addr("127.0.0.1:4564".parse().unwrap())
+        .bind_addr("127.0.0.1".parse().unwrap())
+        .auth(rfile::Auth::Anonymous)
+        .build()
+        .unwrap();
+    let rcfg =
+        rfile::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
+    ResolverConfig::from_file(rcfg).save(&rpath)?;
+
+    let rec = InstallRecord::new(
+        InstallRole::Resolver,
+        "/",
+        "anonymous",
+        Some(AdminDomainIdentity::new(&d.domain, &d.fingerprint)),
+        None,
+    );
+    std::fs::write(&rec_path, serde_json::to_vec_pretty(&rec)?)?;
+
+    // Running daemon holds ConfigDirLock on `root`, so acquiring it directly fails.
+    assert!(netidx_admin::config_lock::ConfigDirLock::acquire(root).is_err());
+
+    // `apply_locked` routes over `admin.sock` and succeeds without contention.
+    let plan = sync::plan_for(InstallRole::Resolver, Some(root)).await?;
+    assert!(plan.admin_servers_changed);
+    plan.apply_locked().await?;
+
+    let updated = InstallRecord::load(&rec_path)?;
+    assert!(
+        updated.admin_servers.contains(&d.listen),
+        "expected {} in {:?}",
+        d.listen,
+        updated.admin_servers
+    );
+    let _ = std::fs::remove_file(&rec_path);
+    let _ = std::fs::remove_file(&rpath);
+    Ok(())
+}

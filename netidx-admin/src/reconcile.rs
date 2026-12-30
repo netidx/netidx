@@ -375,7 +375,7 @@ fn info_auth_to_ref(a: &InfoAuth) -> rfile::RefAuth {
 // authoritatively gone. Host-local entries are never removed.
 
 /// Map an admin domain-reported data-plane auth to a client-config auth.
-fn info_auth_to_client(a: &InfoAuth) -> netidx::config::file::Auth {
+pub(crate) fn info_auth_to_client(a: &InfoAuth) -> netidx::config::file::Auth {
     use netidx::config::file::Auth;
     match a {
         InfoAuth::Anonymous => Auth::Anonymous,

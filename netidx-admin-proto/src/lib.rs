@@ -515,6 +515,11 @@ pub enum Request {
     /// caller's. Answered with [`AdminMgmtResponse`].
     #[pack(tag(50))]
     ResetPassword(ResetPasswordRequest),
+    /// Local-control-only: refresh topology/map state and reconcile this host's
+    /// local client config and install record under the running daemon's
+    /// config-directory lock. Answered with [`SyncLocalResponse`].
+    #[pack(tag(51))]
+    SyncLocal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Pack)]
@@ -577,6 +582,8 @@ pub struct CaStatus {
 }
 
 pub type CaStatusResponse = RpcResult<CaStatus>;
+
+pub type SyncLocalResponse = RpcResult<bool>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Pack)]
 pub struct ReconcileCaRequest {
@@ -2009,6 +2016,7 @@ mod tests {
         }));
         assert_eq!(external[1], 42);
         assert_eq!(encode(&Request::CaStatus), vec![2, 43]);
+        assert_eq!(encode(&Request::SyncLocal), vec![2, 51]);
     }
 
     #[tokio::test]

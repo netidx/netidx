@@ -15,7 +15,7 @@ use super::{
 };
 
 use crate::{
-    admin_proto::{InfoAuth, NodeKind, ResolverClusterEdge},
+    admin_proto::{InfoAuth, NodeKind, ResolverAddr, ResolverClusterEdge},
     answer::{Answerer, Field},
     plan::{
         AuthKind,
@@ -42,7 +42,7 @@ use std::{
 use super::{DEFAULT_TLS_DOMAIN, install_agent_unit};
 #[cfg(unix)]
 use crate::{
-    admin_proto::{ResolverAddr, Role},
+    admin_proto::Role,
     admin_server_config::{AdminServerConfig, IdMapRole, ResolverRole, Roles},
     atomic,
     config_lock::ConfigDirLock,
@@ -460,7 +460,7 @@ pub async fn run_resolver(
     // founding resolver records the admin domain it just created; a joining one pins
     // the discovered admin domain's identity and a reachable admin-server address.
     let (admin_domain, admin_server) = match founding_identity {
-        Some(id) => (Some(id), None),
+        Some(id) => (Some(id), crate::ops::local_admin_server_listen()),
         None => admin_domain_provenance(&probe),
     };
     let record = InstallRecord::new(
@@ -581,6 +581,20 @@ pub async fn run_resolver(
     } else {
         Vec::new()
     };
+    let joining_peers: Vec<ResolverAddr> = if !delegated_child {
+        authoritative_peer_topology
+            .as_ref()
+            .map(|topology| topology.members.clone())
+            .or_else(|| {
+                probe.have().and_then(|net| {
+                    (net.info.resolver_base.as_deref() == Some(input.base.as_str()))
+                        .then(|| net.info.resolvers.clone())
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     // A resolver holds only what publishers have told it, so a member that
     // joins a cluster which is already serving is empty until every publisher
     // has found it and republished. Hold reads off until they can have; the
@@ -634,6 +648,18 @@ pub async fn run_resolver(
             .context("the resolver install did not render a resolver config")?;
         resolver.as_file_mut().children =
             joining_children.into_iter().map(edge_into_file).collect();
+    }
+    if !joining_peers.is_empty()
+        && let Some((_, client)) = rt.client_config.as_mut()
+    {
+        for peer in &joining_peers {
+            if !client.as_file().addrs.iter().any(|(a, _)| *a == peer.addr) {
+                client
+                    .as_file_mut()
+                    .addrs
+                    .push((peer.addr, crate::reconcile::info_auth_to_client(&peer.auth)));
+            }
+        }
     }
     // The admin-server step's questions, before anything is written: a
     // cancel at them leaves the machine as it was. Our own admin domain's

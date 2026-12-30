@@ -152,6 +152,7 @@ fn centralized_requirements_protect_all_mutations() {
         Required,
     );
     assert_local(&Request::CaStatus, NotNeeded);
+    assert_local(&Request::SyncLocal, NotNeeded);
 
     let password = admin_proto::AdminCredential::password("alice", "pw");
     assert_admin(

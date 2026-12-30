@@ -179,6 +179,24 @@ pub fn order_admin_servers(
     out
 }
 
+fn client_config_for(config_root: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = config_root.map(|root| root.join("client.json"))
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+    paths::discover_client_config()
+}
+
+fn resolver_config_for(config_root: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = config_root.map(|root| root.join("resolver.json"))
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+    paths::discover_resolver_config()
+}
+
 /// Which resolver cluster this host belongs to, or `None` when nothing in
 /// its config overlaps a live one.
 ///
@@ -187,17 +205,21 @@ pub fn order_admin_servers(
 /// the parent referral of that resolver. `InstallRecord::base` is no help:
 /// it is `/local` for a workstation and a CLI-defaulted `/` for a
 /// publisher.
-fn anchor_cluster(role: InstallRole, map: &AdminDomainMap) -> Option<ResolverClusterId> {
+fn anchor_cluster(
+    role: InstallRole,
+    config_root: Option<&Path>,
+    map: &AdminDomainMap,
+) -> Option<ResolverClusterId> {
     let clusters = reconcile::clusters(map);
     let addrs: Vec<SocketAddr> = match role {
         InstallRole::Ca => return None,
         InstallRole::Publisher => {
-            let path = paths::discover_client_config().ok()?;
+            let path = client_config_for(config_root).ok()?;
             let cfg = crate::client::ClientConfig::load(&path).ok()?;
             cfg.as_file().addrs.iter().map(|(a, _)| *a).collect()
         }
         InstallRole::Workstation | InstallRole::Resolver => {
-            let path = paths::discover_resolver_config().ok()?;
+            let path = resolver_config_for(config_root).ok()?;
             let cfg = ResolverConfig::load(&path).ok()?;
             let parent = cfg.as_file().parent.clone()?;
             parent.addrs.iter().map(|(a, _)| *a).collect()
@@ -208,23 +230,27 @@ fn anchor_cluster(role: InstallRole, map: &AdminDomainMap) -> Option<ResolverClu
 }
 
 /// The config edits this role's sync applies.
-fn edits_for(role: InstallRole, map: &AdminDomainMap) -> Result<EditPlan> {
+fn edits_for(
+    role: InstallRole,
+    config_root: Option<&Path>,
+    map: &AdminDomainMap,
+) -> Result<EditPlan> {
     match role {
         InstallRole::Ca => Ok(EditPlan::default()),
         InstallRole::Publisher => {
-            let path = paths::discover_client_config()
+            let path = client_config_for(config_root)
                 .context("no client config found at the standard locations")?;
             reconcile::reconcile_client_peers(&path, map)
         }
         InstallRole::Workstation => {
-            let path = paths::discover_resolver_config()
+            let path = resolver_config_for(config_root)
                 .context("no resolver config found at the standard locations")?;
             reconcile::reconcile_parent_peers(&path, map)
         }
         InstallRole::Resolver => {
-            let rpath = paths::discover_resolver_config()
+            let rpath = resolver_config_for(config_root)
                 .context("no resolver config found at the standard locations")?;
-            let mut plan = match paths::discover_client_config() {
+            let mut plan = match client_config_for(config_root) {
                 Ok(cpath) => reconcile::reconcile_client_peers(&cpath, map)?,
                 Err(_) => EditPlan::default(),
             };
@@ -286,10 +312,18 @@ impl SyncPlan {
     /// network work is done — holding it across a round trip would fail a
     /// concurrent command for the length of a network call.
     ///
-    /// The directory comes from the record the plan was built from, so no
-    /// caller can lock a different one. Contention is an error here; the
-    /// timer-driven [`pass`] tolerates it instead.
+    /// When this host's config directory is owned by a running admin-server
+    /// daemon, delegate the apply over its local control socket (`admin.sock`)
+    /// so the daemon writes under the lock it holds for its lifetime.
     pub async fn apply_locked(self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(root) = self.record_path.parent() {
+            let cfg_path = root.join("admin-server.json");
+            if crate::local::daemon_running(&cfg_path).await {
+                crate::local::sync_local(&cfg_path).await?;
+                return Ok(());
+            }
+        }
         let lock = ConfigDirLock::acquire_for_file_async(&self.record_path).await?;
         self.apply(&lock)
     }
@@ -379,24 +413,61 @@ pub async fn plan_for(role: InstallRole, config_root: Option<&Path>) -> Result<S
     plan(record, path).await
 }
 
+/// Build a [`SyncPlan`] from an already-fetched authoritative map.
+pub fn plan_from_map(
+    mut record: InstallRecord,
+    record_path: PathBuf,
+    map: AdminDomainMap,
+) -> Result<SyncPlan> {
+    let config_root = record_path.parent();
+    let anchor = anchor_cluster(record.role, config_root, &map);
+    let admin_servers_changed =
+        record.set_admin_servers(order_admin_servers(&map, anchor));
+    let edits = edits_for(record.role, config_root, &map)?;
+    Ok(SyncPlan { map, record, record_path, admin_servers_changed, edits })
+}
+
 /// Fetch the map and work out everything this host would change. Does no
 /// writing and takes no lock.
 ///
 /// `record_path` is passed rather than rediscovered: a caller that loaded a
 /// specific scope's record (the TUI enumerates both) must write back to that
 /// same one.
-pub async fn plan(mut record: InstallRecord, record_path: PathBuf) -> Result<SyncPlan> {
+pub async fn plan(record: InstallRecord, record_path: PathBuf) -> Result<SyncPlan> {
     let net_id = record
         .admin_domain
         .clone()
         .context("this host is local-only — it has not joined an admin domain")?;
     let kind = node_kind(record.role);
     let map = fetch_map(&net_id, kind).await?;
-    let anchor = anchor_cluster(record.role, &map);
-    let admin_servers_changed =
-        record.set_admin_servers(order_admin_servers(&map, anchor));
-    let edits = edits_for(record.role, &map)?;
-    Ok(SyncPlan { map, record, record_path, admin_servers_changed, edits })
+    plan_from_map(record, record_path, map)
+}
+
+/// Reconcile the install record and local configs inside `config_lock.root()`
+/// against an already-known authoritative map. Used by the running admin-server
+/// daemon so resolver hosts keep `client.json` and `install.json` current
+/// in-process without racing its own config-directory lock.
+pub fn reconcile_local_from_map(
+    config_lock: &ConfigDirLock,
+    map: &AdminDomainMap,
+) -> Result<bool> {
+    let record_path = config_lock.root().join("install.json");
+    if !record_path.is_file() {
+        return Ok(false);
+    }
+    let record = InstallRecord::load(&record_path)?;
+    if record.admin_domain.is_none() {
+        return Ok(false);
+    }
+    let plan = plan_from_map(record, record_path, map.clone())?;
+    if plan.is_empty() {
+        return Ok(false);
+    }
+    for w in &plan.edits.warnings {
+        warn!("sync: {w}");
+    }
+    plan.apply(config_lock)?;
+    Ok(true)
 }
 
 /// One full pass: plan, then apply under a briefly-held lock.
@@ -617,5 +688,77 @@ mod tests {
         // Below the floor is raised to it, not honoured.
         let d = next_interval(Duration::from_secs(1));
         assert!(d >= MIN_SYNC_INTERVAL, "{d:?}");
+    }
+
+    #[test]
+    fn reconcile_local_from_map_updates_client_peers_and_is_idempotent() {
+        use crate::{
+            admin_proto::{InfoAuth, ResolverAddr},
+            client::ClientConfig,
+            fingerprint::Fingerprint,
+        };
+        use netidx::{config::file as cfile, resolver_server::config::file as rfile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock = ConfigDirLock::acquire(root).unwrap();
+
+        let a1: SocketAddr = "192.168.50.11:4564".parse().unwrap();
+        let a2: SocketAddr = "192.168.50.12:4564".parse().unwrap();
+        let member = rfile::MemberServerBuilder::default()
+            .addr(a2)
+            .bind_addr(a2.ip())
+            .auth(rfile::Auth::Anonymous)
+            .build()
+            .unwrap();
+        let rcfg =
+            rfile::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
+        ResolverConfig::from_file(rcfg).save(&root.join("resolver.json")).unwrap();
+
+        let ccfg = cfile::ConfigBuilder::default()
+            .base("/")
+            .addrs(vec![(a2, cfile::Auth::Anonymous)])
+            .build()
+            .unwrap();
+        ClientConfig(ccfg).save(&root.join("client.json")).unwrap();
+
+        let fp = Fingerprint::of_der(b"test-ca");
+        let rec = InstallRecord::new(
+            InstallRole::Resolver,
+            "/",
+            "anonymous",
+            Some(AdminDomainIdentity::new("lab.example", &fp)),
+            Some(addr(1)),
+        );
+        rec.save(&lock, &root.join("install.json")).unwrap();
+
+        let mut m = AdminDomainMap::empty(AdminServerId(Uuid::from_u128(1)));
+        m.admin_servers = vec![
+            server(1, Some(10), ServerState::Registered),
+            server(2, Some(10), ServerState::Registered),
+        ];
+        m.resolver_clusters = vec![ResolverClusterEntry {
+            id: ResolverClusterId(Uuid::from_u128(10)),
+            base: "/".into(),
+            state: ResolverClusterState::Active,
+            members: vec![
+                ResolverAddr { addr: a1, auth: InfoAuth::Anonymous },
+                ResolverAddr { addr: a2, auth: InfoAuth::Anonymous },
+            ],
+            parent: None,
+            children: vec![],
+            perms_version: None,
+        }];
+
+        assert!(reconcile_local_from_map(&lock, &m).unwrap());
+        let updated_client = ClientConfig::load(&root.join("client.json")).unwrap();
+        let addrs: Vec<SocketAddr> =
+            updated_client.as_file().addrs.iter().map(|(a, _)| *a).collect();
+        assert!(addrs.contains(&a1), "missing peer {a1}: {addrs:?}");
+        assert!(addrs.contains(&a2), "missing self {a2}: {addrs:?}");
+        let updated_rec = InstallRecord::load(&root.join("install.json")).unwrap();
+        assert_eq!(updated_rec.admin_servers, vec![addr(2), addr(1)]);
+
+        assert!(!reconcile_local_from_map(&lock, &m).unwrap());
     }
 }
