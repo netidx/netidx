@@ -4,7 +4,7 @@ let started = |c: Result<Ceremony<'r>, AdminError>| -> Ceremony<'r> select c {
   c => c
 };
 let questions = |c| select events(started(c)) {
-  `Done(_) => never(),
+  `Done(_) => `Progress({ stage: `Done, message: "", duration: null }),
   `Text(q) => `Text(q),
   `Secret(q) => `Secret(q),
   `Choice(q) => `Choice(q),

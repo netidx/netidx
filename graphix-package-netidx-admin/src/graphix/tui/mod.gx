@@ -60,11 +60,7 @@ let admin_text = |a| select a {
 
 let conduct = |q, c| {
   *q <- questions(c);
-  let r = result(c);
-  // the ceremony's end is a terminal progress note, so the pump drops
-  // whatever it was last told the ceremony was doing
-  *q <- r ~ `Progress({ stage: `Done, message: "", duration: null });
-  r
+  result(c)
 };
 
 let identity_lines = |fp| array::concat(glyph(fp), fingerprint_lines(fp));
@@ -195,9 +191,7 @@ let pump = |q| {
   let mut code: [{ purpose: string, fp: Fingerprint }, null] = null;
   // ── the outstanding blocking question and its per-modal state ──
   let mut active: [Blocking, null] = null;
-  // a question supersedes the progress note: the ceremony is waiting on
-  // the operator, not working
-  progress <- active ~ null;
+  let mut running = false;
   let mut ed = line_edit::state("");
   let mut sel = 0;
   let mut yes = false;
@@ -206,13 +200,11 @@ let pump = |q| {
     select q {
       `Text(t) => {
         active <- `Text(t);
-        ed <- line_edit::state(opt::or_default(t.default, ""));
-        err <- null
+        ed <- line_edit::state(opt::or_default(t.default, ""))
       },
       `Secret(s) => {
         active <- `Secret(s);
-        ed <- line_edit::state("");
-        err <- null
+        ed <- line_edit::state("")
       },
       `Choice(c) => {
         active <- `Choice(c);
@@ -222,31 +214,33 @@ let pump = |q| {
             _ => null
           })),
           0
-        );
-        err <- null
+        )
       },
       `Confirm(c) => {
         active <- `Confirm(c);
-        yes <- c.default;
-        err <- null
+        yes <- c.default
       },
       `SelectAdminDomain(d) => {
         active <- `SelectAdminDomain(d);
-        sel <- 0;
-        err <- null
+        sel <- 0
       },
-      `Announce(a) => { active <- `Announce(a); err <- null },
-      `AnnounceIdentity(a) => { active <- `AnnounceIdentity(a); err <- null },
-      `ConfirmIdentity(i) => { active <- `ConfirmIdentity(i); err <- null },
-      `OneTimeSecret(o) => { active <- `OneTimeSecret(o); err <- null },
+      `Announce(a) => active <- `Announce(a),
+      `AnnounceIdentity(a) => active <- `AnnounceIdentity(a),
+      `ConfirmIdentity(i) => active <- `ConfirmIdentity(i),
+      `OneTimeSecret(o) => active <- `OneTimeSecret(o),
       `VerificationCode(v) => code <- v,
       `ClearVerificationCode => { code <- null; progress <- null },
       `Progress(p) => select p.stage {
-        `Done => { progress <- null; code <- null },
+        `Done => { active <- null; progress <- null; code <- null },
         _ => progress <- p
       },
       `Note(s) => notes <- array::window(#n: 100, notes, s),
       `Warn(s) => notes <- array::window(#n: 100, notes, "⚠ [s]")
+    };
+    select q {
+      Blocking as _ => { progress <- null; err <- null; running <- true },
+      `Progress({ stage: `Done, .. }) => running <- false,
+      _ => running <- true
     }
   };
   // ── what Enter would submit for the current modal ──
@@ -560,6 +554,7 @@ let pump = |q| {
     notes,
     progress,
     code,
-    busy: opt::is_some(active)
+    busy: opt::is_some(active),
+    running
   }
 }

@@ -1164,6 +1164,106 @@ async fn fresh_machine_previews_an_install_and_a_teardown_asks_about_the_ca() ->
     Ok(())
 }
 
+/// Stepping between questions of a ceremony dismisses the answered
+/// dialog onto the bare backdrop (`len(p.layers) == 0`) while keeping
+/// `p.running == true` until `Done`, so `app.gx` never reveals the
+/// underlying menu between dialogs (or before the finish/cancel toast).
+#[tokio::test(flavor = "multi_thread")]
+async fn ceremony_transitions_do_not_flash_the_main_menu() -> Result<()> {
+    if let Some(r) = netidx_admin::testing::in_own_process().await {
+        return r;
+    }
+    let record_path = netidx_admin::paths::user_install_record()?;
+    let _ = std::fs::remove_file(&record_path);
+    let prog = r#"
+use tui::{overlay::overlay, text::text};
+
+let mut q = never<netidx_admin::ceremony::Question>();
+let c = netidx_admin::install::install(#role: `Ca, #dry_run: true, true);
+let r = netidx_admin::tui::conduct(&mut q, c);
+let p = netidx_admin::tui::pump(q);
+let mut asked = false;
+asked <- select p.running {
+  true => true,
+  false => never()
+};
+let mut done = false;
+done <- r ~ true;
+// Track both properties across every cycle:
+// - `flashes`: cycles where app.gx's `(p.running, array::len(layers)) == (false, 0)`
+//   would reveal the main menu while the ceremony is still running.
+// - `blanks`: cycles where the dialog dismissed onto the bare backdrop
+//   between answering Q1 and Q2 arriving (confirming submission feedback).
+let mut flashes = 0;
+let mut blanks = 0;
+let state = (p.running, array::len(p.layers));
+flashes <- select state {
+  (false, 0) => select (state ~ asked, state ~ done) {
+    (true, false) => (state ~ flashes) + 1,
+    _ => never()
+  },
+  _ => never()
+};
+blanks <- select state {
+  (true, 0) => select (state ~ asked, state ~ done) {
+    (true, false) => (state ~ blanks) + 1,
+    _ => never()
+  },
+  _ => never()
+};
+let result = overlay(#layers: &p.layers, text(&[]))
+"#;
+    let mut h =
+        TuiTestHarness::with_register(prog, crate::TEST_REGISTER, 120, 40).await?;
+    h.watch("test::flashes").await?;
+    h.watch("test::blanks").await?;
+    h.watch("test::done").await?;
+    wait_render(&mut h, Duration::from_secs(60), "the first question", |lines| {
+        lines.iter().any(|l| l.contains("Esc cancel"))
+    })
+    .await?;
+    let title_of =
+        |ls: &[String]| ls.iter().find(|l| l.contains('┌')).cloned().unwrap_or_default();
+    let first_title = title_of(&h.render_lines()?);
+    type_text(&mut h, "lab.test").await?;
+    h.dispatch_event(key(KeyCode::Enter)).await?;
+    wait_render(&mut h, Duration::from_secs(60), "the second question", |lines| {
+        lines.iter().any(|l| l.contains("Esc cancel")) && title_of(lines) != first_title
+    })
+    .await?;
+    assert_eq!(
+        h.get_watched("test::flashes"),
+        Some(&Value::I64(0)),
+        "p.running dropped to false between questions (would flash the main menu)"
+    );
+    let blanks = match h.get_watched("test::blanks") {
+        Some(Value::I64(n)) => *n,
+        other => bail!("unexpected blanks value: {other:?}"),
+    };
+    assert!(
+        blanks > 0,
+        "expected the dialog to dismiss onto the backdrop while submitting, got blanks={blanks}"
+    );
+    h.dispatch_event(key(KeyCode::Esc)).await?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.get_watched("test::done") != Some(&Value::Bool(true)) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !h.next_update(left).await? {
+            bail!("timeout waiting for cancelled ceremony to finish");
+        }
+    }
+    wait_render(&mut h, Duration::from_secs(10), "modal closed after cancel", |lines| {
+        !lines.iter().any(|l| l.contains("Esc cancel"))
+    })
+    .await?;
+    assert_eq!(
+        h.get_watched("test::flashes"),
+        Some(&Value::I64(0)),
+        "p.running dropped before ceremony finished"
+    );
+    Ok(())
+}
+
 /// Key-to-settled latency of the whole app on a fresh machine, the
 /// runtime side of the milestone table (`milestone_timing` is the
 /// compile side). Reports, per key kind, the time from dispatch to the

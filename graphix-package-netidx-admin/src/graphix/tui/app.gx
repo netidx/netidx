@@ -35,10 +35,14 @@ let app = |#server = ""| {
     `Remote => rem.in_tool
   };
   // the tab's own keys come first; what it leaves alone reaches the
-  // global ones
-  let tab_handle = |e: Event| select e ~ shown {
-    `Local => loc.handle(e),
-    `Remote => rem.handle(e)
+  // global ones. While a ceremony is running between dialogs, swallow
+  // keys so they cannot hit the hidden menu behind the backdrop.
+  let tab_handle = |e: Event| select e ~ p.running {
+    true => e ~ `Stop,
+    false => select e ~ shown {
+      `Local => loc.handle(e),
+      `Remote => rem.handle(e)
+    }
   };
   let global = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -82,19 +86,21 @@ let app = |#server = ""| {
     `Remote => rem.layers
   };
   // the keys of what is in front: the tab's, a dialog's (every dialog
-  // closes on Esc), or none while the pump shows work under way
-  let status = select (p.busy, array::len(p.layers), array::len(tab_layers)) {
-    (false, 0, 0) => select shown {
+  // closes on Esc), or none while a ceremony works between dialogs
+  let status = select (p.running, p.busy, array::len(p.layers), array::len(tab_layers)) {
+    (false, false, 0, 0) => select shown {
       `Local => loc.status,
       `Remote => rem.status
     },
-    (false, 0, _) | (true, _, _) => line(" answer above · Esc cancel "),
+    (_, false, 0, n) if n > 0 => line(" answer above · Esc cancel "),
+    (_, true, _, _) => line(" answer above · Esc cancel "),
     _ => line(" working… · Ctrl-C quit ")
   };
   let layers = array::concat(tab_layers, p.layers);
-  // a dialog stands alone on the backdrop, nothing behind it
-  let screen = select array::len(layers) {
-    0 => body,
+  // a dialog (or an in-flight ceremony between dialogs) stands alone on
+  // the backdrop, nothing behind it
+  let screen = select (p.running, array::len(layers)) {
+    (false, 0) => body,
     _ => text(&[])
   };
   block(#style: &theme::backdrop, &overlay(#layers: &layers,

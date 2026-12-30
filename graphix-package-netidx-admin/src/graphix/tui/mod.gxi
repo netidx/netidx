@@ -91,13 +91,15 @@ type Blocking = [
 /// What the question pump holds for the app: the overlay layers of
 /// the outstanding modal (empty when no question is up), the rolling
 /// note/warning log, the latest progress report, the standing
-/// verification code, and whether a blocking question is up.
+/// verification code, whether a blocking question is up, and whether
+/// a ceremony is currently running (from its first event until `Done`).
 type Pump = {
     layers: Array<tui::overlay::Layer>,
     notes: Array<string>,
     progress: [null, { stage: Stage, message: string, duration: [null, duration] }],
     code: [null, { purpose: string, fp: Fingerprint }],
-    busy: bool
+    busy: bool,
+    running: bool
 };
 
 /// The shared modal question pump: ONE pump serves every ceremony the
