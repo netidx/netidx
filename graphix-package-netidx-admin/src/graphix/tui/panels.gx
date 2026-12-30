@@ -572,7 +572,11 @@ let panels = |
       })
     }));
   load <- outcome(#toast: &mut toast, #fail: fail, #failed: "Approving the delegation failed", #reload: `Delegations, apdel_r,
-    |r| note("Delegation approved", array::concat(["[r.proposed_path] approved"], peer_lines(r.peers))));
+    |r| note("Delegation approved", array::concat(
+      ["[r.proposed_path] approved"],
+      peer_lines(r.peers),
+      ["", "No resolver was restarted. Roll cluster [r.parent_base] one member at a time under Services (waiting delay-reads between restarts) so it serves the new referral."]
+    )));
   load <- outcome(#toast: &mut toast, #fail: fail, #failed: "Denying the delegation failed", #reload: `Delegations, dendel_r,
     |r| note("Delegation denied", ["Denied [r.proposed_path]"]));
   load <- outcome(#toast: &mut toast, #fail: fail, #failed: "Revoke failed", #reload: `Certs, revoke_r, |r| note(

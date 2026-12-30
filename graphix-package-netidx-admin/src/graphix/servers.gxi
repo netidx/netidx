@@ -100,7 +100,11 @@ type PendingDelegation = {
 };
 
 /// The outcome of approving a delegation.
-type DelegationDecision = { proposed_path: string, peers: Array<PeerResult> };
+type DelegationDecision = {
+  proposed_path: string,
+  parent_base: string,
+  peers: Array<PeerResult>
+};
 
 /// Pending delegation requests from child resolver hierarchies.
 val list_pending_delegations: fn(t: Target) -> Result<Ceremony<Array<PendingDelegation>>, AdminError>;

@@ -200,7 +200,8 @@ pub(crate) fn approve_delegation(f: ApproveDelegationFlags) -> Result<()> {
     report_peers("approval", &d.peers);
     println!("no resolver service was restarted.");
     println!(
-        "roll each affected resolver cluster one member at a time: restart one member, wait the resolver delay-reads period for publishers to republish, then restart the next"
+        "roll parent resolver cluster {:?} one member at a time: restart one member, wait the resolver delay-reads period for publishers to republish, then restart the next",
+        d.parent_base,
     );
     Ok(())
 }

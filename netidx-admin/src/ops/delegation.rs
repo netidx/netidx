@@ -185,6 +185,9 @@ pub async fn list_pending_delegations(
 pub struct DelegationDecision {
     /// The subtree that was delegated.
     pub proposed_path: String,
+    /// The parent resolver cluster whose members must be restarted to serve the
+    /// new child referral.
+    pub parent_base: String,
     /// Per-resolver cluster-member propagation results.
     pub peers: Vec<PeerResult>,
 }
@@ -208,7 +211,8 @@ pub async fn approve_delegation(
             .map(to_pending)
             .collect();
     let item = find_by_code(&items, code, |i| Some(i.code))?;
-    let (id, proposed_path) = (item.id.clone(), item.proposed_path.clone());
+    let (id, proposed_path, parent_base) =
+        (item.id.clone(), item.proposed_path.clone(), item.parent_base.clone());
     let peers = transport::approve_delegation(
         sess.server,
         sess.credential.clone(),
@@ -216,7 +220,7 @@ pub async fn approve_delegation(
         &sess.identity,
     )
     .await?;
-    Ok(DelegationDecision { proposed_path, peers })
+    Ok(DelegationDecision { proposed_path, parent_base, peers })
 }
 
 /// The `resolver deny-delegation <code> --reason <text>` action.

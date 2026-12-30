@@ -224,6 +224,7 @@ impl From<ops::delegation::PendingDelegation> for PendingDelegationV {
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
 struct DelegationDecisionV {
     proposed_path: String,
+    parent_base: String,
     peers: Vec<PeerResultV>,
 }
 
@@ -231,6 +232,7 @@ impl From<ops::delegation::DelegationDecision> for DelegationDecisionV {
     fn from(d: ops::delegation::DelegationDecision) -> Self {
         DelegationDecisionV {
             proposed_path: d.proposed_path,
+            parent_base: d.parent_base,
             peers: d.peers.into_iter().map(PeerResultV::from).collect(),
         }
     }
