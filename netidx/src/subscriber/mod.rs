@@ -485,7 +485,11 @@ impl Val {
     ///
     /// You may register multiple different channels to receive
     /// updates from a `Val`, and you may register one channel to
-    /// receive updates from multiple `Val`s.
+    /// receive updates from multiple `Val`s. Updates committed in the
+    /// same batch on a single publisher arrive together in the same
+    /// batch on a shared channel (unless the encoded batch exceeds
+    /// 1 GiB); consecutive batches may coalesce into a larger batch,
+    /// but a batch is never split.
     ///
     /// If you register multiple channels pointing to the same
     /// receiver you will not get duplicate updates. However, if you

@@ -681,6 +681,14 @@ impl Val {
     /// subscribers will receive the queued values in the order the
     /// batches are committed.
     ///
+    /// Unless the encoded batch exceeds the wire frame limit (1 GiB),
+    /// it is never split on the way to a subscriber: a subscriber may
+    /// receive a larger batch (if consecutive batches coalesce), but
+    /// never a smaller one. Updating two values in the same batch on
+    /// a single publisher therefore guarantees they update together
+    /// in the same update batch on every subscriber watching both on
+    /// the same channel.
+    ///
     /// Clients that subscribe after an update is queued, but before
     /// the batch is committed will still receive the update.
     ///
@@ -1027,10 +1035,11 @@ impl UpdateBatch {
     }
 
     /// Commit this batch, triggering all queued values to be
-    /// sent. Any subscriber that can't accept all the updates within
-    /// `timeout` will be disconnected, even if it is still reading.
-    /// What was queued for it before this commit, such as the first
-    /// values of its subscriptions, has to be sent in that time too.
+    /// sent. Unless the encoded batch exceeds 1 GiB, it is delivered
+    /// without being split (see [`Val::update`]). Any subscriber that
+    /// falls behind and cannot accept queued updates within `timeout`
+    /// once its send pipeline fills will be disconnected, even if it
+    /// is still reading.
     ///
     /// Once the batch is queued for every subscriber, the returned
     /// future waits for any subscriber that has fallen behind to

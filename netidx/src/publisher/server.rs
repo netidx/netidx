@@ -64,8 +64,6 @@ use triomphe::Arc as TArc;
 const MAX_DEFERRED: usize = 1000000;
 const MAX_HELLO: usize = 64 * 1024;
 const HELLO_LEN_MASK: u32 = 0x7FFF_FFFF;
-const OUT_FLUSH_BYTES: usize = 1024 * 1024;
-const MAX_WRITE_BATCH: usize = 0x3FFF_FFFF;
 const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(60);
 
 /// Monotonic queue of `(seq, deadline)` pairs for unflushed updates; both
@@ -144,30 +142,8 @@ impl Deadlines {
 
 enum OutItem {
     Msg(publisher::From),
-    Msgs { msgs: GPooled<Vec<publisher::From>>, pos: usize, seq: Option<u64> },
+    Msgs { msgs: GPooled<Vec<publisher::From>>, seq: Option<u64> },
     Seq(u64),
-}
-
-fn queue_msg(
-    con: &mut WriteChannel,
-    pending_wire_bytes: &mut u64,
-    flushed_target: &mut u64,
-    msg: &publisher::From,
-) -> Result<()> {
-    if *pending_wire_bytes == 0 {
-        *flushed_target = (*flushed_target).max(con.bytes_written());
-    }
-    let before = con.bytes_queued();
-    con.queue_send(msg)?;
-    let delta = (con.bytes_queued() - before) as u64;
-    if delta > 0 {
-        if *pending_wire_bytes == 0 {
-            *pending_wire_bytes = 4 + delta;
-        } else {
-            *pending_wire_bytes += delta;
-        }
-    }
-    Ok(())
 }
 
 static HELLO_BUF: LazyLock<Pool<Vec<u8>>> = LazyLock::new(|| Pool::new(64, MAX_HELLO));
@@ -256,7 +232,7 @@ fn unsubscribe(t: &mut PublisherInner, client: ClId, id: Id) {
 
 fn write(
     t: &mut PublisherInner,
-    out: &mut VecDeque<OutItem>,
+    out: &mut Vec<OutItem>,
     client: ClId,
     gc_on_write: &mut Vec<ChanWrap<GPooled<Vec<WriteRequest>>>>,
     wait_write_res: &mut Vec<(Id, WriteId, oneshot::Receiver<Value>)>,
@@ -273,7 +249,7 @@ fn write(
                 None => {
                     if r {
                         let m = Value::Error(Value::String(literal!($m)).into());
-                        out.push_back(OutItem::Msg(From::WriteResult(id, m, wid)));
+                        out.push(OutItem::Msg(From::WriteResult(id, m, wid)));
                     }
                     return;
                 }
@@ -405,12 +381,8 @@ struct ClientCtx {
     write_batches: WriteBatches,
     blocked_sends: FuturesUnordered<BlockedSendFut>,
     pending_receipts: PendingReceipts,
-    out: VecDeque<OutItem>,
+    out: Vec<OutItem>,
     queued_seq: u64,
-    enqueued_seq: u64,
-    pending_wire_bytes: u64,
-    flushed_target: u64,
-    in_flight: VecDeque<(u64, u64)>,
     shutdown_deadline: Option<Instant>,
     deferred_subs: DeferredSubs,
     deferred_subs_batch: Vec<(Path, Permissions)>,
@@ -443,12 +415,8 @@ impl ClientCtx {
             write_batches: HashMap::default(),
             blocked_sends: FuturesUnordered::new(),
             pending_receipts,
-            out: VecDeque::new(),
+            out: Vec::new(),
             queued_seq: 0,
-            enqueued_seq: 0,
-            pending_wire_bytes: 0,
-            flushed_target: 0,
-            in_flight: VecDeque::new(),
             shutdown_deadline: None,
             deferred_subs,
             deferred_subs_batch: Vec::new(),
@@ -563,7 +531,6 @@ impl ClientCtx {
                         con.abort();
                         return Err(e);
                     }
-                    self.flushed_target = 4 + reply.encoded_len() as u64;
                     Ok((con, rx, deadlines))
                 }
             },
@@ -599,7 +566,6 @@ impl ClientCtx {
                         con.abort();
                         return Err(e);
                     }
-                    self.flushed_target = 4 + reply.encoded_len() as u64;
                     Ok((con, rx, deadlines))
                 }
             },
@@ -638,7 +604,7 @@ impl ClientCtx {
             && !usubs.is_empty()
         {
             if !up.updates.is_empty() {
-                self.out.push_back(OutItem::Msgs { msgs: up.updates, pos: 0, seq: None });
+                self.out.push(OutItem::Msgs { msgs: up.updates, seq: None });
             }
             push_writes(&mut self.write_batches, &mut self.blocked_sends);
             if let Some(pb) = pb {
@@ -648,17 +614,13 @@ impl ClientCtx {
                 }
             }
             for id in usubs.drain(..) {
-                self.out.push_back(OutItem::Msg(publisher::From::Unsubscribed(id)));
+                self.out.push(OutItem::Msg(publisher::From::Unsubscribed(id)));
             }
-            self.out.push_back(OutItem::Seq(seq));
+            self.out.push(OutItem::Seq(seq));
         } else if !up.updates.is_empty() {
-            self.out.push_back(OutItem::Msgs {
-                msgs: up.updates,
-                pos: 0,
-                seq: Some(seq),
-            });
+            self.out.push(OutItem::Msgs { msgs: up.updates, seq: Some(seq) });
         } else {
-            self.out.push_back(OutItem::Seq(seq));
+            self.out.push(OutItem::Seq(seq));
         }
     }
 
@@ -676,109 +638,35 @@ impl ClientCtx {
         }
     }
 
-    fn reap_written(&mut self, written: u64, deadlines: &Deadlines) {
-        let mut max_flushed = None;
-        while self.in_flight.front().is_some_and(|&(_, target)| written >= target) {
-            if let Some((seq, _)) = self.in_flight.pop_front() {
-                max_flushed = Some(seq);
-            }
-        }
-        if let Some(seq) = max_flushed {
-            deadlines.mark_flushed(seq);
-        }
-    }
-
-    fn on_con_flushed(&mut self, written: u64, deadlines: &Deadlines) {
-        if self.pending_wire_bytes > 0 {
-            self.flushed_target += self.pending_wire_bytes;
-            self.pending_wire_bytes = 0;
-        }
-        if self.queued_seq > self.enqueued_seq {
-            self.enqueued_seq = self.queued_seq;
-            self.in_flight.push_back((self.queued_seq, self.flushed_target));
-        }
-        self.reap_written(written, deadlines);
-    }
-
-    fn try_flush_before(
+    fn encode_out(
         &mut self,
         con: &mut WriteChannel,
         deadlines: &Deadlines,
-    ) -> Result<bool> {
-        if !con.try_flush()? {
-            self.reap_written(con.bytes_written(), deadlines);
-            return Ok(false);
-        }
-        self.on_con_flushed(con.bytes_written(), deadlines);
-        Ok(true)
-    }
-
-    fn pump_out(&mut self, con: &mut WriteChannel, deadlines: &Deadlines) -> Result<()> {
-        loop {
-            if con.bytes_queued() >= OUT_FLUSH_BYTES
-                && !self.try_flush_before(con, deadlines)?
-            {
-                return Ok(());
-            }
-            if con.bytes_queued() > 0 {
-                let next_len = match self.out.front() {
-                    Some(OutItem::Msg(m)) => Some(m.encoded_len()),
-                    Some(OutItem::Msgs { msgs, pos, .. }) => {
-                        msgs.get(*pos).map(|m| m.encoded_len())
-                    }
-                    Some(OutItem::Seq(_)) | None => None,
-                };
-                if let Some(len) = next_len
-                    && con.bytes_queued().saturating_add(len) > MAX_WRITE_BATCH
-                    && !self.try_flush_before(con, deadlines)?
-                {
-                    return Ok(());
+    ) -> Result<()> {
+        for item in self.out.drain(..) {
+            match item {
+                OutItem::Msg(m) => {
+                    con.queue_send(&m)?;
+                    self.msg_sent = true;
                 }
-            }
-            match self.out.front_mut() {
-                None => {
-                    if con.bytes_queued() == 0 {
-                        self.on_con_flushed(con.bytes_written(), deadlines);
-                    }
-                    return Ok(());
-                }
-                Some(OutItem::Msg(_)) => {
-                    if let Some(OutItem::Msg(m)) = self.out.pop_front() {
-                        queue_msg(
-                            con,
-                            &mut self.pending_wire_bytes,
-                            &mut self.flushed_target,
-                            &m,
-                        )?;
+                OutItem::Msgs { mut msgs, seq } => {
+                    for m in msgs.drain(..) {
+                        con.queue_send(&m)?;
                         self.msg_sent = true;
                     }
-                }
-                Some(OutItem::Msgs { msgs, pos, seq }) => {
-                    if *pos < msgs.len() {
-                        queue_msg(
-                            con,
-                            &mut self.pending_wire_bytes,
-                            &mut self.flushed_target,
-                            &msgs[*pos],
-                        )?;
-                        self.msg_sent = true;
-                        *pos += 1;
-                    }
-                    if *pos >= msgs.len() {
-                        let seq = *seq;
-                        self.out.pop_front();
-                        if let Some(seq) = seq {
-                            self.queued_seq = self.queued_seq.max(seq);
-                        }
-                    }
-                }
-                Some(OutItem::Seq(_)) => {
-                    if let Some(OutItem::Seq(seq)) = self.out.pop_front() {
+                    if let Some(seq) = seq {
                         self.queued_seq = self.queued_seq.max(seq);
                     }
                 }
+                OutItem::Seq(seq) => {
+                    self.queued_seq = self.queued_seq.max(seq);
+                }
             }
         }
+        if con.bytes_queued() == 0 {
+            deadlines.mark_flushed(self.queued_seq);
+        }
+        Ok(())
     }
 
     fn subscribe(
@@ -794,14 +682,14 @@ impl ClientCtx {
         if let Some(id) = allowed
             && !extended_auth_allows(pb, deadlines, self.client, id)
         {
-            self.out.push_back(OutItem::Msg(publisher::From::Denied(path)));
+            self.out.push(OutItem::Msg(publisher::From::Denied(path)));
             return;
         }
         self.drain_updates_locked(&mut **pb, updates, gc);
         let t = &mut **pb;
         match t.by_path.get(&path).copied() {
             current if allowed.is_some() && current != allowed => {
-                self.out.push_back(OutItem::Msg(publisher::From::NoSuchValue(path)));
+                self.out.push(OutItem::Msg(publisher::From::NoSuchValue(path)));
             }
             None => {
                 let mut deferred = false;
@@ -820,7 +708,7 @@ impl ClientCtx {
                     }
                 }
                 if !deferred {
-                    self.out.push_back(OutItem::Msg(publisher::From::NoSuchValue(path)));
+                    self.out.push(OutItem::Msg(publisher::From::NoSuchValue(path)));
                 }
             }
             Some(id) => {
@@ -844,7 +732,7 @@ impl ClientCtx {
                         }
                     }
                     let m = publisher::From::Subscribed(path, id, ut.current.clone());
-                    self.out.push_back(OutItem::Msg(m));
+                    self.out.push(OutItem::Msg(m));
                     if let Some(waiters) = t.wait_clients.remove(&id) {
                         for tx in waiters {
                             let _ = tx.send(());
@@ -876,7 +764,7 @@ impl ClientCtx {
                         let mut gc = false;
                         for (path, perms) in deferred.drain(..) {
                             if !pb.by_path.contains_key(path.as_ref()) {
-                                self.out.push_back(OutItem::Msg(
+                                self.out.push(OutItem::Msg(
                                     publisher::From::NoSuchValue(path),
                                 ));
                             } else {
@@ -896,7 +784,7 @@ impl ClientCtx {
                 } else {
                     self.deferred_subs_batch.clear();
                 }
-                self.pump_out(con, deadlines)?;
+                self.encode_out(con, deadlines)?;
             }
         }
         Ok(())
@@ -943,7 +831,7 @@ impl ClientCtx {
                             match secret {
                                 None => {
                                     debug!("denied, no stored secret for {}", resolver);
-                                    self.out.push_back(OutItem::Msg(From::Denied(path)));
+                                    self.out.push(OutItem::Msg(From::Denied(path)));
                                 }
                                 Some(secret) => match check_token(
                                     token,
@@ -959,8 +847,7 @@ impl ClientCtx {
                                     }
                                     Ok((false, _)) => {
                                         debug!("subscribe permission denied");
-                                        self.out
-                                            .push_back(OutItem::Msg(From::Denied(path)));
+                                        self.out.push(OutItem::Msg(From::Denied(path)));
                                     }
                                     Ok((true, permissions)) => {
                                         self.subscribe(
@@ -994,7 +881,7 @@ impl ClientCtx {
                     push_writes(&mut self.write_batches, &mut self.blocked_sends);
                     self.drain_updates_locked(&mut *pb, updates, &mut gc);
                     unsubscribe(&mut *pb, self.client, id);
-                    self.out.push_back(OutItem::Msg(From::Unsubscribed(id)));
+                    self.out.push(OutItem::Msg(From::Unsubscribed(id)));
                 }
             }
         }
@@ -1018,7 +905,7 @@ impl ClientCtx {
         let r = self.handle_batch_inner(deadlines, updates);
         push_writes(&mut self.write_batches, &mut self.blocked_sends);
         r?;
-        self.pump_out(con, deadlines)?;
+        self.encode_out(con, deadlines)?;
         self.pending_receipts.inner_mut().extend(self.wait_write_res.drain(..).map(
             |(id, wid, rx)| {
                 Box::pin(async move {
@@ -1049,7 +936,7 @@ impl ClientCtx {
         } else {
             self.stage_update(None, u, &mut gc);
         }
-        self.pump_out(con, deadlines)
+        self.encode_out(con, deadlines)
     }
 
     async fn run(
@@ -1112,27 +999,19 @@ impl ClientCtx {
                 let shutting_down = TArc::count(&deadlines) == 1;
                 let receipts_full =
                     self.pending_receipts.inner().len() >= MAX_PENDING_RECEIPTS;
-                let pause_updates = !self.out.is_empty() || write_con.bytes_queued() > 0;
+                let pause_updates = write_con.bytes_queued() > 0;
                 select_biased! {
                     r = flush(&mut write_con).fuse() => {
                         r?;
-                        self.on_con_flushed(write_con.bytes_written(), &deadlines);
-                        self.pump_out(&mut write_con, &deadlines)?;
+                        deadlines.mark_flushed(self.queued_seq);
                     },
                     _ = hb.tick().fuse() => {
-                        self.reap_written(write_con.bytes_written(), &deadlines);
                         let shutting_down = TArc::count(&deadlines) == 1;
                         if !shutting_down
                             && !self.msg_sent
-                            && self.out.is_empty()
                             && write_con.bytes_queued() == 0
                         {
-                            queue_msg(
-                                &mut write_con,
-                                &mut self.pending_wire_bytes,
-                                &mut self.flushed_target,
-                                &publisher::From::Heartbeat,
-                            )?;
+                            write_con.queue_send(&publisher::From::Heartbeat)?;
                         }
                         self.msg_sent = false;
                         let now = Instant::now();
@@ -1154,9 +1033,9 @@ impl ClientCtx {
                         self.handle_deferred_sub(&mut write_con, &deadlines, &mut updates, s)?,
                     () = next_receipt(&mut self.pending_receipts, &mut receipts).fuse() => {
                         for m in receipts.drain(..) {
-                            self.out.push_back(OutItem::Msg(m));
+                            write_con.queue_send(&m)?;
+                            self.msg_sent = true;
                         }
-                        self.pump_out(&mut write_con, &deadlines)?;
                     },
                     r = read_from_subscriber(
                         &mut read_con,
@@ -1194,7 +1073,8 @@ pub(super) async fn start(
     max_clients: usize,
     slack: usize,
 ) {
-    let hello_sem = Arc::new(Semaphore::new(max_clients.clamp(64, 256)));
+    let hello_sem =
+        Arc::new(Semaphore::new(max_clients.clamp(64, Semaphore::MAX_PERMITS)));
     let mut stop = stop.fuse();
     let stopped = loop {
         select_biased! {
@@ -1541,7 +1421,7 @@ mod test {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn drain_updates_stages_under_lock_and_bounds_write_buffer() -> Result<()> {
+    async fn drain_updates_stages_under_lock_and_encodes_outside() -> Result<()> {
         let env = InternalOnly::new().await?;
         let pb = env.publisher().clone();
         let secrets = pb.0.lock().resolver.secrets();
@@ -1550,11 +1430,13 @@ mod test {
             ClientCtx::new(clid, secrets, pb.downgrade(), DesiredAuth::Anonymous, None);
         let (mut tx, mut rx) = channel(16);
         let deadlines = Deadlines::new();
-        let big = Value::from(Bytes::from(vec![0u8; 4 * 1024 * 1024]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        deadlines.push(10, deadline);
+        let chunk = Value::from(Bytes::from(vec![0u8; 64 * 1024]));
         let id = Id::new();
         for seq in 1..=10u64 {
             let mut up = Update::new();
-            up.updates.push(publisher::From::Update(id, big.clone()));
+            up.updates.push(publisher::From::Update(id, chunk.clone()));
             tx.try_send((seq, up)).unwrap();
         }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1581,61 +1463,12 @@ mod test {
             assert_eq!(ctx.out.len(), 10);
         }
 
-        ctx.pump_out(&mut write_con, &deadlines)?;
-        assert!(
-            write_con.bytes_queued() <= 4 * 1024 * 1024 + 1024,
-            "pump_out buffered {} bytes without bound",
-            write_con.bytes_queued()
-        );
-        assert!(
-            !ctx.out.is_empty(),
-            "pump_out should leave remaining updates unencoded while write_con is full"
-        );
+        ctx.encode_out(&mut write_con, &deadlines)?;
+        assert!(ctx.out.is_empty());
+        assert!(write_con.bytes_queued() >= 10 * 64 * 1024);
+        assert_eq!(ctx.queued_seq, 10);
+        assert_eq!(deadlines.earliest(), Some(deadline));
         write_con.abort();
-
-        // Single large Update containing many messages must also chunk at OUT_FLUSH_BYTES
-        // and keep its sequence deadline active until the final message is encoded.
-        let mut ctx2 = ClientCtx::new(
-            ClId::new(),
-            pb.0.lock().resolver.secrets(),
-            pb.downgrade(),
-            DesiredAuth::Anonymous,
-            None,
-        );
-        let (mut tx2, mut rx2) = channel(4);
-        let deadlines2 = Deadlines::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        deadlines2.push(1, deadline);
-        let chunk = Value::from(Bytes::from(vec![0u8; 64 * 1024]));
-        let mut single_batch = Update::new();
-        for _ in 0..400 {
-            single_batch.updates.push(publisher::From::Update(id, chunk.clone()));
-        }
-        tx2.try_send((1, single_batch)).unwrap();
-        let (_peer2, server2) = tokio::try_join!(TcpStream::connect(addr), async {
-            listener.accept().await.map(|(s, _)| s)
-        })?;
-        let (_read_con2, mut write_con2) =
-            Channel::new::<ServerCtx, TcpStream>(None, server2).split();
-        {
-            let mut guard = pb.0.lock();
-            ctx2.drain_updates_locked(&mut *guard, &mut rx2, &mut gc);
-            assert_eq!(write_con2.bytes_queued(), 0);
-            assert_eq!(ctx2.out.len(), 1);
-        }
-        ctx2.pump_out(&mut write_con2, &deadlines2)?;
-        assert!(
-            write_con2.bytes_queued() <= OUT_FLUSH_BYTES + 64 * 1024 + 1024,
-            "single large Update buffered {} bytes without chunking",
-            write_con2.bytes_queued()
-        );
-        assert!(
-            matches!(ctx2.out.front(), Some(OutItem::Msgs { pos, msgs, .. }) if *pos > 0 && *pos < msgs.len()),
-            "single large Update did not pause mid-batch"
-        );
-        assert_eq!(ctx2.queued_seq, 0);
-        assert_eq!(deadlines2.earliest(), Some(deadline));
-        write_con2.abort();
         Ok(())
     }
 

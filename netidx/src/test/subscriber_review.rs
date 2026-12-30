@@ -979,8 +979,8 @@ async fn far_publisher(
     Ok(pb)
 }
 
-/// 20 MB of values take the client 4 s to load. Meanwhile a small one is updated by one
-/// commit with a timeout of 1 s, and what was queued before that counts.
+/// 20 MB of values take the client 4 s to load. Meanwhile a small one is updated with a
+/// timeout of 1 s until the send queue backs up, and what was queued before that counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_client_is_cut_off_even_if_it_is_still_reading() -> Result<()> {
     let env = crate::InternalOnly::new().await?;
@@ -995,15 +995,36 @@ async fn a_slow_client_is_cut_off_even_if_it_is_still_reading() -> Result<()> {
     pb.flushed().await;
     let clock_sub =
         env.subscriber().subscribe_nondurable_one(Path::from("/clock"), None).await?;
-    let rows = env.subscriber().subscribe_nondurable(paths.into_iter(), Some(TO));
+    let rows = async {
+        let mut tasks = Vec::new();
+        for chunk in paths.chunks(20) {
+            let sub = env.subscriber().clone();
+            let chunk = chunk.to_vec();
+            tasks.push(task::spawn(async move {
+                sub.subscribe_nondurable(chunk.into_iter(), Some(TO))
+                    .await
+                    .filter(|(_, r)| future::ready(r.is_ok()))
+                    .count()
+                    .await
+            }));
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut loaded = 0;
+        for t in tasks {
+            loaded += t.await.unwrap();
+        }
+        loaded
+    };
     let update = async {
         time::sleep(Duration::from_secs(1)).await;
-        let mut b = pb.start_batch();
-        clock.update(&mut b, 1u64);
-        b.commit(Some(Duration::from_secs(1))).await;
+        for i in 1..=10u64 {
+            let mut b = pb.start_batch();
+            clock.update(&mut b, i);
+            b.commit(Some(Duration::from_secs(1))).await;
+            time::sleep(Duration::from_millis(100)).await;
+        }
     };
-    let (rows, ()) = tokio::join!(rows, update);
-    let loaded = rows.filter(|(_, r)| future::ready(r.is_ok())).count().await;
+    let (loaded, ()) = tokio::join!(rows, update);
     assert!(loaded > 0 && loaded < 200, "{loaded} values were loaded");
     assert_eq!(clock_sub.last(), Event::Unsubscribed);
     Ok(())
