@@ -770,6 +770,17 @@ fn sim_seed_that_uses_a_server_it_was_not_referred_to() {
 }
 
 #[test]
+fn sim_seeds_from_overnight_hammer() {
+    assert_seeds_pass(&[
+        7467151, 25291699, 31981906, 34209356, 37493394, 39770395, 43503583, 49255831,
+        59867297, 61168002, 74671620, 75997619, 78309544,
+    ]);
+    for seed in [10210401, 10746700, 35136024, 37925741, 40078275] {
+        run_plan(seed, false, true).unwrap();
+    }
+}
+
+#[test]
 fn sim_seed_replays_identically() {
     for seed in [0, 7, 42, 922, 2137] {
         let w1 =

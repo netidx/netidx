@@ -769,9 +769,7 @@ impl Domain {
         path: &Path,
         hops: usize,
     ) -> Option<BTreeSet<usize>> {
-        let hung = |h: &usize| {
-            self.hosts[*h].up.is_some() && self.hosts[*h].link == Link::Frozen
-        };
+        let hung = |h: &usize| self.hosts[*h].link == Link::Frozen;
         if hops > MOUNTS.len() || from.iter().any(hung) {
             return None;
         }

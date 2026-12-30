@@ -548,14 +548,7 @@ fn plain_published_reply_from_reachable_default_member_readds_keeper() {
     // on a plain wave, r1 must be added to the key's group rather than unpublished.
     let cur_seq = core.desired_seq(&key).unwrap();
     core.members.get_mut(&r1).unwrap().unavailable = None;
-    let item = WaveItem {
-        req: None,
-        seq: cur_seq,
-        msg: ToWrite::Publish(key.path.clone()),
-        key: Some(key.clone()),
-        hop_gen: 0,
-        settled_for_caller: true,
-    };
+    let msg = ToWrite::Publish(key.path.clone());
     let mut next_hops: LPooled<Vec<(Target, WaveItem)>> = LPooled::take();
     let mut dirty: LPooled<Vec<Path>> = LPooled::take();
     let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
@@ -563,7 +556,9 @@ fn plain_published_reply_from_reachable_default_member_readds_keeper() {
         now,
         r1,
         &Target::Default,
-        &item,
+        &key,
+        cur_seq,
+        &msg,
         &mut next_hops,
         &mut dirty,
         &mut unpubs,
@@ -763,14 +758,7 @@ fn stale_hop_publish_acceptance_unpublishes_untracked_member() {
         .published
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
 
-    let item = WaveItem {
-        req: None,
-        seq: 1,
-        msg: ToWrite::Publish(key.path.clone()),
-        key: Some(key.clone()),
-        hop_gen: 1,
-        settled_for_caller: true,
-    };
+    let msg = ToWrite::Publish(key.path.clone());
     let mut next_hops: LPooled<Vec<(Target, WaveItem)>> = LPooled::take();
     let mut dirty: LPooled<Vec<Path>> = LPooled::take();
     let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
@@ -778,7 +766,9 @@ fn stale_hop_publish_acceptance_unpublishes_untracked_member() {
         now,
         r1,
         &Target::Default,
-        &item,
+        &key,
+        1,
+        &msg,
         &mut next_hops,
         &mut dirty,
         &mut unpubs,
@@ -814,14 +804,7 @@ fn plain_published_reply_drops_dead_unreferred_child_on_replace() {
         .published
         .insert(key.clone(), (1, ToWrite::Publish(key.path.clone())));
 
-    let item = WaveItem {
-        req: None,
-        seq: 1,
-        msg: ToWrite::Publish(key.path.clone()),
-        key: Some(key.clone()),
-        hop_gen: 1,
-        settled_for_caller: true,
-    };
+    let msg = ToWrite::Publish(key.path.clone());
     let mut next_hops: LPooled<Vec<(Target, WaveItem)>> = LPooled::take();
     let mut dirty: LPooled<Vec<Path>> = LPooled::take();
     let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
@@ -829,7 +812,9 @@ fn plain_published_reply_drops_dead_unreferred_child_on_replace() {
         now,
         h3,
         &Target::Cluster(MemberSet::from_slice(&[h3])),
-        &item,
+        &key,
+        1,
+        &msg,
         &mut next_hops,
         &mut dirty,
         &mut unpubs,

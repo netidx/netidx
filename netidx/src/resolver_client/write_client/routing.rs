@@ -131,6 +131,58 @@ impl Core {
         removed
     }
 
+    pub(super) fn add_to_holding(
+        &mut self,
+        addr: SocketAddr,
+        key: PubKey,
+        seq: u64,
+        msg: ToWrite,
+    ) {
+        if let Some(con) = self.members.get_mut(&addr) {
+            con.holding.insert(key.clone(), (seq, msg));
+        }
+        let holders = self.migrating.entry(key).or_insert_with(LPooled::take);
+        if !holders.contains(&addr) {
+            holders.push(addr);
+        }
+    }
+
+    fn member_holds_under_prefix(&self, addr: SocketAddr, prefix: &Path) -> bool {
+        self.members.get(&addr).is_some_and(|con| {
+            con.holding
+                .keys()
+                .any(|k| self.member_prefix_matches_path(addr, prefix, &k.path))
+                || con.groups.iter().any(|gid| {
+                    self.groups.get(gid).is_some_and(|g| {
+                        g.published.keys().any(|k| {
+                            self.member_prefix_matches_path(addr, prefix, &k.path)
+                        })
+                    })
+                })
+        })
+    }
+
+    fn strand_key(
+        &mut self,
+        now: Instant,
+        key: &PubKey,
+        seq: u64,
+        referrer: Option<SocketAddr>,
+        extra_unpubs: &mut LPooled<Vec<(SocketAddr, PubKey, u64)>>,
+    ) {
+        self.move_desired_to_group(
+            now,
+            key,
+            self.stranded_group,
+            None,
+            referrer,
+            extra_unpubs,
+        );
+        self.release_migrating(now, key, seq, extra_unpubs);
+        self.referral_hops.remove(key);
+        self.schedule_stranded_retry(now);
+    }
+
     pub(super) fn release_migrating(
         &mut self,
         now: Instant,
@@ -144,6 +196,8 @@ impl Core {
         let Some(mut holders) = self.migrating.remove(key) else { return };
         let still_desired = self.desired.contains_key(key);
         let walk = still_desired.then(|| self.walk_path(now, &key.path));
+        let accepted_in_group =
+            still_desired && self.key_accepted_by_live_member_in_group(now, key, seq);
         let mut kept: LPooled<Vec<SocketAddr>> = LPooled::take();
         for addr in holders.drain(..) {
             let in_group =
@@ -156,11 +210,11 @@ impl Core {
                         && c.may_have_key(key)
                         && !c.refused.contains_key(key)
                 })
-                && ((w.default_cut_off
-                    && self.is_behind_cut_off_default(now, addr, &key.path))
-                    || (!w.default_cut_off
-                        && w.behind_cut_off.contains(&addr)
-                        && self.member_live_referral(now, addr, &key.path).is_none()))
+                && self.member_confirmed_referral(now, addr, &key.path).is_none()
+                && (!accepted_in_group
+                    || (w.default_cut_off
+                        && self.is_behind_cut_off_default(now, addr, &key.path))
+                    || (!w.default_cut_off && w.behind_cut_off.contains(&addr)))
             {
                 kept.push(addr);
                 continue;
@@ -311,13 +365,45 @@ impl Core {
         self.walk_from(now, self.default_set.clone(), path)
     }
 
+    pub(super) fn lookup_last_referral(
+        &self,
+        addr: SocketAddr,
+        path: &Path,
+    ) -> Option<(&str, &MemberSet)> {
+        if let Some(con) = self.members.get(&addr) {
+            if !con.referred.is_empty() {
+                let mount = con.mount.as_ref().unwrap_or(&self.default_ref.path);
+                return con.referred.lookup_any(mount, path);
+            }
+            if con.unavailable.is_none() && !con.reconnecting {
+                return None;
+            }
+        }
+        let (mount_opt, referred) = self.last_referrals.get(&addr)?;
+        let mount = mount_opt.as_ref().unwrap_or(&self.default_ref.path);
+        referred.lookup_any(mount, path)
+    }
+
+    pub(super) fn schedule_stranded_retry(&mut self, now: Instant) {
+        let g = self.groups.get_mut(&self.stranded_group).unwrap();
+        if g.retry_at.is_none() {
+            g.schedule_retry(now);
+        }
+    }
+
+    pub(super) fn bump_referral_hops(&mut self, key: &PubKey) -> usize {
+        let hops = self.referral_hops.entry(key.clone()).or_insert(0);
+        *hops = hops.saturating_add(1);
+        *hops as usize
+    }
+
     pub(super) fn is_behind_cut_off_default(
         &self,
         now: Instant,
         addr: SocketAddr,
         path: &Path,
     ) -> bool {
-        if self.member_live_referral(now, addr, path).is_some() {
+        if self.member_confirmed_referral(now, addr, path).is_some() {
             return false;
         }
         let mut bq: LPooled<VecDeque<SocketAddr>> = LPooled::take();
@@ -327,9 +413,7 @@ impl Core {
             bq.push_back(m);
         }
         while let Some(u) = bq.pop_front() {
-            let Some(con) = self.members.get(&u) else { continue };
-            let mount = con.mount.as_ref().unwrap_or(&self.default_ref.path);
-            if let Some((_, next_set)) = con.referred.lookup_any(mount, path) {
+            if let Some((_, next_set)) = self.lookup_last_referral(u, path) {
                 for &m in next_set.iter() {
                     if m == addr {
                         return true;
@@ -358,16 +442,21 @@ impl Core {
         if self.group_contains(cur_gid, addr) {
             return false;
         }
-        if !self
-            .members
-            .get(&addr)
-            .is_some_and(|c| c.unavailable.is_none() && c.may_have_key(key))
-        {
+        if !self.members.get(&addr).is_some_and(|c| {
+            c.unavailable.is_none() && c.may_have_key(key) && !c.refused.contains_key(key)
+        }) {
             return false;
         }
-        if !self.walk_path(now, &key.path).default_cut_off
-            || !self.is_behind_cut_off_default(now, addr, &key.path)
-        {
+        let walk = self.walk_path(now, &key.path);
+        let behind = |m: SocketAddr| {
+            walk.cut_off
+                && ((walk.default_cut_off
+                    && self.is_behind_cut_off_default(now, m, &key.path))
+                    || (!walk.default_cut_off
+                        && walk.behind_cut_off.contains(&m)
+                        && self.member_confirmed_referral(now, m, &key.path).is_none()))
+        };
+        if !behind(addr) {
             return false;
         }
         let cur_target = self.groups[&cur_gid].target.clone();
@@ -386,7 +475,7 @@ impl Core {
                             && c.may_have_key(key)
                             && !c.refused.contains_key(key)
                     })
-                    && self.is_behind_cut_off_default(now, m, &key.path)
+                    && behind(m)
                 {
                     next.push(m);
                 }
@@ -397,6 +486,62 @@ impl Core {
         self.move_desired_to_group(now, key, new_gid, None, None, extra_unpubs);
         dirty.push(key.path.clone());
         true
+    }
+
+    pub(super) fn hold_cut_off_acceptor(
+        &mut self,
+        now: Instant,
+        addr: SocketAddr,
+        key: &PubKey,
+        dirty: &mut LPooled<Vec<Path>>,
+    ) -> bool {
+        let Some((cur_gid, _, cur_seq, cur_msg)) = self.desired_seq_msg(key) else {
+            return false;
+        };
+        if self.group_contains(cur_gid, addr) {
+            return false;
+        }
+        if !self.members.get(&addr).is_some_and(|c| {
+            c.unavailable.is_none() && c.may_have_key(key) && !c.refused.contains_key(key)
+        }) || self.member_confirmed_referral(now, addr, &key.path).is_some()
+        {
+            return false;
+        }
+        let walk = self.walk_path(now, &key.path);
+        if !walk.cut_off || self.key_accepted_by_live_member_in_group(now, key, cur_seq) {
+            return false;
+        }
+        self.add_to_holding(addr, key.clone(), cur_seq, cur_msg);
+        dirty.push(key.path.clone());
+        true
+    }
+
+    pub(super) fn should_rescue_cut_off_unpub(
+        &self,
+        now: Instant,
+        addr: SocketAddr,
+        key: &PubKey,
+    ) -> Option<(u64, ToWrite, bool)> {
+        let (cur_gid, _, seq, msg) = self.desired_seq_msg(key)?;
+        let con = self.members.get(&addr)?;
+        let mount = con.mount.as_ref().unwrap_or(&self.default_ref.path);
+        if !con.may_have_key(key)
+            || con.refused.contains_key(key)
+            || con.referred.lookup_confirmed(now, mount, &key.path).is_some()
+        {
+            return None;
+        }
+        let walk = self.walk_path(now, &key.path);
+        if !walk.cut_off {
+            return None;
+        }
+        let behind = (walk.default_cut_off
+            && self.is_behind_cut_off_default(now, addr, &key.path))
+            || (!walk.default_cut_off && walk.behind_cut_off.contains(&addr));
+        if !behind && self.key_accepted_by_live_member_in_group(now, key, seq) {
+            return None;
+        }
+        Some((seq, msg, self.group_contains(cur_gid, addr)))
     }
 
     pub(super) fn walk_for_key(
@@ -463,17 +608,21 @@ impl Core {
                     }
                 }
             }
-            let has_down_ref = |c: &MemberCon| {
+            let has_down_ref = |addr: SocketAddr, c: &MemberCon| {
                 let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
-                c.referred
-                    .lookup_any(mount, path)
-                    .is_some_and(|(rp, _)| !(is_child_ref && rp == "/"))
+                let found = if !c.referred.is_empty() {
+                    c.referred.lookup_any(mount, path)
+                } else {
+                    self.lookup_last_referral(addr, path)
+                };
+                found.is_some_and(|(rp, _)| !(is_child_ref && rp == "/"))
             };
             let down_has_ref = !any_confirmed_up
-                && (cluster_failed.iter().any(|&(_, c)| has_down_ref(c))
-                    || connected.iter().any(|&(_, c)| {
+                && (cluster_failed.iter().any(|&(a, c)| has_down_ref(a, c))
+                    || connected.iter().any(|&(a, c)| {
                         let mount = c.mount.as_ref().unwrap_or(&self.default_ref.path);
-                        c.referred.lookup(now, mount, path).is_none() && has_down_ref(c)
+                        c.referred.lookup(now, mount, path).is_none()
+                            && has_down_ref(a, c)
                     }));
             if !any_not_down || down_has_ref {
                 for (addr, _) in unconfirmed {
@@ -586,9 +735,7 @@ impl Core {
                 bq.push_back(addr);
             }
             while let Some(u) = bq.pop_front() {
-                let Some(con) = self.members.get(&u) else { continue };
-                let mount = con.mount.as_ref().unwrap_or(&self.default_ref.path);
-                if let Some((_, next_set)) = con.referred.lookup_any(mount, path) {
+                if let Some((_, next_set)) = self.lookup_last_referral(u, path) {
                     for &m in next_set.iter() {
                         if !behind_cut_off.contains(&m) {
                             behind_cut_off.push(m);
@@ -745,7 +892,9 @@ impl Core {
         if walk.cycle {
             let mut ignored: LPooled<Vec<Path>> = LPooled::take();
             for &m in walk.reached.iter() {
-                self.clear_member_referred(m, &key.path, &mut ignored);
+                if !self.is_member_failed(m) && !self.is_member_reconnecting(m) {
+                    self.clear_member_referred(m, &key.path, &mut ignored);
+                }
             }
             return Target::Default;
         }
@@ -791,20 +940,7 @@ impl Core {
 
         match decision {
             TargetDecision::Stranded => {
-                self.move_desired_to_group(
-                    now,
-                    key,
-                    self.stranded_group,
-                    None,
-                    referrer,
-                    extra_unpubs,
-                );
-                self.release_migrating(now, key, seq, extra_unpubs);
-                self.groups
-                    .get_mut(&self.stranded_group)
-                    .unwrap()
-                    .retry_at
-                    .get_or_insert(now + RETRY_DELAY);
+                self.strand_key(now, key, seq, referrer, extra_unpubs);
                 (None, true)
             }
             TargetDecision::Keep => (None, false),
@@ -816,21 +952,10 @@ impl Core {
                         added.push(m);
                     }
                 }
-                if !allow_hop && !added.is_empty() {
-                    self.move_desired_to_group(
-                        now,
-                        key,
-                        self.stranded_group,
-                        None,
-                        referrer,
-                        extra_unpubs,
-                    );
-                    self.release_migrating(now, key, seq, extra_unpubs);
-                    self.groups
-                        .get_mut(&self.stranded_group)
-                        .unwrap()
-                        .retry_at
-                        .get_or_insert(now + RETRY_DELAY);
+                if !added.is_empty()
+                    && (!allow_hop || self.bump_referral_hops(key) > MAX_REFERRALS)
+                {
+                    self.strand_key(now, key, seq, referrer, extra_unpubs);
                     return (None, true);
                 }
                 let new_gid = self.ensure_group(new_target.clone());
@@ -948,20 +1073,7 @@ impl Core {
                     self.next_hop_gen += 1;
                     let hop_gen = self.next_hop_gen;
                     self.desired.get_mut(&key).unwrap().hop_gen = hop_gen;
-                    self.move_desired_to_group(
-                        now,
-                        &key,
-                        self.stranded_group,
-                        None,
-                        None,
-                        &mut extra_unpubs,
-                    );
-                    self.release_migrating(now, &key, seq, &mut extra_unpubs);
-                    self.groups
-                        .get_mut(&self.stranded_group)
-                        .unwrap()
-                        .retry_at
-                        .get_or_insert(now + RETRY_DELAY);
+                    self.strand_key(now, &key, seq, None, &mut extra_unpubs);
                     dirty.push(key.path.clone());
                 }
                 TargetDecision::Move(new_target) => {
@@ -983,6 +1095,17 @@ impl Core {
                                 to_send.push(m);
                             }
                         }
+                    }
+                    if !to_send.is_empty()
+                        && cur_target != Target::Stranded
+                        && self.bump_referral_hops(&key) > MAX_REFERRALS
+                    {
+                        self.next_hop_gen += 1;
+                        let hop_gen = self.next_hop_gen;
+                        self.desired.get_mut(&key).unwrap().hop_gen = hop_gen;
+                        self.strand_key(now, &key, seq, None, &mut extra_unpubs);
+                        dirty.push(key.path.clone());
+                        continue;
                     }
                     let new_gid = self.ensure_group(new_target.clone());
                     self.next_hop_gen += 1;
@@ -1026,6 +1149,9 @@ impl Core {
             }
         }
 
+        if self.groups[&self.stranded_group].published.is_empty() {
+            self.groups.get_mut(&self.stranded_group).unwrap().retry_at = None;
+        }
         self.ensure_failed_retries(now, &mut ensure_retry);
         self.unpublish_batch(now, &mut extra_unpubs, out);
         if !dirty.is_empty() {
@@ -1496,11 +1622,10 @@ impl Core {
                 };
                 if !launched {
                     for &m in self.target_members(&p.probe_target).iter() {
-                        if self
-                            .members
-                            .get(&m)
-                            .is_some_and(|c| c.unavailable.is_none() && !c.reconnecting)
-                            && !self.has_any_reclaim_probe_for_member(m, &p.prefix)
+                        if self.members.get(&m).is_some_and(|c| {
+                            !matches!(c.unavailable, Some(Unavailable::Failed(_)))
+                                && !c.reconnecting
+                        }) && !self.has_any_reclaim_probe_for_member(m, &p.prefix)
                             && let Some(con) = self.members.get_mut(&m)
                             && con.referred.remove_if_stale(&p.prefix)
                             && !stale_cleared.contains(&p.prefix)
@@ -1653,6 +1778,7 @@ impl Core {
             replied_members: LPooled::take(),
             accepted_by: LPooled::take(),
             referred_to: LPooled::take(),
+            changed_prefixes: LPooled::take(),
         };
         self.launch_wave(
             now,
@@ -1864,13 +1990,17 @@ impl Core {
         // Collect sibling live referrals so a newly connected or recovered member
         // inherits stale assumptions while its 1-path probe is in flight (avoiding a
         // stampede onto a member that agrees with its siblings).
+        let member_mount = self.members.get(&addr).and_then(|c| c.mount.clone());
         let mut sibling_refs: LPooled<Vec<(Path, MemberSet)>> = LPooled::take();
         for &m in probe_members.iter() {
-            if m == addr || self.is_member_failed(m) {
+            if m == addr || self.is_member_failed(m) || self.is_member_reconnecting(m) {
                 continue;
             }
             if let Some(con) = self.members.get(&m) {
                 for (p, set) in con.referred.live_entries(now) {
+                    if &*p == "/" && (con.mount.is_none() || con.mount != member_mount) {
+                        continue;
+                    }
                     if !set.contains(&addr)
                         && !sibling_refs.iter().any(|(sp, _)| *sp == p)
                     {
@@ -1911,7 +2041,6 @@ impl Core {
                 con.referred.remove_if_stale(&p);
             }
         }
-        let member_mount = self.members.get(&addr).and_then(|c| c.mount.clone());
         for (p, set) in sibling_refs.drain(..) {
             let valid_for_mount = match &member_mount {
                 None => true,
@@ -1926,16 +2055,7 @@ impl Core {
             if !valid_for_mount {
                 continue;
             }
-            let holds_under_p = self.members.get(&addr).is_some_and(|con| {
-                con.groups.iter().any(|gid| {
-                    self.groups.get(gid).is_some_and(|g| {
-                        g.published
-                            .keys()
-                            .any(|k| self.member_prefix_matches_path(addr, &p, &k.path))
-                    })
-                })
-            });
-            if !holds_under_p
+            if !self.member_holds_under_prefix(addr, &p)
                 && self.has_any_reclaim_probe_for_member(addr, &p)
                 && let Some(con) = self.members.get_mut(&addr)
             {
@@ -1964,8 +2084,10 @@ impl Core {
         }
         self.default_ref = new_ref.clone();
         self.default_set = new_set.clone();
-        if old_ref.path != new_ref.path {
+        if old_ref.path != new_ref.path || old_set != new_set {
             self.remove_router_subtree(now, &Path::from("/"));
+        }
+        if old_ref.path != new_ref.path {
             self.router.remove_path(&old_ref.path);
         }
         self.router.set_default(new_ref);
@@ -1975,6 +2097,16 @@ impl Core {
         if old_set == new_set {
             return;
         }
+
+        self.referral_hops.clear();
+        self.groups.get_mut(&self.stranded_group).unwrap().retry_backoff = RETRY_DELAY;
+        let old_target = Target::Cluster(old_set.clone());
+        for w in self.waves.values_mut() {
+            if w.target == Target::Default {
+                w.target = old_target.clone();
+            }
+        }
+        self.pending_reclaim_probes.retain(|p| p.probe_target != Target::Default);
 
         let default_gid = self.default_group;
         let has_removed = old_set.iter().any(|m| !new_set.contains(m));
@@ -1999,6 +2131,83 @@ impl Core {
                 {
                     meta.group = default_gid;
                     def_g.insert_published(k, (s, m));
+                }
+            }
+        }
+
+        let mut removed_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
+        let mut dirty: LPooled<Vec<Path>> = LPooled::take();
+        if has_removed {
+            let mut stripped: LPooled<
+                Vec<(PubKey, u64, Target, SmallVec<[SocketAddr; 4]>)>,
+            > = LPooled::take();
+            for g in self.ordered_groups() {
+                let Target::Cluster(set) = &g.target else { continue };
+                if !set.iter().any(|m| old_set.contains(m) && !new_set.contains(m)) {
+                    continue;
+                }
+                for (key, (seq, _)) in g.published.iter() {
+                    let mut drop_addrs: SmallVec<[SocketAddr; 4]> = SmallVec::new();
+                    for &m in set.iter() {
+                        if old_set.contains(&m)
+                            && !new_set.contains(&m)
+                            && !self.is_behind_cut_off_default(now, m, &key.path)
+                        {
+                            drop_addrs.push(m);
+                        }
+                    }
+                    if drop_addrs.is_empty() {
+                        continue;
+                    }
+                    let remaining = set.without_addrs(&drop_addrs);
+                    let next_target = if remaining.is_empty() {
+                        Target::Default
+                    } else {
+                        self.target_for_set(remaining)
+                    };
+                    stripped.push((key.clone(), *seq, next_target, drop_addrs));
+                }
+            }
+            for (key, seq, next_target, drop_addrs) in stripped.drain(..) {
+                let new_gid = self.ensure_group(next_target);
+                let mut ignored: LPooled<Vec<(SocketAddr, PubKey, u64)>> =
+                    LPooled::take();
+                self.move_desired_to_group(now, &key, new_gid, None, None, &mut ignored);
+                for m in drop_addrs {
+                    self.remove_from_holding(m, &key);
+                    if let Some(con) = self.members.get_mut(&m) {
+                        con.refused.swap_remove(&key);
+                        if con.may_have_key(&key) {
+                            removed_unpubs.push((m, key.clone(), seq));
+                        }
+                    }
+                }
+                dirty.push(key.path);
+            }
+            if !self.migrating.is_empty() {
+                let mut mig_keys: LPooled<Vec<(PubKey, SocketAddr, u64)>> = self
+                    .migrating
+                    .iter()
+                    .flat_map(|(k, hs)| {
+                        hs.iter().filter_map(|&m| {
+                            (old_set.contains(&m)
+                                && !new_set.contains(&m)
+                                && !self.is_behind_cut_off_default(now, m, &k.path))
+                            .then(|| {
+                                let seq = self.desired_seq(k).unwrap_or(0);
+                                (k.clone(), m, seq)
+                            })
+                        })
+                    })
+                    .collect();
+                for (key, m, seq) in mig_keys.drain(..) {
+                    self.remove_from_holding(m, &key);
+                    if let Some(con) = self.members.get_mut(&m)
+                        && con.may_have_key(&key)
+                    {
+                        removed_unpubs.push((m, key.clone(), seq));
+                    }
+                    dirty.push(key.path);
                 }
             }
         }
@@ -2035,7 +2244,6 @@ impl Core {
             }
         }
 
-        let mut removed_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
         for &m in old_set.iter() {
             if !new_set.contains(&m) {
                 self.detach_group_from_member(m, default_gid);
@@ -2073,7 +2281,6 @@ impl Core {
             self.send_fire_and_forget(now, m, batch, out);
         }
 
-        let mut dirty: LPooled<Vec<Path>> = LPooled::take();
         let mut reprobe: LPooled<Vec<WaveItem>> = LPooled::take();
         for (key, seq, msg, hop_gen) in default_entries.drain(..) {
             dirty.push(key.path.clone());
@@ -2101,7 +2308,8 @@ impl Core {
         }
 
         let mut inherited: LPooled<Vec<Path>> = LPooled::take();
-        let mut old_live_refs: LPooled<Vec<(Path, MemberSet)>> = LPooled::take();
+        let mut old_live_refs: LPooled<Vec<(Path, Option<Path>, MemberSet)>> =
+            LPooled::take();
         for &m in old_set.iter() {
             if let Some(ps) = self.referred_by.get(&m) {
                 for p in ps.iter() {
@@ -2110,15 +2318,22 @@ impl Core {
                     }
                 }
             }
-            if let Some(con) = self.members.get(&m) {
+            if !self.is_member_failed(m)
+                && !self.is_member_reconnecting(m)
+                && let Some(con) = self.members.get(&m)
+            {
                 for (p, set) in con.referred.live_entries(now) {
-                    if !old_live_refs.iter().any(|(op, _)| *op == p) {
-                        old_live_refs.push((p, set.clone()));
+                    if !old_live_refs
+                        .iter()
+                        .any(|(op, om, _)| *op == p && *om == con.mount)
+                    {
+                        old_live_refs.push((p, con.mount.clone(), set.clone()));
                     }
                 }
             }
             if !new_set.contains(&m) {
                 self.referred_by.remove(&m);
+                self.last_referrals.remove(&m);
                 if let Some(con) = self.members.get_mut(&m) {
                     con.referred.clear();
                 }
@@ -2135,14 +2350,42 @@ impl Core {
             }
             let prefixes = self.reclaim_prefixes_for(now, &Target::Default);
             self.probe_reclaim_prefixes(now, &prefixes, Target::Default, None, out);
-            for (p, set) in old_live_refs.drain(..) {
+            for (p, src_mount, set) in old_live_refs.drain(..) {
                 for &m in new_set.iter() {
-                    if !set.contains(&m)
-                        && self.has_any_reclaim_probe_for_member(m, &p)
-                        && let Some(con) = self.members.get_mut(&m)
+                    if old_set.contains(&m)
+                        || set.contains(&m)
+                        || !self.has_any_reclaim_probe_for_member(m, &p)
+                        || self.member_holds_under_prefix(m, &p)
                     {
-                        con.referred.insert_stale_if_absent(p.clone(), set.clone());
+                        continue;
                     }
+                    if let Some(con) = self.members.get_mut(&m) {
+                        let valid_for_mount = if &*p == "/" {
+                            src_mount.is_some()
+                                && con.mount == src_mount
+                                && con.mount.as_deref() != Some("/")
+                        } else {
+                            con.mount
+                                .as_ref()
+                                .is_none_or(|mt| Path::is_parent(mt, &p) && *p != **mt)
+                        };
+                        if valid_for_mount {
+                            con.referred.insert_stale_if_absent(p.clone(), set.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for &m in new_set.iter() {
+            let mut stale: LPooled<Vec<Path>> = LPooled::take();
+            if let Some(con) = self.members.get(&m) {
+                con.referred.stale_prefixes(&mut stale);
+            }
+            for p in stale.drain(..) {
+                if !self.has_any_reclaim_probe_for_member(m, &p)
+                    && let Some(con) = self.members.get_mut(&m)
+                {
+                    con.referred.remove_if_stale(&p);
                 }
             }
         }
@@ -2291,19 +2534,24 @@ impl Core {
         &mut self,
         now: Instant,
         member_addr: SocketAddr,
-        wave: &mut Wave,
+        wave_id: WaveId,
         replies: &mut GPooled<Vec<FromWrite>>,
         out: &mut Vec<Output>,
     ) {
-        {
+        let (sample_key, sample_seq, wave_op, rc_prefix) = {
+            let Some(wave) = self.waves.get_mut(&wave_id) else { return };
             let rc = wave.reclaim.as_mut().unwrap();
             if !rc.replied_members.contains(&member_addr) {
                 rc.replied_members.push(member_addr);
             }
-        }
+            (
+                wave.items.first().and_then(|it| it.key.clone()),
+                wave.items.first().map(|it| it.seq),
+                wave.wire_op,
+                rc.prefix.clone(),
+            )
+        };
         let Some(reply) = replies.drain(..).next() else { return };
-        let sample_key = wave.items.first().and_then(|it| it.key.clone());
-        let wave_op = wave.wire_op;
         match reply {
             FromWrite::Referral(raw) => {
                 if let Some(key) = &sample_key {
@@ -2313,45 +2561,69 @@ impl Core {
                     return;
                 }
                 let r = Arc::new(Referral::from(raw));
-                self.record_referral_no_reconcile(now, member_addr, &r, out);
+                let changed =
+                    self.record_referral_no_reconcile(now, member_addr, &r, out);
+                let mut cleared_stale: LPooled<Vec<Path>> = LPooled::take();
                 if let Some(key) = &sample_key
-                    && Path::levels(&r.path)
-                        <= Path::levels(&wave.reclaim.as_ref().unwrap().prefix)
+                    && Path::levels(&r.path) <= Path::levels(&rc_prefix)
                 {
                     let default_path = &self.default_ref.path;
-                    let mut ignored: LPooled<Vec<Path>> = LPooled::take();
                     if let Some(con) = self.members.get_mut(&member_addr) {
                         let mount = con.mount.as_ref().unwrap_or(default_path);
-                        con.referred.clear_stale_for_path(mount, &key.path, &mut ignored);
+                        con.referred.clear_stale_for_path(
+                            mount,
+                            &key.path,
+                            &mut cleared_stale,
+                        );
                     }
                 }
-                let rc = wave.reclaim.as_mut().unwrap();
-                if !rc.referred_to.iter().any(|prev| referral_same(prev, &r)) {
-                    rc.referred_to.push(r);
+                if let Some(wave) = self.waves.get_mut(&wave_id)
+                    && let Some(rc) = wave.reclaim.as_mut()
+                {
+                    if changed && !rc.changed_prefixes.contains(&r.path) {
+                        rc.changed_prefixes.push(r.path.clone());
+                    }
+                    for cp in cleared_stale.drain(..) {
+                        if !rc.changed_prefixes.contains(&cp) {
+                            rc.changed_prefixes.push(cp);
+                        }
+                    }
+                    if !rc.referred_to.iter().any(|prev| referral_same(prev, &r)) {
+                        rc.referred_to.push(r);
+                    }
                 }
             }
             FromWrite::Published => {
                 if let Some(key) = &sample_key {
+                    self.referral_hops.remove(key);
                     let mut ignored: LPooled<Vec<Path>> = LPooled::take();
                     self.clear_member_referred(member_addr, &key.path, &mut ignored);
-                    if let Some(seq) = wave.items.first().map(|it| it.seq) {
+                    if let Some(seq) = sample_seq {
                         self.mark_wire_accepted(key, member_addr, seq);
                         self.settle_pending_publish_for_key(now, key, seq, out);
                     }
                 }
-                let rc = wave.reclaim.as_mut().unwrap();
-                rc.served = true;
-                if !rc.accepted_by.contains(&member_addr) {
-                    rc.accepted_by.push(member_addr);
+                if let Some(wave) = self.waves.get_mut(&wave_id)
+                    && let Some(rc) = wave.reclaim.as_mut()
+                {
+                    rc.served = true;
+                    if !rc.accepted_by.contains(&member_addr) {
+                        rc.accepted_by.push(member_addr);
+                    }
                 }
             }
             FromWrite::Denied => {
                 if let Some(key) = &sample_key {
+                    self.referral_hops.remove(key);
                     self.mark_wire_rejected(key, member_addr, wave_op);
                     let mut ignored: LPooled<Vec<Path>> = LPooled::take();
                     self.clear_member_referred(member_addr, &key.path, &mut ignored);
                 }
-                wave.reclaim.as_mut().unwrap().served = true;
+                if let Some(wave) = self.waves.get_mut(&wave_id)
+                    && let Some(rc) = wave.reclaim.as_mut()
+                {
+                    rc.served = true;
+                }
             }
             _ => {
                 if let Some(key) = &sample_key {
@@ -2390,12 +2662,21 @@ impl Core {
         // that did not reply (e.g., skipped while lagged).
         let mut follow_up_probes: LPooled<Vec<(GroupId, Target, PubKey, u64, ToWrite)>> =
             LPooled::take();
+        let mut check_members: LPooled<Vec<SocketAddr>> = LPooled::take();
         for &m in self.target_members(&wave.target).iter() {
-            if self
-                .members
-                .get(&m)
-                .is_none_or(|c| c.unavailable.is_some() || c.reconnecting || c.lagged)
-            {
+            check_members.push(m);
+        }
+        for &m in rc.replied_members.iter() {
+            if !check_members.contains(&m) {
+                check_members.push(m);
+            }
+        }
+        for &m in check_members.iter() {
+            if self.members.get(&m).is_none_or(|c| {
+                matches!(c.unavailable, Some(Unavailable::Failed(_)))
+                    || c.reconnecting
+                    || c.lagged
+            }) {
                 continue;
             }
             let still_stale =
@@ -2506,6 +2787,7 @@ impl Core {
                     replied_members: LPooled::take(),
                     accepted_by: LPooled::take(),
                     referred_to: LPooled::take(),
+                    changed_prefixes: LPooled::take(),
                 };
                 self.launch_wave(
                     now,
@@ -2520,8 +2802,19 @@ impl Core {
             }
         }
 
+        let mut to_reconcile: LPooled<Vec<Path>> = LPooled::take();
         if !launched_hop {
-            self.reconcile_groups(now, Some(&rc.prefix), out);
+            to_reconcile.push(rc.prefix.clone());
+        }
+        for p in rc.changed_prefixes.drain(..) {
+            if (!launched_hop || !self.referral_prefix_matches_path(&rc.prefix, &p))
+                && !to_reconcile.contains(&p)
+            {
+                to_reconcile.push(p);
+            }
+        }
+        for p in to_reconcile.drain(..) {
+            self.reconcile_groups(now, Some(&p), out);
         }
         if !rc.accepted_by.is_empty()
             && let Some(key) = &sample_key

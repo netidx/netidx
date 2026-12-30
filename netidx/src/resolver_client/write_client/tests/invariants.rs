@@ -1057,14 +1057,6 @@ fn absorb_cut_off_acceptor_checks_group_contains_not_member_holds_key() {
         holders.push(old0);
         core.migrating.insert(key.clone(), holders);
 
-        let item = WaveItem {
-            req: None,
-            seq: 1,
-            msg,
-            key: Some(key.clone()),
-            hop_gen: 0,
-            settled_for_caller: true,
-        };
         let mut publish_hops: LPooled<Vec<(Target, WaveItem)>> = LPooled::take();
         let mut dirty: LPooled<Vec<Path>> = LPooled::take();
         let mut extra_unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
@@ -1072,7 +1064,9 @@ fn absorb_cut_off_acceptor_checks_group_contains_not_member_holds_key() {
             now,
             c0,
             &target,
-            &item,
+            &key,
+            1,
+            &msg,
             &mut publish_hops,
             &mut dirty,
             &mut extra_unpubs,
@@ -1871,14 +1865,6 @@ fn walk_callers_open_skipped_unconfirmed_siblings_without_merging_group() {
         let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
         core.desired.insert(key.clone(), DesiredMeta { group: cg, hop_gen: 0 });
         core.groups.get_mut(&cg).unwrap().insert_published(key.clone(), (1, msg.clone()));
-        let item = WaveItem {
-            req: None,
-            seq: 1,
-            msg: msg.clone(),
-            key: Some(key.clone()),
-            hop_gen: 0,
-            settled_for_caller: true,
-        };
         let mut hops: LPooled<Vec<(Target, WaveItem)>> = LPooled::take();
         let mut dirty: LPooled<Vec<Path>> = LPooled::take();
         let mut unpubs: LPooled<Vec<(SocketAddr, PubKey, u64)>> = LPooled::take();
@@ -1886,7 +1872,9 @@ fn walk_callers_open_skipped_unconfirmed_siblings_without_merging_group() {
             now,
             c0,
             &Target::Cluster(MemberSet::from_slice(&[c0])),
-            &item,
+            &key,
+            1,
+            &msg,
             &mut hops,
             &mut dirty,
             &mut unpubs,
@@ -1946,4 +1934,204 @@ fn walk_callers_open_skipped_unconfirmed_siblings_without_merging_group() {
             out.iter().any(|o| matches!(o, Output::Open { addr, .. } if *addr == d1))
         );
     }
+}
+
+#[test]
+fn member_referrals_insert_prunes_stale_descendants() {
+    let (m0, m1) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut r = MemberReferrals::default();
+    r.insert_stale_if_absent(Path::from("/a/b"), MemberSet::from_slice(&[m0]));
+    r.insert(
+        Path::from("/c/d"),
+        MemberSet::from_slice(&[m0]),
+        Some(now + Duration::from_secs(60)),
+    );
+    // Inserting a broader confirmed referral /a prunes stale /a/b while keeping live /c/d.
+    r.insert(
+        Path::from("/a"),
+        MemberSet::from_slice(&[m1]),
+        Some(now + Duration::from_secs(60)),
+    );
+    let mount = Path::from("/");
+    assert_eq!(r.lookup(now, &mount, &Path::from("/a/b/x")).map(|(p, _)| p), Some("/a"));
+    assert!(!r.has_stale(&Path::from("/a/b")));
+    assert_eq!(
+        r.lookup(now, &mount, &Path::from("/c/d/x")).map(|(p, _)| p),
+        Some("/c/d")
+    );
+
+    // Inserting a confirmed parent referral "/" prunes stale child entries too.
+    r.mark_all_stale();
+    r.insert(
+        Path::from("/"),
+        MemberSet::from_slice(&[m1]),
+        Some(now + Duration::from_secs(60)),
+    );
+    assert!(!r.has_stale(&Path::from("/a")));
+    assert!(!r.has_stale(&Path::from("/c/d")));
+}
+
+#[test]
+fn handle_clear_cmd_pins_targets_when_default_is_lagged() {
+    let (d0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[d0]), RetryJitter::Pinned(1), 1);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+
+    let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    core.desired.insert(key.clone(), DesiredMeta { group: cg, hop_gen: 0 });
+    core.groups
+        .get_mut(&cg)
+        .unwrap()
+        .insert_published(key.clone(), (1, ToWrite::Publish(key.path.clone())));
+
+    core.ensure_member(now, d0, false, &mut out);
+    core.members.get_mut(&d0).unwrap().lagged = true;
+
+    core.ensure_member(now, c0, false, &mut out);
+    core.open_member(c0, &mut out);
+    connect_empty(&mut core, now, c0, &mut out);
+    core.members.get_mut(&c0).unwrap().sent_keys.insert(key);
+    out.clear();
+
+    // Clear with lagged default d0 must still send Clear to c0 instead of reaping c0 early.
+    core.step(now, Input::Clear { req: ReqId::new() }, &mut out);
+    assert!(core.members.contains_key(&c0));
+    assert!(out.iter().any(|o| {
+        matches!(
+            o,
+            Output::Send { batch, .. }
+                if batch.iter().any(|(_, m)| matches!(m, ToWrite::Clear))
+        )
+    }));
+}
+
+#[test]
+fn target_all_refused_or_failed_ignores_degraded_and_reconnecting_refusals() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    let target = Target::Cluster(MemberSet::from_slice(&[c0]));
+
+    core.ensure_member(now, c0, false, &mut out);
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.unavailable = None;
+        con.degraded = false;
+        con.reconnecting = false;
+        con.refused.insert(key.clone(), PublishError::Denied);
+    }
+    assert!(core.target_all_refused_or_failed(&target, &key));
+
+    core.members.get_mut(&c0).unwrap().degraded = true;
+    assert!(!core.target_all_refused_or_failed(&target, &key));
+
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.degraded = false;
+        con.reconnecting = true;
+    }
+    assert!(!core.target_all_refused_or_failed(&target, &key));
+
+    {
+        let con = core.members.get_mut(&c0).unwrap();
+        con.reconnecting = false;
+        con.unavailable = Some(Unavailable::Failed(PublishError::ResolverUnreachable));
+    }
+    assert!(!core.target_all_refused_or_failed(&target, &key));
+}
+
+#[test]
+fn finish_member_ready_clean_linger_reconnect_releases_migrating_holder() {
+    let (r0, c0) = (addr(1), addr(2));
+    let now = Instant::now();
+    let mut core = Core::new(referral(&[r0]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let key = PubKey { path: Path::from("/a/x"), kind: PubKind::Val };
+    let msg = ToWrite::Publish(key.path.clone());
+
+    let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    core.desired.insert(key.clone(), DesiredMeta { group: cg, hop_gen: 0 });
+    core.groups.get_mut(&cg).unwrap().insert_published(key.clone(), (1, msg.clone()));
+
+    for m in [r0, c0] {
+        core.ensure_member(now, m, false, &mut out);
+        let con = core.members.get_mut(&m).unwrap();
+        con.unavailable = None;
+        con.degraded = false;
+        con.sent_keys.insert(key.clone());
+    }
+    core.add_to_holding(r0, key.clone(), 1, msg);
+
+    // c0 was closed cleanly after linger and opens again with ttl_expired=false.
+    core.open_member(c0, &mut out);
+    let con_id = core.members[&c0].state.active_con().unwrap();
+    out.clear();
+    core.step(
+        now,
+        Input::Connected { con: con_id, ttl: 120, ttl_expired: false, mount: None },
+        &mut out,
+    );
+    assert!(
+        !core.migrating.contains_key(&key),
+        "clean linger reconnect on c0 must release migrating holder r0"
+    );
+    assert!(!core.members[&r0].holding.contains_key(&key));
+}
+
+#[test]
+fn handle_default_changed_strips_departed_member_from_cluster_and_migrating() {
+    let (d0, d1, c0) = (addr(1), addr(2), addr(3));
+    let now = Instant::now();
+    let mut core =
+        Core::new(referral(&[d0, d1]), RetryJitter::Pinned(1), DEFAULT_MAX_QUEUE);
+    let mut out = Vec::new();
+    let k1 = PubKey { path: Path::from("/a/1"), kind: PubKind::Val };
+    let k2 = PubKey { path: Path::from("/a/2"), kind: PubKind::Val };
+
+    let cg = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[d0, c0])));
+    core.desired.insert(k1.clone(), DesiredMeta { group: cg, hop_gen: 0 });
+    core.groups
+        .get_mut(&cg)
+        .unwrap()
+        .insert_published(k1.clone(), (1, ToWrite::Publish(k1.path.clone())));
+
+    let c0g = core.ensure_group(Target::Cluster(MemberSet::from_slice(&[c0])));
+    core.desired.insert(k2.clone(), DesiredMeta { group: c0g, hop_gen: 0 });
+    core.groups
+        .get_mut(&c0g)
+        .unwrap()
+        .insert_published(k2.clone(), (2, ToWrite::Publish(k2.path.clone())));
+
+    for m in [d0, d1, c0] {
+        core.ensure_member(now, m, false, &mut out);
+        let con = core.members.get_mut(&m).unwrap();
+        con.unavailable = None;
+        con.degraded = false;
+    }
+    core.members.get_mut(&d1).unwrap().referred.insert(
+        Path::from("/a"),
+        MemberSet::from_slice(&[c0]),
+        Some(now + Duration::from_secs(60)),
+    );
+    for m in [d0, c0] {
+        let con = core.members.get_mut(&m).unwrap();
+        con.sent_keys.insert(k1.clone());
+        con.sent_keys.insert(k2.clone());
+    }
+    core.add_to_holding(d0, k2.clone(), 2, ToWrite::Publish(k2.path.clone()));
+    out.clear();
+
+    // Shrinking default [d0, d1] to [d1] strips departed d0 from Cluster([d0, c0])
+    // and migrating even while d1 continues referring /a -> [c0].
+    core.step(now, Input::Default(referral(&[d1])), &mut out);
+    let k1_members = core.target_members(&core.groups[&core.desired[&k1].group].target);
+    assert!(!k1_members.contains(&d0));
+    assert!(k1_members.contains(&c0));
+    assert!(!core.migrating.contains_key(&k2));
+    assert!(core.members.get(&d0).is_none_or(|c| !c.holding.contains_key(&k2)));
 }

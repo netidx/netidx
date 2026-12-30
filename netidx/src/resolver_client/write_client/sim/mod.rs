@@ -71,6 +71,7 @@ fn clone_reclaim_state(src: &ReclaimState) -> ReclaimState {
         replied_members: clone_lpooled_vec(&src.replied_members),
         accepted_by: clone_lpooled_vec(&src.accepted_by),
         referred_to: clone_lpooled_vec(&src.referred_to),
+        changed_prefixes: clone_lpooled_vec(&src.changed_prefixes),
     }
 }
 
@@ -248,6 +249,12 @@ impl Core {
             con_to_member: self.con_to_member.clone(),
             last_reported: self.last_reported.clone(),
             referred_by,
+            last_referrals: self
+                .last_referrals
+                .iter()
+                .map(|(&a, (m, r))| (a, (m.clone(), clone_member_referrals(r))))
+                .collect(),
+            referral_hops: self.referral_hops.clone(),
             send_reqs,
             split_slots: self.split_slots.clone(),
             clear_reqs,
@@ -1481,6 +1488,10 @@ impl SimWorld {
                         && let Some(k) = PubKey::from_write(m)
                     {
                         let cut_off = self.walk_referrals(w_idx, &k.path).cut_off;
+                        let write_addr = self.writers[w_idx].write_addr;
+                        let still_listed = self.servers.get(&srv_addr).is_some_and(|s| {
+                            s.up && s.lists(write_addr, &k.path, k.kind)
+                        });
                         let w = &mut self.writers[w_idx];
                         for p in w.pending_sends.values_mut() {
                             if *seq >= p.min_seq && p.publishes.contains(&k) {
@@ -1491,7 +1502,10 @@ impl SimWorld {
                             }
                         }
                         let status = if w.publishes(&k.path, k.kind) {
-                            if !cut_off && w.core.desired_seq(&k) == Some(*seq) {
+                            if !cut_off
+                                && still_listed
+                                && w.core.desired_seq(&k) == Some(*seq)
+                            {
                                 w.cut_off_holders
                                     .entry(k.clone())
                                     .or_default()
@@ -1547,9 +1561,13 @@ impl SimWorld {
                 // Entries in `sent_keys` were sent AFTER `prefix` (including any `Clear`).
                 let now = self.now;
                 let mut record_repub_holders: Vec<PubKey> = Vec::new();
+                let write_addr = self.writers[w_idx].write_addr;
                 if complete {
                     for key in &sent_keys {
                         if self.writers[w_idx].publishes(&key.path, key.kind)
+                            && self.servers.get(&srv_addr).is_some_and(|s| {
+                                s.up && s.lists(write_addr, &key.path, key.kind)
+                            })
                             && !replies.iter().any(|(rk, _, rr)| {
                                 rk == key && !matches!(rr, FromWrite::Published)
                             })
@@ -2574,10 +2592,11 @@ impl SimWorld {
                 return true;
             }
         }
-        // 4. For at most one ttl, servers that a publish may have reached and that
-        //    haven't confirmed the unpublish.
+        // 4. For at most two writer TTLs (the server's two-phase expiry window),
+        //    servers that a publish may have reached and that haven't confirmed the
+        //    unpublish.
         if let Some(map) = w.may_have_published.get(&addr) {
-            let ttl = Duration::from_secs(TTL);
+            let ttl = Duration::from_secs(TTL * 2);
             if map.values().any(|unpub_at| match unpub_at {
                 None => !is_up, // still trying to deliver/clean on unreachable server
                 Some(t) => self.now < *t + ttl,

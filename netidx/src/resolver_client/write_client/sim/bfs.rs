@@ -219,6 +219,7 @@ struct CanonicalReclaimState {
     replied_members: Vec<SocketAddr>,
     accepted_by: Vec<SocketAddr>,
     referred_to: Vec<CanonicalReferral>,
+    changed_prefixes: Vec<Path>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -284,6 +285,8 @@ struct CanonicalCore {
     con_to_member: BTreeMap<usize, SocketAddr>,
     last_reported: BTreeMap<Path, u64>,
     referred_by: BTreeMap<SocketAddr, Vec<Path>>,
+    last_referrals: BTreeMap<SocketAddr, (Option<Path>, CanonicalMemberReferrals)>,
+    referral_hops: BTreeMap<PubKey, u16>,
     send_reqs: BTreeMap<
         usize,
         (
@@ -554,6 +557,8 @@ impl SimWorld {
                 con_to_member,
                 last_reported,
                 referred_by,
+                last_referrals,
+                referral_hops,
                 send_reqs,
                 split_slots,
                 clear_reqs,
@@ -1157,6 +1162,7 @@ impl SimWorld {
                             replied_members,
                             accepted_by,
                             referred_to,
+                            changed_prefixes,
                         } = rc;
                         CanonicalReclaimState {
                             from_group: group_ranks[from_group],
@@ -1168,6 +1174,7 @@ impl SimWorld {
                                 .iter()
                                 .map(|r| CanonicalReferral::from(&**r))
                                 .collect(),
+                            changed_prefixes: changed_prefixes.iter().cloned().collect(),
                         }
                     });
                     (
@@ -1230,6 +1237,34 @@ impl SimWorld {
                 referred_by: referred_by
                     .iter()
                     .map(|(&a, ps)| (a, ps.iter().cloned().collect()))
+                    .collect(),
+                last_referrals: last_referrals
+                    .iter()
+                    .map(|(&a, (m, r))| {
+                        let MemberReferrals { children, parent } = r;
+                        let norm = |e: &RefEntry| CanonicalRefEntry {
+                            target: e.target.clone(),
+                            exp: e.exp.map(|t| deadline_rem(now, t)),
+                            stale: e.stale,
+                        };
+                        (
+                            a,
+                            (
+                                m.clone(),
+                                CanonicalMemberReferrals {
+                                    children: children
+                                        .iter()
+                                        .map(|(p, e)| (p.clone(), norm(e)))
+                                        .collect(),
+                                    parent: parent.as_ref().map(norm),
+                                },
+                            ),
+                        )
+                    })
+                    .collect(),
+                referral_hops: referral_hops
+                    .iter()
+                    .map(|(k, &h)| (k.clone(), h))
                     .collect(),
                 send_reqs: canon_send_reqs,
                 split_slots: canon_split_slots,

@@ -73,6 +73,9 @@ const EVENT_CHUNK: usize = 10_000;
 /// keeping the member's 100-slot batch queue open for live publishes.
 const MAX_ACTIVE_RECLAIM_PROBES: usize = 32;
 
+/// Maximum reaped servers whose last-known referrals are retained for cut-off routing.
+const LAST_REFERRALS_CAP: usize = 256;
+
 /// Non-root path prefixes of `path` from most specific to least specific.
 /// For `"/a/b/c"`, yields `"/a/b/c"`, `"/a/b"`, `"/a"`. For `"/"`, yields nothing.
 fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
@@ -104,10 +107,11 @@ impl MemberReferrals {
         self.parent = None;
     }
 
-    fn clear_incompatible_for_mount(&mut self, mount: &Path) {
-        if &**mount == "/" {
+    fn clear_incompatible_for_mount(&mut self, mount: &Path, mount_changed: bool) {
+        if &**mount == "/" || mount_changed {
             self.parent = None;
-        } else {
+        }
+        if &**mount != "/" {
             self.children.retain(|p, _| Path::is_parent(mount, p) && *p != *mount);
         }
     }
@@ -138,8 +142,11 @@ impl MemberReferrals {
     ) -> Option<MemberSet> {
         let entry = RefEntry { target, exp, stale: false };
         if &*prefix == "/" {
+            self.children.retain(|_, e| !e.stale);
             self.parent.replace(entry).map(|e| e.target)
         } else {
+            self.children
+                .retain(|p, e| !e.stale || *p == prefix || !Path::is_parent(&prefix, p));
             self.children.insert(prefix, entry).map(|e| e.target)
         }
     }
@@ -811,9 +818,19 @@ impl MemberCon {
         }
     }
 
+    fn mark_pending_clear(&mut self, now: Instant, pub_empty: bool) {
+        if self.has_possible_publish() {
+            self.pending_clear = true;
+            self.pending_unpublish.clear();
+            self.arm_cleanup(now, pub_empty);
+        }
+    }
+
     /// How long the resolver keeps our paths after it last hears from us.
+    /// The server expires publishers on a two-phase activity clock, so paths can
+    /// survive up to two full `writer_ttl` intervals (`4 * hb_interval`).
     fn ttl(&self) -> Duration {
-        self.hb_interval * 2
+        self.hb_interval * 4
     }
 
     fn may_have_key(&self, key: &PubKey) -> bool {
@@ -950,6 +967,7 @@ struct ReclaimState {
     replied_members: LPooled<Vec<SocketAddr>>,
     accepted_by: LPooled<Vec<SocketAddr>>,
     referred_to: LPooled<Vec<Arc<Referral>>>,
+    changed_prefixes: LPooled<Vec<Path>>,
 }
 
 struct PendingReclaimProbe {
@@ -1020,6 +1038,11 @@ pub(super) struct Core {
     last_reported: AHashMap<Path, PublishErrors>,
     /// Prefixes each member has referred away (excluding `default_ref.path`).
     referred_by: BTreeMap<SocketAddr, LPooled<Vec<Path>>>,
+    /// Last-known referrals of reaped servers, used only for `behind_cut_off` walks
+    /// until the server connects again.
+    last_referrals: BTreeMap<SocketAddr, (Option<Path>, MemberReferrals)>,
+    /// Consecutive referral-driven moves per key without a non-referral reply; sparse.
+    referral_hops: AHashMap<PubKey, u16>,
     send_reqs: AHashMap<ReqId, ClientReq>,
     /// Tracks a `ReqSlot::Send` cloned across a split wave (e.g. a sibling stays
     /// pending while another sibling's referral launches a hop wave): `(live_refs, settled)`.
@@ -1097,6 +1120,8 @@ impl Core {
             con_to_member: AHashMap::default(),
             last_reported: AHashMap::default(),
             referred_by: BTreeMap::new(),
+            last_referrals: BTreeMap::new(),
+            referral_hops: AHashMap::default(),
             send_reqs: AHashMap::default(),
             split_slots: AHashMap::default(),
             clear_reqs: AHashMap::default(),
