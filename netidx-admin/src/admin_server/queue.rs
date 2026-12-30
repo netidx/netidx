@@ -458,12 +458,51 @@ async fn approve_serialized(
     })
 }
 
+pub(super) async fn handle_enqueue_request(
+    state: &Arc<Server>,
+    req: &EnqueueRequest,
+    peer: SocketAddr,
+    peer_ident: Option<PeerIdent>,
+) -> EnqueueResponse {
+    if ca_dir(state).await.is_none() {
+        return EnqueueResponse::Err {
+            reason: "this host does not hold the CA".to_string(),
+        };
+    }
+    let req = req.clone();
+    let (resp, verified_renewal) = state
+        .write_async(async move |state| {
+            handle_enqueue_inner(
+                state.ca.as_mut().expect("CA role held"),
+                &req,
+                peer,
+                peer_ident.as_ref(),
+            )
+            .await
+        })
+        .await;
+    if verified_renewal && matches!(resp, EnqueueResponse::Ok(_)) {
+        state.renewal_enqueued.notify_one();
+    }
+    resp
+}
+
+#[cfg(test)]
 pub(super) async fn handle_enqueue(
     ca: &mut ca_store::CaDir,
     req: &EnqueueRequest,
     peer: SocketAddr,
     peer_ident: Option<&PeerIdent>,
 ) -> EnqueueResponse {
+    handle_enqueue_inner(ca, req, peer, peer_ident).await.0
+}
+
+async fn handle_enqueue_inner(
+    ca: &mut ca_store::CaDir,
+    req: &EnqueueRequest,
+    peer: SocketAddr,
+    peer_ident: Option<&PeerIdent>,
+) -> (EnqueueResponse, bool) {
     // Every queued request's security code IS its CSR's SPKI fingerprint, so a
     // CSR that doesn't parse yields a code-less queue entry that no admin can
     // ever select — to approve OR deny — leaving only TTL expiry to clear it.
@@ -471,9 +510,14 @@ pub(super) async fn handle_enqueue(
     // the plain signing paths below) so the enrollee hears it immediately and
     // the queue can't be clogged with un-actionable entries.
     if let Err(e) = transport::csr_fingerprint(&req.csr_pem) {
-        return EnqueueResponse::Err {
-            reason: format!("the certificate request (CSR) could not be parsed: {e:#}"),
-        };
+        return (
+            EnqueueResponse::Err {
+                reason: format!(
+                    "the certificate request (CSR) could not be parsed: {e:#}"
+                ),
+            },
+            false,
+        );
     }
     let store = &mut ca.store;
     // Enqueue is unauthenticated, and the checks below scan and parse every
@@ -483,17 +527,23 @@ pub(super) async fn handle_enqueue(
     match store.has_queue_capacity().await {
         Ok(true) => (),
         Ok(false) => {
-            return EnqueueResponse::Err {
-                reason: format!(
-                    "the signing queue is full ({} pending requests)",
-                    ca_store::MAX_PENDING
-                ),
-            };
+            return (
+                EnqueueResponse::Err {
+                    reason: format!(
+                        "the signing queue is full ({} pending requests)",
+                        ca_store::MAX_PENDING
+                    ),
+                },
+                false,
+            );
         }
         Err(e) => {
-            return EnqueueResponse::Err {
-                reason: format!("checking the signing queue: {e:#}"),
-            };
+            return (
+                EnqueueResponse::Err {
+                    reason: format!("checking the signing queue: {e:#}"),
+                },
+                false,
+            );
         }
     }
     // Admin-server enrollment: the name is the reserved serving SAN by
@@ -513,23 +563,32 @@ pub(super) async fn handle_enqueue(
             None,
             Some(enrollment.clone()),
         );
-        return match store.enqueue(&queued).await {
-            Ok(()) => {
-                info!(
-                    "admin-server: queued enrollment {} (listen {}) from {peer}",
-                    queued.id, enrollment.listen,
-                );
-                EnqueueResponse::Ok(QueuedOk { request_id: queued.id })
-            }
-            Err(e) => EnqueueResponse::Err { reason: format!("{e:#}") },
-        };
+        return (
+            match store.enqueue(&queued).await {
+                Ok(()) => {
+                    info!(
+                        "admin-server: queued enrollment {} (listen {}) from {peer}",
+                        queued.id, enrollment.listen,
+                    );
+                    EnqueueResponse::Ok(QueuedOk { request_id: queued.id })
+                }
+                Err(e) => EnqueueResponse::Err { reason: format!("{e:#}") },
+            },
+            false,
+        );
     }
     let name = req.requested_name.trim();
     if name.is_empty() {
-        return EnqueueResponse::Err { reason: "requested name is empty".to_string() };
+        return (
+            EnqueueResponse::Err { reason: "requested name is empty".to_string() },
+            false,
+        );
     }
     if req.requested_validity.is_zero() {
-        return EnqueueResponse::Err { reason: "validity must be > 0".to_string() };
+        return (
+            EnqueueResponse::Err { reason: "validity must be > 0".to_string() },
+            false,
+        );
     }
     // A renewal must prove possession of *our* live cert for this exact
     // name: the presented leaf's serial AND its key fingerprint must match
@@ -586,26 +645,35 @@ pub(super) async fn handle_enqueue(
                         None
                     }
                     Some(record) => {
-                        return EnqueueResponse::Err {
-                            reason: format!(
-                                "replacement serial {serial} belongs to {:?} {:?}, not {:?} {:?}",
-                                record.req.kind, record.name, req.kind, name
-                            ),
-                        };
+                        return (
+                            EnqueueResponse::Err {
+                                reason: format!(
+                                    "replacement serial {serial} belongs to {:?} {:?}, not {:?} {:?}",
+                                    record.req.kind, record.name, req.kind, name
+                                ),
+                            },
+                            false,
+                        );
                     }
                     None => {
-                        return EnqueueResponse::Err {
-                            reason: format!(
-                                "replacement serial {serial} is not a live certificate for {name:?}"
-                            ),
-                        };
+                        return (
+                            EnqueueResponse::Err {
+                                reason: format!(
+                                    "replacement serial {serial} is not a live certificate for {name:?}"
+                                ),
+                            },
+                            false,
+                        );
                     }
                 }
             }
             Err(e) => {
-                return EnqueueResponse::Err {
-                    reason: format!("checking replacement serial: {e:#}"),
-                };
+                return (
+                    EnqueueResponse::Err {
+                        reason: format!("checking replacement serial: {e:#}"),
+                    },
+                    false,
+                );
             }
         }
     } else {
@@ -617,11 +685,14 @@ pub(super) async fn handle_enqueue(
         // admin clicked through. (An admin server renewing its own
         // serving cert is the legitimate exception above.)
         if name.eq_ignore_ascii_case(SERVING_SAN) {
-            return EnqueueResponse::Err {
-                reason: "that name is reserved for the admin server and cannot be \
-                         issued"
-                    .to_string(),
-            };
+            return (
+                EnqueueResponse::Err {
+                    reason: "that name is reserved for the admin server and cannot be \
+                             issued"
+                        .to_string(),
+                },
+                false,
+            );
         }
         // Same one-live-cert-per-name rule as the sign path, checked
         // here too so the enrollee hears it immediately instead of
@@ -631,15 +702,19 @@ pub(super) async fn handle_enqueue(
         if one_live_name(req.kind) && replacement_of.is_none() {
             match store.live_for_name(name).await {
                 Ok(live) if !live.is_empty() => {
-                    return EnqueueResponse::Err {
-                        reason: one_live_refusal(name, &live),
-                    };
+                    return (
+                        EnqueueResponse::Err { reason: one_live_refusal(name, &live) },
+                        false,
+                    );
                 }
                 Ok(_) => (),
                 Err(e) => {
-                    return EnqueueResponse::Err {
-                        reason: format!("checking the issuance index: {e:#}"),
-                    };
+                    return (
+                        EnqueueResponse::Err {
+                            reason: format!("checking the issuance index: {e:#}"),
+                        },
+                        false,
+                    );
                 }
             }
         }
@@ -661,9 +736,9 @@ pub(super) async fn handle_enqueue(
                 if verified_renewal { "verified renewal" } else { "signing request" },
                 queued.id
             );
-            EnqueueResponse::Ok(QueuedOk { request_id: queued.id })
+            (EnqueueResponse::Ok(QueuedOk { request_id: queued.id }), verified_renewal)
         }
-        Err(e) => EnqueueResponse::Err { reason: format!("{e:#}") },
+        Err(e) => (EnqueueResponse::Err { reason: format!("{e:#}") }, false),
     }
 }
 

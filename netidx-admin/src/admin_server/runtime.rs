@@ -420,8 +420,12 @@ async fn spawn_autorenew(state: &Arc<Server>, signs: Arc<Semaphore>) {
         "admin-server: autorenew enabled (approving verified renewals as {AUTORENEW_ADMIN:?})"
     );
     let weak = Arc::downgrade(state);
+    let notify = state.renewal_enqueued.clone();
     tokio::spawn(async move {
         loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let Some(state) = weak.upgrade() else { break };
             // Re-read the box credential each sweep so a live rotation over
             // the local control socket (`recovery rotate` / `auto-approve`)
@@ -446,7 +450,11 @@ async fn spawn_autorenew(state: &Arc<Server>, signs: Arc<Semaphore>) {
                 })
                 .await;
             let Ok(Some((pw, snapshot))) = captured else {
-                tokio::time::sleep(AUTORENEW_POLL).await;
+                drop(state);
+                tokio::select! {
+                    _ = tokio::time::sleep(AUTORENEW_POLL) => {}
+                    _ = notified => {}
+                }
                 continue;
             };
             let worker_pw = pw.clone();
@@ -482,7 +490,11 @@ async fn spawn_autorenew(state: &Arc<Server>, signs: Arc<Semaphore>) {
                 Ok(Err(e)) => warn!("autorenew: preparing sweep credentials: {e:#}"),
                 Err(e) => warn!("autorenew: credential task panicked: {e:#}"),
             }
-            tokio::time::sleep(AUTORENEW_POLL).await;
+            drop(state);
+            tokio::select! {
+                _ = tokio::time::sleep(AUTORENEW_POLL) => {}
+                _ = notified => {}
+            }
         }
     });
 }

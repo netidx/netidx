@@ -476,12 +476,21 @@ pub(super) async fn issue_serialized(
         let live =
             store.live_for_name(name).await.context("checking the issuance index")?;
         if !live.iter().any(|r| r.serial == *serial) {
+            let reason = format!(
+                "the certificate being renewed (serial {serial} for {name:?}) is no \
+                 longer live — it may have been revoked or expired; this renewal is \
+                 refused"
+            );
+            if pending_request.is_some()
+                && let Err(e) = store.deny(record_req, &reason).await
+            {
+                warn!(
+                    "admin-server: denying dead renewal {} failed: {e:#}",
+                    record_req.id
+                );
+            }
             return Ok(Signed {
-                resp: reject(&format!(
-                    "the certificate being renewed (serial {serial} for {name:?}) is no \
-                     longer live — it may have been revoked or expired; this renewal is \
-                     refused"
-                )),
+                resp: reject(&reason),
                 push: None,
                 replacement_crl: None,
             });

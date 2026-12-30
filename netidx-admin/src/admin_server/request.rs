@@ -29,7 +29,7 @@ use super::{
         handle_apply_perms_edit, handle_edit_perms, handle_get_perms, handle_read_perms,
     },
     queue::{
-        handle_approve_request, handle_deny, handle_enqueue, handle_list_issued,
+        handle_approve_request, handle_deny, handle_enqueue_request, handle_list_issued,
         handle_list_queue, handle_poll,
     },
     read_gate::{handle_apply_set_read_gate, handle_set_read_gate},
@@ -47,9 +47,9 @@ use crate::admin_proto::{
     self, ApplyCaStateResponse, ApplyCrlResponse, ApplyIdMapEditResponse,
     ApplyPermsEditResponse, ApplyReferralEditResponse, ApplyServiceControlResponse,
     ApplySetReadGateResponse, ClientHello, DelegationPollResponse, DelegationResponse,
-    DenyResponse, EnqueueResponse, GetMapResponse, GetMapVersionResponse,
-    ListDelegationsResponse, ListQueueResponse, MapVersion, PROTOCOL_VERSION,
-    RegisterResponse, Request, RevokeResponse, ServerHello,
+    DenyResponse, GetMapResponse, GetMapVersionResponse, ListDelegationsResponse,
+    ListQueueResponse, MapVersion, PROTOCOL_VERSION, RegisterResponse, Request,
+    RevokeResponse, ServerHello,
 };
 use anyhow::{Context, Result, bail};
 use std::{net::SocketAddr, sync::Arc};
@@ -204,24 +204,7 @@ where
             admin_proto::write_msg(&mut tls, &resp).await.context("writing SignResponse")
         }
         Request::Enqueue(req) => {
-            let resp = match ca_dir(state).await {
-                None => EnqueueResponse::Err {
-                    reason: "this host does not hold the CA".to_string(),
-                },
-                Some(_) => {
-                    state
-                        .write_async(async move |state| {
-                            handle_enqueue(
-                                state.ca.as_mut().expect("CA role held"),
-                                &req,
-                                peer,
-                                peer_ident.as_ref(),
-                            )
-                            .await
-                        })
-                        .await
-                }
-            };
+            let resp = handle_enqueue_request(state, &req, peer, peer_ident).await;
             admin_proto::write_msg(&mut tls, &resp)
                 .await
                 .context("writing EnqueueResponse")

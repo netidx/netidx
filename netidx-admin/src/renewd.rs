@@ -301,13 +301,17 @@ fn cert_facts(certificate: &Path) -> Result<(String, u64, u64)> {
     Ok((name, nb, na))
 }
 
-/// Inside the renewal window: less than `min(30d, validity/3)`
+fn renewal_deadline(not_before: u64, not_after: u64) -> u64 {
+    let validity = not_after.saturating_sub(not_before);
+    let window = (validity / 3).min(30 * 24 * 3600);
+    not_after.saturating_sub(window)
+}
+
+/// Inside the renewal window: at or under `min(30d, validity/3)`
 /// remaining. A third of a short-lived cert's life is plenty of slack
 /// for an absent admin; 30 days caps the head start on long ones.
 pub fn needs_renewal(not_before: u64, not_after: u64, now: u64) -> bool {
-    let validity = not_after.saturating_sub(not_before);
-    let window = (validity / 3).min(30 * 24 * 3600);
-    not_after.saturating_sub(now) < window
+    now >= renewal_deadline(not_before, not_after)
 }
 
 fn load_roots_from_pem(pem: &[u8], trusted: &Path) -> Result<rustls::RootCertStore> {
@@ -848,20 +852,28 @@ impl PassReport {
 /// pass, and that must not become a spin.
 const MIN_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long until a certificate with `(not_before, not_after)` is due for
+/// renewal. Adds 1s past the boundary when not yet due so the wake lands
+/// strictly inside `needs_renewal` despite subsecond truncation or timer slop.
+fn time_until_due(not_before: u64, not_after: u64, now: SystemTime) -> Duration {
+    let deadline =
+        UNIX_EPOCH + Duration::from_secs(renewal_deadline(not_before, not_after));
+    match deadline.duration_since(now) {
+        Ok(remaining) if !remaining.is_zero() => remaining + Duration::from_secs(1),
+        _ => Duration::ZERO,
+    }
+}
+
 /// How long until the soonest certificate falls due for renewal.
 ///
 /// The scan cadence follows this rather than a fixed interval, because a
 /// fixed one silently fails the short-lived case: a certificate whose whole
 /// validity is under three scan intervals can pass from "not due yet" to
 /// expired between two consecutive scans, and nothing would ever notice.
-fn earliest_due(ids: &[Identity], now: u64) -> Option<Duration> {
+fn earliest_due(ids: &[Identity], now: SystemTime) -> Option<Duration> {
     ids.iter()
         .filter_map(|id| cert_facts(&id.certificate).ok())
-        .map(|(_, nb, na)| {
-            let validity = na.saturating_sub(nb);
-            let window = (validity / 3).min(30 * 24 * 3600);
-            Duration::from_secs(na.saturating_sub(window).saturating_sub(now))
-        })
+        .map(|(_, nb, na)| time_until_due(nb, na, now))
         .min()
 }
 
@@ -903,7 +915,7 @@ impl Renewer {
         }
         // Recomputed from disk so a certificate this pass just installed is
         // accounted for at its new expiry, not its old one.
-        report.next_due = earliest_due(&ids, now_unix());
+        report.next_due = earliest_due(&ids, SystemTime::now());
         report
     }
 
@@ -955,9 +967,27 @@ mod tests {
         assert!(needs_renewal(0, 730 * day, 701 * day));
         // 9-day cert: window = 3d.
         assert!(!needs_renewal(0, 9 * day, 5 * day));
+        assert!(needs_renewal(0, 9 * day, 6 * day));
         assert!(needs_renewal(0, 9 * day, 7 * day));
         // Expired is definitely inside the window.
         assert!(needs_renewal(0, 9 * day, 10 * day));
+    }
+
+    #[test]
+    fn time_until_due_lands_inside_the_renewal_window() {
+        let nb = 1_700_000_000u64;
+        let na = nb + 240; // 4m cert: renewal window starts at nb + 160
+        for (secs, millis) in
+            [(nb + 10, 0), (nb + 10, 500), (nb + 10, 999), (nb + 159, 999), (nb + 160, 0)]
+        {
+            let now = UNIX_EPOCH + Duration::new(secs, millis * 1_000_000);
+            let wait = time_until_due(nb, na, now);
+            let wake_secs = (now + wait).duration_since(UNIX_EPOCH).unwrap().as_secs();
+            assert!(
+                needs_renewal(nb, na, wake_secs),
+                "woke at {wake_secs} from ({secs}.{millis:03}) + {wait:?}, still outside window"
+            );
+        }
     }
 
     /// A pass in which everything failed must not read as success — the

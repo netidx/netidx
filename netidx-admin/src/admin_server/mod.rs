@@ -644,6 +644,7 @@ struct Server {
     pki_client: transport::PkiClient,
     outbound_tls: Mutex<Option<CachedOutboundClient>>,
     password_attempt_completed: Notify,
+    renewal_enqueued: Arc<Notify>,
     /// The one home CA for application-level admin authorization. Other
     /// certificates in `trusted.pem` remain data-plane federation anchors.
     home_ca_der: CertificateDer<'static>,
@@ -789,6 +790,7 @@ impl Server {
             pki_client,
             outbound_tls: Mutex::new(outbound_tls),
             password_attempt_completed: Notify::new(),
+            renewal_enqueued: Arc::new(Notify::new()),
             home_ca_der,
             cleared_startup_gate_for: Mutex::new(None),
         }))
