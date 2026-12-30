@@ -401,6 +401,50 @@ pub async fn open_admin_session(
     password_session(ans, server, ca_identity, admin, password).await
 }
 
+/// Open an authenticated admin session and ensure the CA honours it.
+///
+/// A cached session is verified against the CA (refreshing its idle timer); if
+/// the CA no longer honours it (restarted, timed out, or revoked), the stale
+/// cache entry is dropped and the operator is prompted to log in again. A fresh
+/// password session is exchanged for a cached bearer token via
+/// [`cache_session`].
+pub async fn connect_admin_session(
+    ans: &mut dyn Answerer,
+    server: Option<SocketAddr>,
+    ca_dir: Option<PathBuf>,
+    admin: Option<String>,
+    password: Option<Secret>,
+    retention: Retention,
+) -> Result<(AdminSession, Option<CachedLogin>)> {
+    let (server, ca_identity) = resolve_ca(ans, server, ca_dir.as_deref()).await?;
+    if password.is_none()
+        && !ans.has_explicit_secret(Field::AdminPassword)
+        && let Some(cached) =
+            crate::session_cache::load(&ca_identity.fingerprint.text(), admin.as_deref())?
+    {
+        let credential = AdminCredential::Session { token: cached.token };
+        match transport::list_queue(server, credential.clone(), &ca_identity).await {
+            Ok(_) => {
+                return Ok((
+                    AdminSession {
+                        server,
+                        identity: ca_identity,
+                        admin: cached.admin,
+                        credential,
+                    },
+                    None,
+                ));
+            }
+            // `admin_refusal` already evicted the stale session from the cache.
+            Err(e) if login_required(&e).is_some() => (),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut session = password_session(ans, server, ca_identity, admin, password).await?;
+    let logged = cache_session(&mut session, retention).await?;
+    Ok((session, logged))
+}
+
 /// Open a ca-verified password session even if a reusable login cache
 /// exists. This is the `admin login` path: an explicit login replaces the
 /// selected cached session instead of accidentally reusing it.

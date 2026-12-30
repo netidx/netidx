@@ -185,3 +185,95 @@ async fn apply_locked_syncs_through_running_admin_daemon() -> Result<()> {
     let _ = std::fs::remove_file(&rpath);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_session_is_evicted_on_server_ops_and_connect() -> Result<()> {
+    use netidx_admin::{session_cache, transport};
+    use netidx_admin_proto::{AdminCredential, AdminServerId, NodeKind, Secret};
+
+    let d = TestAdminDomain::start().await?;
+    let fp = d.fingerprint.text();
+    let seed_stale = || -> Result<()> {
+        session_cache::remember(session_cache::CachedSession {
+            ca_fingerprint: fp.clone(),
+            bootstrap: d.listen,
+            admin: d.admin.clone(),
+            token: Secret("stale-unknown-token".into()),
+            issued_unix: 0,
+            absolute_deadline_unix: u64::MAX,
+            idle_timeout_secs: 1800,
+        })
+    };
+
+    let mut ans = SetupAnswerer::new(&d.password);
+    let (_, identity) = ops::resolve_ca(&mut ans, Some(d.listen), None).await?;
+    let stale_cred =
+        AdminCredential::Session { token: Secret("stale-unknown-token".into()) };
+
+    // remove_server must evict a stale cached session and surface LoginRequired.
+    seed_stale()?;
+    let err = transport::remove_server(
+        d.listen,
+        NodeKind::Client,
+        &identity,
+        stale_cred.clone(),
+        AdminServerId::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        ops::login_required(&err).is_some(),
+        "expected LoginRequired from remove_server, got: {err:#}"
+    );
+    assert!(
+        session_cache::load(&fp, None)?.is_none(),
+        "remove_server left the stale session in the cache"
+    );
+
+    // reconcile_ca must likewise evict a stale cached session and surface LoginRequired.
+    seed_stale()?;
+    let err = transport::reconcile_ca(d.listen, NodeKind::Client, &identity, stale_cred)
+        .await
+        .unwrap_err();
+    assert!(
+        ops::login_required(&err).is_some(),
+        "expected LoginRequired from reconcile_ca, got: {err:#}"
+    );
+    assert!(
+        session_cache::load(&fp, None)?.is_none(),
+        "reconcile_ca left the stale session in the cache"
+    );
+
+    // connect_admin_session must detect a stale cached token, drop it, and
+    // re-authenticate with the password so the caller gets a live session.
+    seed_stale()?;
+    let mut good = SetupAnswerer::new(&d.password);
+    let (session, logged) = ops::connect_admin_session(
+        &mut good,
+        Some(d.listen),
+        None,
+        Some(d.admin.clone()),
+        None,
+        ops::Retention::ProcessLifetime,
+    )
+    .await?;
+    assert!(logged.is_some(), "expected fresh login after stale session eviction");
+    let target = ops::AdminTarget::Remote { session };
+    assert!(!ops::roster::list_admins(&target).await?.is_empty());
+
+    // A second connect with a live cached session succeeds without using the password.
+    let mut wrong = SetupAnswerer::new("not-the-password");
+    let (_reused, logged2) = ops::connect_admin_session(
+        &mut wrong,
+        Some(d.listen),
+        None,
+        Some(d.admin.clone()),
+        None,
+        ops::Retention::ProcessLifetime,
+    )
+    .await?;
+    assert!(logged2.is_none(), "expected live cached session to be reused");
+
+    let _ = session_cache::delete(&fp);
+    Ok(())
+}

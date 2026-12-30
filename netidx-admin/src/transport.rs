@@ -2371,7 +2371,10 @@ pub async fn remove_server(
     let mut tls = connect_ca_pinned(addr, kind, expected).await?;
     admin_proto::write_msg(
         &mut tls,
-        &Request::RemoveServer(RemoveServerRequest { credential, server }),
+        &Request::RemoveServer(RemoveServerRequest {
+            credential: credential.clone(),
+            server,
+        }),
     )
     .await?;
     match admin_proto::read_msg::<_, RemoveServerResponse>(&mut tls).await? {
@@ -2394,9 +2397,12 @@ pub async fn remove_server(
             crl_peers,
             gated,
         }),
-        RemoveServerResponse::Err { reason } => {
-            bail!("the CA refused server removal: {reason}")
-        }
+        RemoveServerResponse::Err { reason } => Err(admin_refusal(
+            expected,
+            &credential,
+            "the CA refused server removal",
+            reason,
+        )),
     }
 }
 
@@ -2412,16 +2418,19 @@ pub async fn reconcile_ca(
     let mut tls = connect_ca_pinned(addr, kind, expected).await?;
     admin_proto::write_msg(
         &mut tls,
-        &Request::ReconcileCa(ReconcileCaRequest { credential }),
+        &Request::ReconcileCa(ReconcileCaRequest { credential: credential.clone() }),
     )
     .await?;
     match admin_proto::read_msg::<_, ReconcileCaResponse>(&mut tls).await? {
         ReconcileCaResponse::Ok(PropagationOk { operation_id, peers }) => {
             Ok((operation_id, peers))
         }
-        ReconcileCaResponse::Err { reason } => {
-            bail!("the CA refused CA reconciliation: {reason}")
-        }
+        ReconcileCaResponse::Err { reason } => Err(admin_refusal(
+            expected,
+            &credential,
+            "the CA refused CA reconciliation",
+            reason,
+        )),
     }
 }
 

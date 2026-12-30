@@ -482,26 +482,21 @@ impl SessionKind for ConnectKind {
     ) -> Result<ceremony::BoxOp> {
         Ok(Box::new(move |ans| {
             Box::pin(async move {
-                let mut session =
-                    aops::open_admin_session(ans, Some(addr), ca_dir, admin, password)
-                        .await?;
-                // Exchange the password for a bearer token — which is also
-                // where the password is VERIFIED (a password session is a
-                // credential holder; the server checks on first use) and
-                // where PasswordChangeRequired surfaces. The cached token
-                // is what keeps every later op on this target quiet.
-                match aops::cache_session(&mut session, aops::Retention::ProcessLifetime)
-                    .await
+                let (session, logged) = aops::connect_admin_session(
+                    ans,
+                    Some(addr),
+                    ca_dir,
+                    admin,
+                    password,
+                    aops::Retention::ProcessLifetime,
+                )
+                .await?;
+                if let Some(logged) = logged
+                    && let Some(why) = logged.unsealed
                 {
-                    Ok(Some(logged)) => {
-                        if let Some(why) = logged.unsealed {
-                            ans.note(&format_compact!(
-                                "{why}; this login lasts until the process exits"
-                            ));
-                        }
-                    }
-                    Ok(None) => (),
-                    Err(e) => return Err(e),
+                    ans.note(&format_compact!(
+                        "{why}; this login lasts until the process exits"
+                    ));
                 }
                 Ok(TargetValue(Arc::new(AdminTarget::Remote { session })).into())
             })
