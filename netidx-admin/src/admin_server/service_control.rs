@@ -186,7 +186,7 @@ pub(super) async fn handle_control_service(
 /// Server-to-server (peer-cert-gated): apply a service-control op to THIS
 /// host's local activation supervisor, via its control socket.
 pub(super) async fn handle_apply_service_control(
-    state: &Server,
+    state: &Arc<Server>,
     req: &ApplyServiceControlRequest,
 ) -> ApplyServiceControlResponse {
     info!(
@@ -237,5 +237,17 @@ pub(super) async fn handle_apply_service_control(
             ServiceUnit { unit: u.unit, state: u.state, definition }
         })
         .collect();
+    if matches!(req.op, control::ControlOp::Start | control::ControlOp::Restart) {
+        if tokio::time::timeout(PUSH_TIMEOUT, super::runtime::report_facts(state))
+            .await
+            .is_err()
+        {
+            log::warn!(
+                "admin-server: reporting facts after service {:?} timed out; the map \
+                 will catch up on the next poll",
+                req.op
+            );
+        }
+    }
     ApplyServiceControlResponse::Ok(units)
 }

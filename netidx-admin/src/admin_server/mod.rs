@@ -638,6 +638,9 @@ struct Server {
     /// Trust anchors (the CA bundle) for verifying peers — both their
     /// serving certs outbound and their client certs inbound.
     roots: RootCertStore,
+    /// `started_unix` of the local resolver unit whose `--delay-reads` startup
+    /// gate was explicitly opened by an administrator.
+    cleared_startup_gate_for: Mutex<Option<u64>>,
     pki_client: transport::PkiClient,
     outbound_tls: Mutex<Option<CachedOutboundClient>>,
     password_attempt_completed: Notify,
@@ -732,7 +735,7 @@ impl Server {
         let map = match &ca_dir {
             Some(dir) => {
                 let mut m = admin_domain::load_async(dir, cfg.server_id).await?;
-                let (resolver, facts) = local_resolver_data(&cfg).await;
+                let (resolver, facts) = local_resolver_data(&cfg, None).await;
                 let entry = own_ca_entry(&m, &cfg, resolver, facts.is_some());
                 admin_domain::upsert_ca(&mut m, entry, facts)?;
                 admin_domain::save_async(&config_lock, dir, &m).await?;
@@ -787,7 +790,16 @@ impl Server {
             outbound_tls: Mutex::new(outbound_tls),
             password_attempt_completed: Notify::new(),
             home_ca_der,
+            cleared_startup_gate_for: Mutex::new(None),
         }))
+    }
+
+    fn cleared_startup_gate_for(&self) -> Option<u64> {
+        *self.cleared_startup_gate_for.lock()
+    }
+
+    fn set_cleared_startup_gate_for(&self, started_unix: Option<u64>) {
+        *self.cleared_startup_gate_for.lock() = started_unix;
     }
 
     async fn read<T, F>(&self, f: F) -> T

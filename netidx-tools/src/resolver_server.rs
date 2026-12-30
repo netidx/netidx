@@ -163,24 +163,30 @@ async fn run_reload_loop(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        let trigger = tokio::select! {
+        let (trigger, main_changed) = tokio::select! {
             // A shutdown request (ctrl-c / SIGTERM, or the activation
             // supervisor's Windows event) ends the loop cleanly, dropping
             // the server rather than waiting to be hard-killed.
             _ = netidx_activation::shutdown::wait() => break Ok(()),
-            _ = sighup.recv() => Some("SIGHUP"),
+            _ = sighup.recv() => (Some("SIGHUP"), true),
             _ = poll.tick() => {
                 mtimes(&config_path, &includes, &mut latest).await;
                 if latest == current {
                     continue;
                 }
+                let main_changed = latest.first() != current.first();
                 std::mem::swap(&mut current, &mut latest);
-                Some("file change")
+                (Some("file change"), main_changed)
             }
         };
         let Some(trigger) = trigger else { break Ok(()) };
         info!("resolver: {trigger} — reloading");
-        match handle_reload(&server, &config_path, &baseline).await {
+        let res = if main_changed {
+            handle_reload(&server, &config_path, &baseline).await
+        } else {
+            handle_perms_reload(&server, &config_path).await
+        };
+        match res {
             Ok((new_file, main_mtime)) => {
                 info!("config reloaded successfully");
                 if new_file.include_permissions != includes {
@@ -212,6 +218,18 @@ async fn run_reload_loop(
             Err(e) => warn!("resolver: reload failed: {e:#}"),
         }
     }
+}
+
+async fn handle_perms_reload(
+    server: &Server,
+    config_path: &std::path::Path,
+) -> Result<(file::Config, Option<SystemTime>)> {
+    info!("re-reading permissions for {:?}", config_path);
+    let (new_file, mtime) = load_file_config(config_path)?;
+    let perms = netidx::resolver_server::config::merge_perms_only(&new_file)
+        .context("merging perms (include_permissions + inline)")?;
+    server.reload_perms(&perms).await.context("applying permissions")?;
+    Ok((new_file, mtime))
 }
 
 /// Returns the config that was applied, and the modification time of the

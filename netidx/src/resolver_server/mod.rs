@@ -7,7 +7,7 @@ use crate::{
         publisher,
         resolver::{
             AuthChallenge, AuthRead, AuthWrite, ClientHello, ClientHelloWrite, FromWrite,
-            HashMethod, Publisher, PublisherId, ReadyForOwnershipCheck, Secret,
+            HashMethod, Publisher, PublisherId, ReadyForOwnershipCheck, Referral, Secret,
             ServerHelloWrite, ToRead, ToWrite, WriteRefusal, check_addr,
         },
     },
@@ -31,7 +31,7 @@ use rand::{RngExt, rng};
 use secctx::{K5SecData, Krb5Ctx, LocalCtx, LocalSecData, SecCtx, TlsCtx, TlsSecData};
 use shard_store::{FLUSH_THRESHOLD, Store};
 use std::{
-    collections::{BTreeSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, hash_map::Entry},
     fmt::Debug,
     mem,
     net::SocketAddr,
@@ -333,7 +333,6 @@ struct Ctx {
     id: SocketAddr,
     mount: Path,
     store: Store,
-    delay_reads: Option<Instant>,
     read_gate: Arc<Gate>,
 }
 
@@ -349,15 +348,8 @@ impl Ctx {
         }
     }
 
-    /// Reads are refused while the startup delay is still running, or while
-    /// the config gate is shut. Writes are never gated either way: a
-    /// publisher has to be able to fill a replica that subscribers are being
-    /// kept away from, and a departing one has to be able to age out.
     fn reads_allowed(&self) -> bool {
-        match self.delay_reads {
-            Some(t) if Instant::now() < t => false,
-            Some(_) | None => self.read_gate.is_open(),
-        }
+        self.read_gate.is_open()
     }
 }
 
@@ -1337,8 +1329,13 @@ async fn server_loop(
     debug!("server task start I am id: {}", id);
     let member = cfg.member_servers[id].clone();
     debug!("my member config {:?}", member);
-    let delay_reads =
-        if delay_reads { Some(Instant::now() + member.writer_ttl) } else { None };
+    let startup_gate = if delay_reads {
+        let ttl = chrono::Duration::from_std(member.writer_ttl)
+            .context("writer_ttl exceeds chrono duration")?;
+        member.read_gated.strictest(ReadGate::Until(chrono::Utc::now() + ttl))
+    } else {
+        member.read_gated
+    };
     let id = member.addr;
     let listen_addr = SocketAddr::new(member.bind_addr, id.port());
     debug!("creating tcp listener on {:?}", listen_addr);
@@ -1359,7 +1356,7 @@ async fn server_loop(
     );
     let mut shard_tasks: FuturesUnordered<JoinHandle<()>> =
         shard_handles.into_iter().collect();
-    let read_gate = Arc::new(Gate::new(member.read_gated));
+    let read_gate = Arc::new(Gate::new(startup_gate));
     let ctx = Arc::new(Ctx {
         cfg: member,
         secctx,
@@ -1367,7 +1364,6 @@ async fn server_loop(
         ctracker: CTracker::new(),
         id,
         mount,
-        delay_reads,
         store,
         read_gate: read_gate.clone(),
     });
@@ -1503,6 +1499,31 @@ fn startup_shape(
     (members[id], members, parent, children)
 }
 
+struct LastReload {
+    parent: Option<Referral>,
+    children: BTreeMap<Path, Referral>,
+    config_gate: ReadGate,
+}
+
+fn referral_eq(a: &Referral, b: &Referral) -> bool {
+    a.path == b.path && a.ttl == b.ttl && *a.addrs == *b.addrs
+}
+
+fn opt_referral_eq(a: &Option<Referral>, b: &Option<Referral>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => referral_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn children_eq(a: &BTreeMap<Path, Referral>, b: &BTreeMap<Path, Referral>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|((ka, va), (kb, vb))| ka == kb && referral_eq(va, vb))
+}
+
 /// Run a resolver server
 pub struct Server {
     stop: Option<oneshot::Sender<()>>,
@@ -1510,6 +1531,7 @@ pub struct Server {
     secctx: SecCtx,
     store: Store,
     read_gate: Arc<Gate>,
+    last_reload: SyncMutex<LastReload>,
     /// The advertised address of the member this process is running. Used to
     /// find ourselves in an edited config: matching by address rather than by
     /// index means a reordered `member_servers` can't hand us someone else's
@@ -1592,6 +1614,11 @@ impl Server {
     ) -> Result<Server> {
         let (member_addr, member_addrs, parent_path, child_paths) =
             startup_shape(&cfg, id);
+        let initial_reload = LastReload {
+            parent: cfg.parent.clone(),
+            children: cfg.children.clone(),
+            config_gate: cfg.member_servers[id].read_gated,
+        };
         let (send_stop, recv_stop) = oneshot::channel();
         let (send_ready, recv_ready) = oneshot::channel();
         task::spawn(async move {
@@ -1613,6 +1640,7 @@ impl Server {
             secctx: ready.secctx,
             store: ready.store,
             read_gate: ready.read_gate,
+            last_reload: SyncMutex::new(initial_reload),
             member_addr,
             member_addrs,
             parent_path,
@@ -1717,20 +1745,31 @@ impl Server {
             parent_changed,
         };
         self.secctx.reload_pmap(&perms).await.context("swapping the live PMap")?;
+        let next_parent = parent.clone();
+        let next_children = children.clone();
         self.store.set_referrals(
             parent.map(|r| r.into()),
             children.into_iter().map(|(p, r)| (p, r.into())).collect(),
         );
         // Found by address, not by index: a reordered `member_servers` must
-        // not hand this process someone else's gate. If we aren't in the file
-        // at all the gate is left alone — that is a `member_servers` edit,
-        // and the caller is already warning about it.
+        // not hand this process someone else's gate. Preserve an active startup
+        // delay across unrelated referral edits while letting an explicit
+        // `read_gated` change or an explicit gate-only re-save override it.
         if let Some(member) =
             cfg.member_servers.iter().find(|m| m.addr == self.member_addr)
         {
-            if self.read_gate.set(member.read_gated) {
-                info!("read gate is now {:?}", member.read_gated);
+            let mut prev = self.last_reload.lock();
+            let referrals_changed = !opt_referral_eq(&next_parent, &prev.parent)
+                || !children_eq(&next_children, &prev.children);
+            let gate_changed = member.read_gated != prev.config_gate;
+            if gate_changed || (!referrals_changed && not_applied.is_empty()) {
+                if self.read_gate.set(member.read_gated) {
+                    info!("read gate is now {:?}", member.read_gated);
+                }
             }
+            prev.parent = next_parent;
+            prev.children = next_children;
+            prev.config_gate = member.read_gated;
         }
         Ok(not_applied)
     }

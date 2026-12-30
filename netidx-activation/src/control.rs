@@ -72,6 +72,8 @@ pub enum UnitState {
 pub struct UnitStatus {
     pub unit: String,
     pub state: UnitState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix: Option<u64>,
 }
 
 /// Apply `op` to each named unit. An empty `units` means *every* unit. Unit
@@ -212,6 +214,7 @@ mod tests {
             units: vec![UnitStatus {
                 unit: "resolver".to_string(),
                 state: UnitState::Running { pid: Some(42) },
+                started_unix: Some(1_700_000_000),
             }],
         };
         let (r2, p2) = (req.clone(), resp.clone());
@@ -232,6 +235,7 @@ mod tests {
             ControlResponse::Ok { units } => {
                 assert_eq!(units[0].unit, "resolver");
                 assert_eq!(units[0].state, UnitState::Running { pid: Some(42) });
+                assert_eq!(units[0].started_unix, Some(1_700_000_000));
             }
             ControlResponse::Err { .. } => panic!("expected Ok"),
         }

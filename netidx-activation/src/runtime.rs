@@ -150,11 +150,21 @@ pub async fn load_units(dir: Option<&PathBuf>) -> Result<HashMap<String, Unit>> 
 enum ProcStatus {
     NotStarted,
     Died(Instant),
-    Running(platform::Spawned),
+    Running {
+        proc: platform::Spawned,
+        started_unix: u64,
+    },
     /// Explicitly stopped via the control socket — every auto-restart path
     /// (crash, OnAccess, reconfigure) treats this as "leave it alone" until
     /// an explicit `Start`.
     Stopped,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 enum ToProcess {
@@ -170,13 +180,15 @@ enum ToProcess {
 
 /// Snapshot a process's runtime state for the control protocol.
 fn unit_status(name: &str, proc: &ProcStatus) -> UnitStatus {
-    let state = match proc {
-        ProcStatus::NotStarted => UnitState::NotStarted,
-        ProcStatus::Stopped => UnitState::Stopped,
-        ProcStatus::Died(_) => UnitState::Died,
-        ProcStatus::Running(spawned) => UnitState::Running { pid: spawned.id() },
+    let (state, started_unix) = match proc {
+        ProcStatus::NotStarted => (UnitState::NotStarted, None),
+        ProcStatus::Stopped => (UnitState::Stopped, None),
+        ProcStatus::Died(_) => (UnitState::Died, None),
+        ProcStatus::Running { proc, started_unix } => {
+            (UnitState::Running { pid: proc.id() }, Some(*started_unix))
+        }
     };
-    UnitStatus { unit: name.to_string(), state }
+    UnitStatus { unit: name.to_string(), state, started_unix }
 }
 
 /// Grace period an explicitly stop/restart'd process gets to exit on SIGTERM
@@ -194,7 +206,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// shutdown event on Windows), then a hard kill after `grace` — and reap
 /// it. A no-op for any non-running state.
 async fn stop_proc(proc: &mut ProcStatus, grace: Duration) {
-    if let ProcStatus::Running(spawned) = proc {
+    if let ProcStatus::Running { proc: spawned, .. } = proc {
         platform::stop_proc(spawned, grace).await;
     }
 }
@@ -232,7 +244,7 @@ impl Process {
         }
         async fn wait_proc(proc: &mut ProcStatus) -> Result<ExitStatus> {
             match proc {
-                ProcStatus::Running(proc) => Ok(proc.wait().await?),
+                ProcStatus::Running { proc, .. } => Ok(proc.wait().await?),
                 ProcStatus::Died(_) | ProcStatus::NotStarted | ProcStatus::Stopped => {
                     future::pending().await
                 }
@@ -259,7 +271,10 @@ impl Process {
                         error!("failed to spawn process {} failed with {}", cfg.exe, e)
                     }
                     Ok(spawned) => {
-                        *proc = ProcStatus::Running(spawned);
+                        *proc = ProcStatus::Running {
+                            proc: spawned,
+                            started_unix: now_unix(),
+                        };
                         *default = None;
                     }
                 },
@@ -293,7 +308,7 @@ impl Process {
             job: &platform::Job,
         ) {
             match proc {
-                ProcStatus::Running(_) | ProcStatus::Stopped => (),
+                ProcStatus::Running { .. } | ProcStatus::Stopped => (),
                 ProcStatus::NotStarted => match &unit.trigger {
                     Trigger::OnAccess(_) => (),
                     Trigger::OnStart => start(proc, default, &unit.process, job),
@@ -316,7 +331,7 @@ impl Process {
                         match proc {
                             // A manually-stopped unit stays stopped across a
                             // reconfigure; a running one keeps running.
-                            ProcStatus::Running(_) | ProcStatus::Stopped => (),
+                            ProcStatus::Running { .. } | ProcStatus::Stopped => (),
                             ProcStatus::NotStarted | ProcStatus::Died(_) => {
                                 default = publish(&publisher, &unit.trigger)?;
                                 maybe_restart(&mut proc, &mut default, &unit, &job).await
@@ -335,7 +350,7 @@ impl Process {
                                 default = None;
                             }
                             ControlOp::Start => {
-                                if !matches!(proc, ProcStatus::Running(_)) {
+                                if !matches!(proc, ProcStatus::Running { .. }) {
                                     // Force-start regardless of trigger (an
                                     // explicit operator action), clearing any
                                     // Stopped latch. `start` sets `default =
@@ -371,7 +386,7 @@ impl Process {
                     }
                 },
                 () = wait_default(&mut default).fuse() => match &proc {
-                    ProcStatus::Running(_) | ProcStatus::Stopped => (),
+                    ProcStatus::Running { .. } | ProcStatus::Stopped => (),
                     ProcStatus::NotStarted => start(&mut proc, &mut default, &unit.process, &job),
                     ProcStatus::Died(when) => {
                         let when = *when;
@@ -520,7 +535,11 @@ async fn handle_control_conn(
     }
     let results = join_all(pending.into_iter().map(|(display, rrx)| async move {
         match rrx {
-            None => UnitStatus { unit: display, state: UnitState::NotStarted },
+            None => UnitStatus {
+                unit: display,
+                state: UnitState::NotStarted,
+                started_unix: None,
+            },
             // The control op itself bounds the wait (CONTROL_SHUTDOWN_GRACE);
             // this is a backstop against a wedged supervisor task.
             Some(rrx) => match timeout(Duration::from_secs(25), rrx).await {
@@ -528,7 +547,11 @@ async fn handle_control_conn(
                     st.unit = unit_key(&st.unit).to_string();
                     st
                 }
-                _ => UnitStatus { unit: display, state: UnitState::Died },
+                _ => UnitStatus {
+                    unit: display,
+                    state: UnitState::Died,
+                    started_unix: None,
+                },
             },
         }
     }))

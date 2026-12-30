@@ -212,6 +212,15 @@ impl ResolverConfig {
             .fold(ReadGate::No, |acc, m| acc.strictest(m.read_gated))
     }
 
+    pub fn max_writer_ttl(&self) -> std::time::Duration {
+        self.0
+            .member_servers
+            .iter()
+            .map(|m| std::time::Duration::from_secs(m.writer_ttl))
+            .max()
+            .unwrap_or(std::time::Duration::from_secs(120))
+    }
+
     /// This resolver cluster's [`ResolverClusterFacts`] for the admin domain map:
     /// advertisable members + base path + resolver hierarchy edges.
     pub fn cluster_facts(&self) -> ResolverClusterFacts {

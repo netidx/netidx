@@ -207,25 +207,17 @@ async fn recover_ca_addr(state: &Arc<Server>) -> bool {
 /// operator who has just shut a gate sees it rather than waiting out the poll.
 pub(super) async fn report_facts(state: &Arc<Server>) -> bool {
     let cfg = state.read(move |state| state.cfg.clone()).await;
-    let (resolver, facts) = local_resolver_data(&cfg).await;
+    let cleared = state.cleared_startup_gate_for();
+    let (resolver, facts) = local_resolver_data(&cfg, cleared).await;
     if state.has_ca().await {
         let Some(ca_dir) = state.ca_dir().await else { return true };
         let config_lock = state.config_lock.clone();
-        // The CA converges on its own models by the same route as everyone
-        // else, just without a round trip. It is usually a resolver and an
-        // id-map host too, and nothing else would ever bring it up to date.
-        //
-        // Before the report, so that what it reports about itself is what it
-        // has just finished applying rather than a poll behind.
         if let Err(e) = converge_self(state).await {
             warn!("admin-server: {e:#}");
         }
-        // What we have applied, read the same way a member reads it before its
-        // register — the CA is a member too, and the report it files about
-        // itself has to come from the same place or it will disagree.
         let report = RegisterRequest {
             addr: cfg.listen,
-            resolver: local_resolver_data(&cfg).await.1,
+            resolver: local_resolver_data(&cfg, state.cleared_startup_gate_for()).await.1,
             id_map_version: state.applied_id_map_version().await,
             perms_version: state.applied_perms_version().await,
             config_version: state.applied_config_version().await,

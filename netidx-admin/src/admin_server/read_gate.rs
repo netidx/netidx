@@ -164,6 +164,15 @@ pub(super) async fn handle_apply_set_read_gate(
     );
     let resp = apply_local(state, req.gate).await;
     if let ApplySetReadGateResponse::Ok(()) = resp {
+        if req.gate == ReadGate::No {
+            let cfg = state.read(move |s| s.cfg.clone()).await;
+            let started = super::topology::running_resolver_status(&cfg)
+                .await
+                .and_then(|st| st.started_unix);
+            state.set_cleared_startup_gate_for(started);
+        } else {
+            state.set_cleared_startup_gate_for(None);
+        }
         if tokio::time::timeout(PUSH_TIMEOUT, super::runtime::report_facts(state))
             .await
             .is_err()

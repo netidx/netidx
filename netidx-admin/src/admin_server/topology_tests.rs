@@ -506,3 +506,89 @@ fn the_ca_poll_refreshes_its_own_status_but_never_its_own_grant() {
     assert_eq!(blind.resolver, Some(member));
     assert_eq!(blind.cluster, Some(cluster));
 }
+
+#[test]
+fn startup_read_gate_matches_delay_reads_unit_and_respects_clear() {
+    use netidx::resolver_server::config::ReadGate;
+    use netidx_activation::{
+        control::{UnitState, UnitStatus},
+        file::{ProcessCfgBuilder, UnitBuilder},
+    };
+    use std::collections::BTreeMap;
+
+    let mk_unit = |args: &[&str]| {
+        UnitBuilder::default()
+            .process(
+                ProcessCfgBuilder::default()
+                    .exe("/usr/local/bin/netidx".to_string())
+                    .args(args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap()
+    };
+
+    let mut defs = BTreeMap::new();
+    defs.insert(
+        "other".to_string(),
+        mk_unit(&["resolver-server", "-c", "/other/resolver.json", "--delay-reads"]),
+    );
+    defs.insert(
+        "no-delay".to_string(),
+        mk_unit(&["resolver-server", "-c", "/etc/netidx/resolver.json"]),
+    );
+    assert_eq!(
+        resolver_delay_reads_unit_name(&defs, Path::new("/etc/netidx/resolver.json")),
+        None
+    );
+
+    defs.insert(
+        "resolver".to_string(),
+        mk_unit(&[
+            "resolver-server",
+            "--config=/etc/netidx/resolver.json",
+            "-f",
+            "--delay-reads",
+        ]),
+    );
+    assert_eq!(
+        resolver_delay_reads_unit_name(&defs, Path::new("/etc/netidx/resolver.json")),
+        Some("resolver".to_string())
+    );
+
+    let ttl = Duration::from_secs(120);
+    let started = 1_800_000_000u64;
+    let status = UnitStatus {
+        unit: "resolver".to_string(),
+        state: UnitState::Running { pid: Some(123) },
+        started_unix: Some(started),
+    };
+    let during = chrono::DateTime::from_timestamp((started + 30) as i64, 0).unwrap();
+    let expected_until =
+        chrono::DateTime::from_timestamp((started + 120) as i64, 0).unwrap();
+    assert_eq!(
+        startup_read_gate_from_status(&status, ttl, None, during),
+        ReadGate::Until(expected_until)
+    );
+    // Explicitly opening this process instance suppresses its startup delay.
+    assert_eq!(
+        startup_read_gate_from_status(&status, ttl, Some(started), during),
+        ReadGate::No
+    );
+    // A subsequent restart has a new started_unix and is gated again.
+    assert_eq!(
+        startup_read_gate_from_status(&status, ttl, Some(started - 5), during),
+        ReadGate::Until(expected_until)
+    );
+    // Once elapsed, it reports open.
+    let after = chrono::DateTime::from_timestamp((started + 120) as i64, 0).unwrap();
+    assert_eq!(startup_read_gate_from_status(&status, ttl, None, after), ReadGate::No);
+    // A stopped unit is not startup-gated.
+    let stopped = UnitStatus {
+        unit: "resolver".to_string(),
+        state: UnitState::Stopped,
+        started_unix: None,
+    };
+    assert_eq!(startup_read_gate_from_status(&stopped, ttl, None, during), ReadGate::No);
+}

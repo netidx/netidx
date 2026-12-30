@@ -689,7 +689,6 @@ mod review {
             cfg: member,
             id,
             mount: Path::from("/"),
-            delay_reads: None,
             read_gate: Arc::new(Gate::new(ReadGate::No)),
         })
     }
@@ -773,7 +772,6 @@ mod review {
             cfg: member,
             id,
             mount: Path::from("/"),
-            delay_reads: None,
             read_gate: Arc::new(Gate::new(ReadGate::No)),
         });
         let anon = super::super::auth::ANONYMOUS.clone();
@@ -1451,11 +1449,61 @@ mod review {
         let port = free_port();
         let cfg = anon_server_cfg(port, None, ReadGate::No, 1).await;
         let server = Server::new(config::Config::from_file(cfg)?, true, 0).await?;
+        assert!(!server.reads_allowed());
         assert!(raw_connect_read(*server.local_addr()).await.is_err());
         time::sleep(Duration::from_millis(1200)).await;
+        assert!(server.reads_allowed());
         let mut con = raw_connect_read(*server.local_addr()).await?;
         con.send_one(&ToRead::List(p("/"))).await?;
         con.receive::<FromRead>().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delay_reads_survives_referral_reload_and_opens_on_explicit_open()
+    -> Result<()> {
+        use super::super::Server;
+        use crate::{
+            protocol::resolver::{FromRead, ToRead},
+            testing::free_port,
+        };
+        let mk_parent = |port: u16| sfile::Referral {
+            path: ArcStr::from("/eu"),
+            ttl: None,
+            addrs: vec![(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                sfile::RefAuth::Anonymous,
+            )],
+        };
+        let port = free_port();
+        let initial =
+            anon_server_cfg(port, Some(mk_parent(11111)), ReadGate::No, 60).await;
+        let server = Server::new(config::Config::from_file(initial)?, true, 0).await?;
+        assert!(!server.reads_allowed());
+        assert!(raw_connect_read(*server.local_addr()).await.is_err());
+
+        // An unrelated referral update must not clear the active startup delay.
+        let ref_edit =
+            anon_server_cfg(port, Some(mk_parent(22222)), ReadGate::No, 60).await;
+        server.reload(&ref_edit).await?;
+        assert!(!server.reads_allowed());
+        assert!(raw_connect_read(*server.local_addr()).await.is_err());
+
+        // An explicit gate-only re-save with ReadGate::No opens reads early.
+        server.reload(&ref_edit).await?;
+        assert!(server.reads_allowed());
+        let mut con = raw_connect_read(*server.local_addr()).await?;
+        con.send_one(&ToRead::List(p("/eu"))).await?;
+        con.receive::<FromRead>().await?;
+
+        // A stricter configured gate wins over a shorter delay_reads window.
+        let port2 = free_port();
+        let long_gate =
+            ReadGate::Until(chrono::Utc::now() + chrono::Duration::seconds(60));
+        let cfg2 = anon_server_cfg(port2, None, long_gate, 1).await;
+        let server2 = Server::new(config::Config::from_file(cfg2)?, true, 0).await?;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!server2.reads_allowed());
         Ok(())
     }
 
@@ -1847,7 +1895,6 @@ mod review {
             cfg: member,
             id,
             mount: Path::from("/"),
-            delay_reads: None,
             read_gate: Arc::new(Gate::new(ReadGate::No)),
         });
         let hello = ClientHelloWrite {
@@ -1999,7 +2046,6 @@ mod review {
             cfg: member,
             id,
             mount: Path::from("/"),
-            delay_reads: None,
             read_gate: Arc::new(Gate::new(ReadGate::No)),
         }))
     }
@@ -2529,7 +2575,6 @@ mod review {
             cfg: member,
             id,
             mount: Path::from("/"),
-            delay_reads: None,
             read_gate: Arc::new(Gate::new(ReadGate::No)),
         });
         let hello = ClientHelloWrite {

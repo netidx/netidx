@@ -391,13 +391,114 @@ async fn resolver_info(config: &Path) -> Result<Option<ResolverAddr>> {
     Ok(rc.resolver_addrs().into_iter().next())
 }
 
+fn paths_match(a: &Path, b: &Path) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(ca, cb)| ca == cb)
+}
+
+fn unit_config_arg(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-c" || arg == "--config" {
+            return iter.next().map(String::as_str);
+        }
+        if let Some(rest) = arg.strip_prefix("--config=") {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn resolver_delay_reads_unit_name(
+    defs: &std::collections::BTreeMap<String, netidx_activation::file::Unit>,
+    resolver_config: &Path,
+) -> Option<String> {
+    defs.iter().find_map(|(name, unit)| {
+        let args = &unit.process.args;
+        let is_resolver = args.iter().any(|a| a == "resolver-server");
+        let delays = args.iter().any(|a| a == "--delay-reads");
+        let matches_cfg = unit_config_arg(args)
+            .is_some_and(|cfg| paths_match(Path::new(cfg), resolver_config));
+        (is_resolver && delays && matches_cfg).then(|| name.clone())
+    })
+}
+
+fn startup_read_gate_from_status(
+    status: &netidx_activation::control::UnitStatus,
+    writer_ttl: Duration,
+    cleared_for: Option<u64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> netidx::resolver_server::config::ReadGate {
+    use netidx::resolver_server::config::ReadGate;
+    if !matches!(status.state, netidx_activation::control::UnitState::Running { .. }) {
+        return ReadGate::No;
+    }
+    let Some(started) = status.started_unix else { return ReadGate::No };
+    if cleared_for == Some(started) {
+        return ReadGate::No;
+    }
+    let Some(started_dt) = chrono::DateTime::from_timestamp(started as i64, 0) else {
+        return ReadGate::No;
+    };
+    let Ok(ttl) = chrono::Duration::from_std(writer_ttl) else {
+        return ReadGate::No;
+    };
+    let until = started_dt + ttl;
+    if until > now { ReadGate::Until(until) } else { ReadGate::No }
+}
+
+pub(super) async fn running_resolver_status(
+    cfg: &AdminServerConfig,
+) -> Option<netidx_activation::control::UnitStatus> {
+    let role = cfg.roles.resolver.as_ref()?;
+    let units_dir = cfg
+        .activation_units_dir
+        .clone()
+        .or_else(netidx_activation::runtime::default_units_dir)?;
+    let defs = crate::activation::ActivationDir::open(Some(&units_dir))
+        .and_then(|ad| ad.list())
+        .ok()?;
+    let unit_name = resolver_delay_reads_unit_name(&defs, &role.config)?;
+    let req = netidx_activation::control::ControlRequest {
+        op: netidx_activation::control::ControlOp::Status,
+        units: vec![unit_name],
+    };
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        netidx_activation::control::control(&units_dir, &req),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    match resp {
+        netidx_activation::control::ControlResponse::Ok { units } => {
+            units.into_iter().next()
+        }
+        netidx_activation::control::ControlResponse::Err { .. } => None,
+    }
+}
+
 pub(super) async fn local_resolver_data(
     cfg: &AdminServerConfig,
+    cleared_startup_gate_for: Option<u64>,
 ) -> (Option<ResolverAddr>, Option<admin_proto::ResolverClusterFacts>) {
     let Some(role) = cfg.roles.resolver.as_ref() else { return (None, None) };
     match crate::resolver::ResolverConfig::load_async(&role.config).await {
         Ok(config) => {
-            (config.resolver_addrs().into_iter().next(), Some(config.cluster_facts()))
+            let mut facts = config.cluster_facts();
+            if let Some(status) = running_resolver_status(cfg).await {
+                let startup = startup_read_gate_from_status(
+                    &status,
+                    config.max_writer_ttl(),
+                    cleared_startup_gate_for,
+                    chrono::Utc::now(),
+                );
+                facts.read_gated = facts.read_gated.strictest(startup);
+            }
+            (config.resolver_addrs().into_iter().next(), Some(facts))
         }
         Err(e) => {
             warn!(
