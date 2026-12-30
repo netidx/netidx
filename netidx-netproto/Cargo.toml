@@ -22,7 +22,6 @@ netidx-derive = { version = "0.32.0", path = "../netidx-derive" }
 netidx-value = { version = "0.32.0", path = "../netidx-value" }
 nohash = { workspace = true }
 poolshark = { workspace = true }
-seq-macro = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 smallvec = { workspace = true }

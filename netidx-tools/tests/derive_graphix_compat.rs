@@ -158,6 +158,7 @@ async fn unit_enum() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[allow(clippy::approx_constant)]
 async fn mixed_enum() -> Result<()> {
     check(MixedEnum::Circle { radius: 3.14 }, "`Circle({radius: 3.14})").await?;
     check(MixedEnum::Point(1.0, 2.0), "`Point(1.0, 2.0)").await?;

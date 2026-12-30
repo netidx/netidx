@@ -23,10 +23,7 @@ pub static PATH_ESC: LazyLock<Escape> =
     LazyLock::new(|| Escape::new('\\', &['\\', '/'], &[], None).unwrap());
 
 fn is_canonical(s: &str) -> bool {
-    for _ in Path::parts(s).filter(|p| *p == "") {
-        return false;
-    }
-    true
+    !Path::parts(s).any(str::is_empty)
 }
 
 fn canonize(s: &str) -> String {

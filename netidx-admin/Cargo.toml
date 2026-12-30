@@ -68,7 +68,6 @@ aes-gcm = { workspace = true }
 argon2 = { workspace = true }
 openssl = { workspace = true }
 time = { workspace = true }
-zstd = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }

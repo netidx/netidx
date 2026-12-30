@@ -851,6 +851,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::approx_constant)]
     fn parse() {
         assert_eq!(Value::U32(23), parse_value("u32:23").unwrap());
         assert_eq!(Value::V32(42), parse_value("v32:42").unwrap());

@@ -28,8 +28,6 @@ cbindgen = "0.29"
 chrono = { version = "^0.4.24", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 compact_str = { version = "0.10", features = ["serde"] }
-crossbeam = "0.8"
-crossbeam-queue = "0.3"
 cross-krb5 = { version = "0.5", default-features = false }
 ctrlc = { version = "3", features = ["termination"] }
 daemonize = "0.5"
@@ -84,7 +82,6 @@ quote = "1"
 rand = "0.10"
 rayon = "1"
 rcgen = "0.14"
-regex = "1"
 reqwest = { version = "0.13", default-features = false }
 rust_decimal = { version = "1", features = [
     "serde-with-float",
@@ -97,7 +94,6 @@ rustls-pki-types = "1"
 core-foundation = "0.10"
 security-framework = { version = "3", features = ["OSX_10_15"] }
 security-framework-sys = "2"
-seq-macro = "0.3"
 serde_derive = "1"
 serde_json = "1"
 serde = { version = "1", features = ["rc"] }
