@@ -1,6 +1,6 @@
 [package]
 name = "netidx-derive"
-version = "0.32.0"
+version = "1.0.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 edition = "2024"
 license = "MIT"

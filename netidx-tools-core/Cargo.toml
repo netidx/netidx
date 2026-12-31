@@ -1,6 +1,6 @@
 [package]
 name = "netidx-tools-core"
-version = "0.32.0"
+version = "1.0.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 edition = "2024"
 license = "MIT"
@@ -18,5 +18,5 @@ krb5_iov = ["netidx/krb5_iov"]
 
 [dependencies]
 anyhow = { workspace = true }
-netidx = { path = "../netidx", version = "0.32.0", default-features = false }
+netidx = { path = "../netidx", version = "1.0.0", default-features = false }
 clap = { workspace = true }

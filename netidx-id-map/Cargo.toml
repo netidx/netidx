@@ -1,6 +1,6 @@
 [package]
 name = "netidx-id-map"
-version = "0.32.0"
+version = "1.0.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 edition = "2024"
 license = "MIT"
@@ -20,8 +20,8 @@ compact_str = { workspace = true }
 derive_builder = { workspace = true }
 enumflags2 = { workspace = true }
 log = { workspace = true }
-netidx-core = { path = "../netidx-core", version = "0.32.0" }
-netidx-derive = { path = "../netidx-derive", version = "0.32.0" }
+netidx-core = { path = "../netidx-core", version = "1.0.0" }
+netidx-derive = { path = "../netidx-derive", version = "1.0.0" }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }

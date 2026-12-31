@@ -1,6 +1,6 @@
 [package]
 name = "netidx-admin"
-version = "0.32.0"
+version = "1.0.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 edition = "2024"
 license = "MIT"
@@ -26,14 +26,14 @@ bytes = { workspace = true }
 compact_str = { workspace = true }
 dirs = { workspace = true }
 enumflags2 = { workspace = true }
-netidx = { path = "../netidx", version = "0.32.0", default-features = false }
-netidx-core = { path = "../netidx-core", version = "0.32.0" }
-netidx-derive = { path = "../netidx-derive", version = "0.32.0" }
-netidx-activation = { path = "../netidx-activation", version = "0.32.0" }
+netidx = { path = "../netidx", version = "1.0.0", default-features = false }
+netidx-core = { path = "../netidx-core", version = "1.0.0" }
+netidx-derive = { path = "../netidx-derive", version = "1.0.0" }
+netidx-activation = { path = "../netidx-activation", version = "1.0.0" }
 rand = { workspace = true }
-netidx-id-map = { path = "../netidx-id-map", version = "0.32.0" }
-netidx-tpm = { path = "../netidx-tpm", version = "0.32.0" }
-netidx-admin-proto = { path = "../netidx-admin-proto", version = "0.32.0" }
+netidx-id-map = { path = "../netidx-id-map", version = "1.0.0" }
+netidx-tpm = { path = "../netidx-tpm", version = "1.0.0" }
+netidx-admin-proto = { path = "../netidx-admin-proto", version = "1.0.0" }
 parking_lot = { workspace = true }
 poolshark = { workspace = true }
 rustls-pemfile = { workspace = true }

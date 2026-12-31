@@ -1,6 +1,6 @@
 [package]
 name = "netidx-examples"
-version = "0.32.0"
+version = "1.0.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 edition = "2024"
 license = "MIT"
@@ -13,15 +13,15 @@ keywords = ["networking", "distributed", "kerberos", "tool"]
 categories = ["network-programming"]
 
 [dependencies]
-netidx-core = { version = "0.32.0", path = "../netidx-core" }
-netidx-netproto = { version = "0.32.0", path = "../netidx-netproto" }
-netidx-value = { version = "0.32.0", path = "../netidx-value" }
-netidx = { version = "0.32.0", path = "../netidx" }
-netidx-archive = { version = "0.32.0", path = "../netidx-archive" }
-netidx-protocols = { version = "0.32.0", path = "../netidx-protocols" }
-netidx-container = { version = "0.32.0", path = "../netidx-container" }
-netidx-derive = { version = "0.32.0", path = "../netidx-derive" }
-netidx-wsproxy = { version = "0.32.0", path = "../netidx-wsproxy" }
+netidx-core = { version = "1.0.0", path = "../netidx-core" }
+netidx-netproto = { version = "1.0.0", path = "../netidx-netproto" }
+netidx-value = { version = "1.0.0", path = "../netidx-value" }
+netidx = { version = "1.0.0", path = "../netidx" }
+netidx-archive = { version = "1.0.0", path = "../netidx-archive" }
+netidx-protocols = { version = "1.0.0", path = "../netidx-protocols" }
+netidx-container = { version = "1.0.0", path = "../netidx-container" }
+netidx-derive = { version = "1.0.0", path = "../netidx-derive" }
+netidx-wsproxy = { version = "1.0.0", path = "../netidx-wsproxy" }
 env_logger = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }

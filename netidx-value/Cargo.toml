@@ -1,6 +1,6 @@
 [package]
 name = "netidx-value"
-version = "0.32.0"
+version = "1.0.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 edition = "2024"
 homepage = "https://netidx.github.io/netidx-book/"
@@ -24,7 +24,7 @@ fish-printf = { workspace = true }
 ahash = { workspace = true }
 indexmap = { workspace = true }
 immutable-chunkmap = { workspace = true }
-netidx-core = { version = "0.32.0", path = "../netidx-core" }
+netidx-core = { version = "1.0.0", path = "../netidx-core" }
 parking_lot = { workspace = true }
 poolshark = { workspace = true }
 rust_decimal = { workspace = true }

@@ -1,6 +1,6 @@
 [package]
 name = "netidx-activation"
-version = "0.32.0"
+version = "1.0.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 edition = "2024"
 license = "MIT"
@@ -19,9 +19,9 @@ derive_builder = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
-netidx = { path = "../netidx", version = "0.32.0", default-features = false }
-netidx-core = { path = "../netidx-core", version = "0.32.0" }
-netidx-derive = { path = "../netidx-derive", version = "0.32.0" }
+netidx = { path = "../netidx", version = "1.0.0", default-features = false }
+netidx-core = { path = "../netidx-core", version = "1.0.0" }
+netidx-derive = { path = "../netidx-derive", version = "1.0.0" }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
