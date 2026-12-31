@@ -36,6 +36,7 @@ use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     task, time,
 };
+use triomphe::Arc as TArc;
 
 /// The least room a read is given.
 const READ: usize = 64 * 1024;
@@ -226,11 +227,22 @@ impl OutBuf {
     }
 }
 
+struct FlushCounters {
+    bytes_written: AtomicU64,
+    batches_flushed: AtomicU64,
+}
+
+impl FlushCounters {
+    fn new() -> Self {
+        Self { bytes_written: AtomicU64::new(0), batches_flushed: AtomicU64::new(0) }
+    }
+}
+
 fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>(
     ctx: Option<K5CtxWrap<C>>,
     mut soc: WriteHalf<S>,
     stop: oneshot::Receiver<()>,
-    bytes_written: Arc<AtomicU64>,
+    counters: TArc<FlushCounters>,
     drain_grace: Duration,
 ) -> Sender<GPooled<OutBuf>> {
     let (tx, mut rx) = mpsc::channel::<GPooled<OutBuf>>(3);
@@ -264,7 +276,7 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
                         &mut soc,
                         &data.0[..],
                         false,
-                        &bytes_written,
+                        &counters.bytes_written,
                         drain_grace,
                         &mut stop,
                         &mut draining,
@@ -280,7 +292,7 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
                             &mut soc,
                             msg,
                             true,
-                            &bytes_written,
+                            &counters.bytes_written,
                             drain_grace,
                             &mut stop,
                             &mut draining,
@@ -292,6 +304,7 @@ fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>
                     let _ = data.0.try_reclaim(len);
                 }
             }
+            counters.batches_flushed.fetch_add(1, Ordering::Release);
         };
         info!("flush task shutting down {:?}", res)
     });
@@ -303,7 +316,8 @@ pub(crate) struct WriteChannel {
     /// Sending `()` cancels `flush_task` immediately; dropping starts the
     /// drain grace period.
     stop: Option<oneshot::Sender<()>>,
-    bytes_written: Arc<AtomicU64>,
+    counters: TArc<FlushCounters>,
+    batches_queued: u64,
     /// Batches with no room for another message, oldest first.
     full: VecDeque<GPooled<OutBuf>>,
     buf: GPooled<OutBuf>,
@@ -329,17 +343,18 @@ impl WriteChannel {
         drain_grace: Duration,
     ) -> WriteChannel {
         let (stop_tx, stop_rx) = oneshot::channel();
-        let bytes_written = Arc::new(AtomicU64::new(0));
+        let counters = TArc::new(FlushCounters::new());
         WriteChannel {
             to_flush: flush_task(
                 ctx,
                 socket,
                 stop_rx,
-                Arc::clone(&bytes_written),
+                TArc::clone(&counters),
                 drain_grace,
             ),
             stop: Some(stop_tx),
-            bytes_written,
+            counters,
+            batches_queued: 0,
             full: VecDeque::new(),
             buf: OutBuf::none(),
         }
@@ -398,7 +413,17 @@ impl WriteChannel {
 
     /// Total payload bytes written to the underlying socket by `flush_task`.
     pub(crate) fn bytes_written(&self) -> u64 {
-        self.bytes_written.load(Ordering::Relaxed)
+        self.counters.bytes_written.load(Ordering::Relaxed)
+    }
+
+    /// Number of batches handed to `flush_task`.
+    pub(crate) fn batches_queued(&self) -> u64 {
+        self.batches_queued
+    }
+
+    /// Number of batches `flush_task` has finished writing to the socket.
+    pub(crate) fn batches_flushed(&self) -> u64 {
+        self.counters.batches_flushed.load(Ordering::Acquire)
     }
 
     /// Initiate sending all outgoing messages. The actual send will
@@ -437,7 +462,10 @@ impl WriteChannel {
     /// Give `batch` to the flush task, or back if it has no room.
     fn try_send(&mut self, batch: GPooled<OutBuf>) -> Result<Option<GPooled<OutBuf>>> {
         match self.to_flush.try_send(batch) {
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                self.batches_queued += 1;
+                Ok(None)
+            }
             Err(e) if e.is_full() => Ok(Some(e.into_inner())),
             Err(_) => bail!("can't flush to closed connection"),
         }
@@ -462,7 +490,7 @@ impl WriteChannel {
             if self.try_flush()? {
                 return Ok(());
             }
-            let mut progress = self.bytes_written.load(Ordering::Relaxed);
+            let mut progress = self.counters.bytes_written.load(Ordering::Relaxed);
             loop {
                 match time::timeout(
                     timeout,
@@ -473,7 +501,7 @@ impl WriteChannel {
                     Ok(Ok(())) => break,
                     Ok(Err(_)) => bail!("can't flush to closed connection"),
                     Err(_) => {
-                        let now = self.bytes_written.load(Ordering::Relaxed);
+                        let now = self.counters.bytes_written.load(Ordering::Relaxed);
                         if now != progress {
                             progress = now;
                             continue;

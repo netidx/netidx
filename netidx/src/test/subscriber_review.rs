@@ -979,8 +979,10 @@ async fn far_publisher(
     Ok(pb)
 }
 
-/// 20 MB of values take the client 4 s to load. Meanwhile a small one is updated with a
-/// timeout of 1 s until the send queue backs up, and what was queued before that counts.
+/// 20 MB of values (in 2 MB subscribe chunks so some arrive before the cutoff
+/// even with atomic batches) take the client 4 s to load. Meanwhile a small one
+/// is updated by one commit with a timeout of 1 s, and what was queued before
+/// that counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_client_is_cut_off_even_if_it_is_still_reading() -> Result<()> {
     let env = crate::InternalOnly::new().await?;
@@ -1017,12 +1019,9 @@ async fn a_slow_client_is_cut_off_even_if_it_is_still_reading() -> Result<()> {
     };
     let update = async {
         time::sleep(Duration::from_secs(1)).await;
-        for i in 1..=10u64 {
-            let mut b = pb.start_batch();
-            clock.update(&mut b, i);
-            b.commit(Some(Duration::from_secs(1))).await;
-            time::sleep(Duration::from_millis(100)).await;
-        }
+        let mut b = pb.start_batch();
+        clock.update(&mut b, 1u64);
+        b.commit(Some(Duration::from_secs(1))).await;
     };
     let (loaded, ()) = tokio::join!(rows, update);
     assert!(loaded > 0 && loaded < 200, "{loaded} values were loaded");

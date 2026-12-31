@@ -383,6 +383,9 @@ struct ClientCtx {
     pending_receipts: PendingReceipts,
     out: Vec<OutItem>,
     queued_seq: u64,
+    /// `(write_con.batches_queued(), queued_seq)` pairs handed to `flush_task`
+    /// whose deadlines wait until `batches_flushed` reaches `batch`.
+    in_flight: VecDeque<(u64, u64)>,
     shutdown_deadline: Option<Instant>,
     deferred_subs: DeferredSubs,
     deferred_subs_batch: Vec<(Path, Permissions)>,
@@ -417,6 +420,7 @@ impl ClientCtx {
             pending_receipts,
             out: Vec::new(),
             queued_seq: 0,
+            in_flight: VecDeque::new(),
             shutdown_deadline: None,
             deferred_subs,
             deferred_subs_batch: Vec::new(),
@@ -638,6 +642,38 @@ impl ClientCtx {
         }
     }
 
+    fn retire_flushed(&mut self, con: &WriteChannel, deadlines: &Deadlines) {
+        let done = con.batches_flushed();
+        let mut seq = 0;
+        while let Some(&(batch, s)) = self.in_flight.front() {
+            if batch <= done {
+                self.in_flight.pop_front();
+                seq = seq.max(s);
+            } else {
+                break;
+            }
+        }
+        if seq > 0 {
+            deadlines.mark_flushed(seq);
+        }
+    }
+
+    fn track_flushed(&mut self, con: &WriteChannel, deadlines: &Deadlines) {
+        let batch = con.batches_queued();
+        if self.queued_seq > 0 {
+            if batch <= con.batches_flushed() && self.in_flight.is_empty() {
+                deadlines.mark_flushed(self.queued_seq);
+            } else if let Some(last) = self.in_flight.back_mut()
+                && last.0 == batch
+            {
+                last.1 = last.1.max(self.queued_seq);
+            } else {
+                self.in_flight.push_back((batch, self.queued_seq));
+            }
+        }
+        self.retire_flushed(con, deadlines);
+    }
+
     fn encode_out(
         &mut self,
         con: &mut WriteChannel,
@@ -664,7 +700,7 @@ impl ClientCtx {
             }
         }
         if con.bytes_queued() == 0 {
-            deadlines.mark_flushed(self.queued_seq);
+            self.track_flushed(con, deadlines);
         }
         Ok(())
     }
@@ -1003,9 +1039,10 @@ impl ClientCtx {
                 select_biased! {
                     r = flush(&mut write_con).fuse() => {
                         r?;
-                        deadlines.mark_flushed(self.queued_seq);
+                        self.track_flushed(&write_con, &deadlines);
                     },
                     _ = hb.tick().fuse() => {
+                        self.retire_flushed(&write_con, &deadlines);
                         let shutting_down = TArc::count(&deadlines) == 1;
                         if !shutting_down
                             && !self.msg_sent

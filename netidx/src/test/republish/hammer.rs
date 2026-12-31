@@ -1162,7 +1162,30 @@ impl fmt::Display for Failure {
     }
 }
 
+fn max_concurrent_domains() -> usize {
+    #[cfg(unix)]
+    let budget = {
+        let mut lim = nix::libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // Safety: `lim` is a valid out-pointer for `getrlimit`.
+        let rc = unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut lim) };
+        if rc == 0 {
+            // Each Domain opens ~125 sockets; leave headroom for other tests in
+            // the same cargo-test process.
+            (lim.rlim_cur.saturating_sub(350) / 180) as usize
+        } else {
+            3
+        }
+    };
+    #[cfg(not(unix))]
+    let budget = 4;
+    budget.clamp(1, 16)
+}
+
+static DOMAIN_SLOTS: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(max_concurrent_domains()));
+
 async fn run(plan: Plan) -> Option<Failure> {
+    let _permit = DOMAIN_SLOTS.acquire().await.unwrap();
     let domain = Domain::new(plan.clone()).await;
     let why = match tokio::spawn(domain.run()).await {
         Ok(Ok(())) => return None,
