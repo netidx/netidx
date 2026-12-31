@@ -1,489 +1,146 @@
-# Unreleased
+# 1.0.0
 
+Netidx 1.0 adds a complete administration, PKI, and process-supervision stack
+(six new crates), rewrites the resolver client for dynamic cluster topology
+changes, hardens the resolver server and publisher against security and
+availability bugs, and brings live zero-downtime reloads, error observability,
+and significant memory and CPU improvements across the workspace.
 
-- Fixed: each subscribed path of a published value now has its own subscription
-  instead of sharing one per value. **If you register one update channel on two
-  aliases of the same value, it now receives each update twice (once per
-  subscribed path).** Unsubscribing one alias no longer stops updates on the
-  other, and the publisher now checks permissions against the subscribed alias
-  path itself.
+## Administration, PKI, and Operations
 
-- Fixed: publishing after `Publisher::shutdown` now does nothing instead of
-  queuing publishes or hanging `flushed()`, and dropping the last `Publisher` no
-  longer panics during shutdown. `Publisher::downgrade` and `PublisherWeak` are
-  new, so callbacks such as extended authorization can hold a weak reference
-  without keeping the publisher alive.
-  - Unpublishing a default publisher no longer unpublishes paths still covered by
-    another default publisher.
-  - Writes from an unsubscribed client are refused, a full or closed write
-    channel no longer stalls other clients or leaks state, `wait_client` and
-    `wait_any_client` wake reliably, and TLS/Kerberos publisher connections
-    enforce ownership checks and handshake/write timeouts.
+- **Admin control plane & PKI (`netidx-admin`, `netidx-admin-proto`,
+  `graphix-package-netidx-admin`):** Built-in Certificate Authority (standalone
+  or intermediate under an external PKI) with fingerprint-verified enrollment,
+  short-lived certificates, unattended automatic renewal (`admin-agent` /
+  `renewd`), CRL distribution, scoped role-based administrators, sealed cached
+  sessions (`login`/`logout`), subtree delegation, mDNS discovery, and live CA
+  backup and disaster recovery (with monotonic `ca_epoch` reconciliation when
+  restoring an older backup onto a live cluster).
+  - Desired-state convergence for cluster permissions, resolver configs, and
+    id-maps with `netidx admin drift` detection.
+  - Both a scriptable strict CLI (`netidx admin ...`) and an interactive Graphix
+    TUI (bare `netidx admin`), sharing one decision engine.
+- **Process supervisor (`netidx-activation`):** Cross-platform supervisor
+  (`systemd` on Linux, `launchd` on macOS, Task Scheduler + Job Objects on
+  Windows) for `OnStart` and `OnAccess` netidx services, with lazy client-config
+  loading and remote service control over the admin plane.
+- **ID-mapper daemon (`netidx-id-map`):** Unix-socket group and identity mapper
+  for TLS deployments, with live config reload and immediate propagation of
+  group changes.
+- **Hardware-bound secret sealing (`netidx-tpm`):** Seals TLS private-key
+  passwords, CA autorenew keytabs, and cached admin sessions to TPM 2.0 (Linux
+  `/dev/tpmrm0`, Windows TBS) or macOS Secure Enclave, with zeroization of key
+  and password buffers in memory.
 
-- Fixed: durable subscriptions to healthy clusters no longer stall behind one
-  unreachable child cluster; resolves now stream per cluster so healthy clusters
-  connect immediately.
-  - Subscribing to the same path twice in one batch, or dropping a `Val` or
-    `Dval` while a resolve or connect is in flight, no longer drops updates,
-    leaves stale pending entries, or breaks the remaining subscriber.
-  - Closed update channels are pruned, durable subscriptions back off when a
-    publisher drops or refuses them, and dropping a `Subscriber` no longer leaks
-    its background task via a strong reference cycle.
+## Core Runtime, Topology, and Performance
 
-- Fixed: `list("/")` and `table("/")` now return names and columns at the root
-  that they previously left out.
-  - `list_matching` and default/child referral lookups no longer miss the last
-    child before a path, drop a path from its level on unpublish, miss globs
-    whose base sits under an earlier glob's base, or reset a path's change number
-    when a path is unpublished and republished.
-  - `Server::reload` now reports a changed parent referral path via the new
-    public field `NotApplied::parent_changed` (also checked by
-    `NotApplied::is_empty`), and sharded stores apply reloads atomically across
-    shards.
-  - Resolver server connection handling now prunes closed connections, releases
-    connection slots if a task panics, wakes promptly on stop when at
-    `max_connections`, backs off on out-of-file-descriptor accept errors, and
-    enforces progress timeouts on slow replies.
+- **Dynamic cluster & resolver-client rewrite (`netidx`):** Rebuilt
+  `ResolverWrite` around a unified state machine (`WriteMgr`) — verified with an
+  in-memory simulator and Stateright model checker — handling live cluster
+  splits, merges, delegation add/remove, member moves, rolling restarts, and
+  referral walks without dropping or stranding publishes. Durable subscriptions
+  now resolve per cluster as responses arrive, so healthy clusters connect
+  immediately instead of stalling behind an unreachable child.
+- **Live reload & read gating:** Resolvers, publishers, subscribers
+  (`follow_config`), and id-maps follow config, permissions, TLS
+  certificate/key, and CRL changes live without restarting. Unified resolver
+  read gating (`ReadGate` / `delay_reads`) lets starting or joining replicas
+  populate before serving reads.
+- **Error observability:** `Publisher::errors`, `Publisher::publish_errors`,
+  `Subscriber::errors`, and `Dval::last_error` report per-path and
+  per-subscription error sets distinguishing TLS/Kerberos auth failures,
+  resolver refusals (`WriteRefusal`), and unreachable peers. CLI tools report
+  publish and subscribe failures on stderr by default.
+- **Memory, timers, and throughput:** Connection buffers start small, grow on
+  demand, and share a bounded reuse pool (cutting idle multi-connection memory
+  ~6× while speeding up most loopback traffic). Periodic heartbeats, timeouts,
+  and watchers align on a single wall-clock grid (`timer-grid`), coalescing
+  wakeups across connections. Added TLS session caching, per-thread array free
+  lists in `netidx-value`, and zero-alloc `FromValue` struct derives.
+- **Windows & authentication:** Added Windows `Local` authentication
+  (SID/impersonation), Windows workstation enrollment/supervision/renewal,
+  Kerberos auth hardening with a KDC test harness, and closest-suffix TLS
+  identity selection.
 
-- Fixed: expired referrals are no longer returned by `list`, `list_matching`, or
-  `table`, and `list_matching` no longer misses moved members or returns
-  duplicate paths when configs reorder or disagree on a cluster's members.
+## Security and Reliability Hardening
 
-- Fixed: `ResolverWrite` now times out hung TLS handshakes and silent resolvers
-  while continuing to extend timeouts as long as bytes are moving on a slow link,
-  allows up to `max(15s, writer_ttl / 2)` for a busy resolver to answer once a
-  chunk finishes writing, keeps session secrets on republish timeout so
-  reconnecting reuses the session instead of clearing published paths, and tracks
-  cleanup expiry from the failed removal or last server contact rather than from
-  when the last path leaves.
+- **Permissions, globs, and live revocation:** Closed deny bypasses in
+  `list_matching`, `table`, `$[group]` tie-breaking, primary-group matching,
+  single-letter/escaped paths, and non-English locales (`LC_ALL=C`). Group
+  removals and publish-permission revocations apply within seconds to active
+  connections and already-published paths, and previously refused paths retry
+  automatically once allowed. User-info tokens are signed per field with a
+  5-minute lifetime (`TOKEN_MAX_AGE`). `$[user]` and `$[group]` work anywhere in
+  permission paths (including multiple times and with surrounding text), and
+  strict `id` output parsing rejects ambiguous or injected group names.
+- **DoS and stability fixes:** Bounded resolver TLS handshakes, non-ASCII auth
+  paths, per-user async id-map lookups, heartbeat floods, slow-reply progress
+  timeouts, connection slot leaks, and 60s channel close drains. Slow
+  subscribers no longer stall a publisher's `commit` or value drops (added
+  `UpdateBatch::commit_without_pushback`), extended-auth callbacks run unlocked
+  without deadlocking the publisher, `Publisher::downgrade` / `PublisherWeak`
+  and clean shutdown semantics eliminate reference cycles and hangs, and
+  root-level `list("/")`/`table("/")`, default-publisher lookup, and expired
+  referral bugs are fixed.
 
-- Fixed: **`DesiredAuth::Tls { identity }` now takes the identity name as written
-  in the config** (for example `"example.com"`, rather than the internal reversed
-  form), matched exactly. When choosing an identity for a peer name, the closest
-  (longest matching suffix) identity now wins instead of the shortest, and the
-  default identity is loaded directly.
-  - Private key loading evicts a stale cached password on decryption failure so
-    renewed keys with a new TPM-sealed password load without a restart, falls
-    through to `askpass` when there is no system keychain, checks `askpass`'s
-    exit status, and saves an `askpass` password only after it decrypts the key.
-    `tls::load_key_password` no longer reads or writes the in-process password
-    cache or saves unverified `askpass` passwords.
-  - CRL watching records file modification times before building the acceptor so
-    a CRL written during startup is not missed.
+## Values, Protocols, and Tools
 
-- Fixed: **`Config::load_default_or_local_only` now returns an error when a
-  default config file exists but is broken**, instead of silently falling back
-  to a local-only resolver.
-  - Config watching follows symlink replacements, keeps the startup config as its
-    baseline, and retries once per broken file update.
-  - `Config::local_only` no longer panics when called from inside a tokio runtime
-    and no longer double-closes the socket handle on Windows.
-  - External id-map commands refuse usernames starting with `-`, and Windows
-    local group lookups pass the full `DOMAIN\user` name to
-    `NetUserGetLocalGroups`.
+- **`netidx-value` & `netidx-derive`:** Replaced the `combine`-based value
+  parser with a hand-written parser (`netidx_value::parser`), added full
+  `\u{hex}` Unicode escape round-tripping (escaping bidi, zero-width, and
+  separator controls) via `StringSyntax`, exact cross-type numeric ordering
+  (`Num`), trait-object downcasting on `Abstract` (`AbstractWrapper::register_trait`,
+  `Abstract::as_dyn`), cycle-collector tracing (`Value::edges`, `trace::Edge`),
+  stack-safe recursion via `stacker`, and pluggable `Shape` support for derives.
+- **`netidx-core` & `netidx-protocols`:** Added `Path::ancestors`,
+  `find_ancestor`, and `find_ancestor_mut`; fixed trailing/repeated escaped `/`
+  handling via `escaping` 0.2.4; guaranteed write-before-unsubscribe delivery
+  and clean channel drain; `rpc::Proc` now owns its published paths for
+  immediate republish on drop and reads argument names per call.
+- **`netidx-wsproxy`, `netidx-container`, `netidx-archive`, `netidx-ffi`,
+  `netidx-tools`:** Slow-client handling and per-websocket publisher/subscriber
+  isolation in `wsproxy`; path-boundary and nested-glob fixes in `container` and
+  `archive`; deep-error stack-overflow fix in `netidx-ffi`; migrated CLI parsing
+  from `structopt` to `clap` and updated the TUI browser and admin TUI to
+  Graphix 0.9.
 
-- Fixed: dropping a `Channel` now bounds background draining to 60 seconds
-  instead of lingering forever on a stalled peer, aborted connections close
-  immediately, and a failed `Pack::encode` no longer leaves partial bytes in the
-  send buffer.
+## Breaking Changes and Upgrade Notes
 
-- Value strings now print Unicode bidi controls, zero-width characters, and
-  line/paragraph separators as `\u{hex}` escapes (in addition to `Cc` control
-  characters).
-
-- `netidx-core` adds `Path::ancestors`, `Path::find_ancestor`, and
-  `Path::find_ancestor_mut`. Fixed `netidx-container` refusing paths under a root
-  when another root sorted between them (such as `/db` and `/db-old`) or treating
-  `/foobar` as under `/foo`, and fixed `netidx-archive` creating duplicate change
-  trackers for nested glob bases.
-
-- Fixed: one client could stop a resolver server.
-  - On a server with authentication, one request for a path with a name that
-    starts with a character outside ascii, such as `/é/x`, stopped every request
-    until a restart. It needed no login.
-  - A client that connected with tls and never finished the handshake kept its
-    connection for as long as it liked, so enough of them used up
-    `max_connections`. The handshake now has to finish within `hello_timeout`.
-  - Many heartbeats sent at once stopped all publishing until a restart.
-  - While the id map was asked about one user every other request waited, for as
-    long as it took. Now only that user waits, and is refused if there is no
-    answer within `hello_timeout`. A user who is already known no longer waits for the
-    questions about others.
-  - A group name with parentheses, which Active Directory allows, stopped its
-    members from logging in. With local authentication, 32 attempts stopped
-    everybody on that machine.
-
-- Fixed: a permission on a path with a one letter name, such as `/a`, did not
-  apply to `/a` itself, only to what is below it. **Check such entries before you
-  upgrade, since a deny that did nothing now does.** In the same way, a permission
-  on or below a name with an escaped `/` did not apply to what is below it. The
-  cause was `Path::dirnames`, which left those paths out.
-
-- Fixed: some permissions that deny did not hold. **Check your deny entries before you
-  upgrade, since some that did nothing now do.**
-  - `list_matching` could show names under a denied path. It missed the deny if another
-    entry sorted before it, such as one for `/app-dev` when `/app/secret` is denied, or
-    one deeper than the glob goes, and always missed one for `$[user]` or `$[group]`.
-    As before, a glob that covers a denied path matches nothing.
-  - `table` showed the names under a denied path as columns of the table above it. A
-    table with a row that the user may not list is now refused.
-  - When several `$[group]` entries on one path applied to a user, a deny held or not
-    depending on their order in memory, which changed with every start and reload.
-  - A deny for `$[user]` or `$[group]` now also wins over any other entry that grants
-    the same thing on the same path. An entry for a named user or group used to win, so
-    an exception to such a deny has to be written differently.
-  - On a server in another language, users lost every group but their primary one,
-    because `id` translates its output. The id map command now runs with `LC_ALL=C`.
-  - `$[group]` entries did not apply to a user's primary group if the id map did not list
-    it with the others. They do now, and so do the ones that grant. With an id map type
-    of `DoNotMap`, and by default on Windows, the primary group is the user's own name,
-    so an entry for `/team/$[group]` also applies to `/team/eric` for `eric`.
-
-- `$[user]` and `$[group]` can now be anywhere in the path of a permission entry, more than
-  once, together, and with other text beside them. **Check the entries you have that use
-  them before you upgrade, since some now apply to other paths than they did.**
-  - An entry for `/team/$[group]/$[user]` applies to `/team/ops/eric` for `eric` in the
-    group `ops`. Every `$[group]` in a path is the same group. If a path has a `$[group]`
-    its entries must be for `$[group]` too, and otherwise for `$[user]`.
-  - An entry for `/team/x-$[group]` applies to `/team/x-ops`. It used to apply to
-    `/team/ops`, in place of any entry for `/team/$[group]`.
-  - An entry for `/team/$[group]-x` applies to `/team/ops-x`. It used to do nothing, a
-    deny included.
-  - An entry for `/$[user]` or `/$[group]` works. It used to stop the server from starting.
-  - An entry with a single `\` right before a variable, such as `/users/AD\$[user]`, is
-    refused, so the server does not start. Write `/users/AD\\$[user]`.
-  - **A `\` or `/` in a name is now escaped**, as `Path::escape` does, so that a name is
-    always one part of the path. An entry for `/users/$[user]` applies to
-    `/users/AD\\eric` for `AD\eric`, and no longer to `/users/AD\eric`, so such users have
-    to publish and subscribe under the new path. `root/server@REALM` had no path before,
-    and now has `/users/root\/server@REALM`.
-
-- Fixed: `*`, `?` and `[!..]` in a glob also matched `/`, though the docs say they
-  don't, so `/a/*/x/**` matched `/a/b/c/x/1`. They now stay within one name. **Check
-  the globs you have before you upgrade, since some now match less than they did.** Use
-  `**` where any number of levels is meant. For `list_matching` it is the version of the
-  resolver server that counts, and for the recorder's filters that of the recorder.
-  - A `/` that is part of a name, as in `/users/root\/server`, is not a separator, so
-    `/users/*` still matches it.
-  - A name with an escaped `/` or `\` is written in a glob as it is in the path. Such a
-    glob used to match nothing, so `/users/AD\\eric/*` did not list what is in
-    `/users/AD\\eric`.
-
-- Fixed: a path was misread if a name in it has a `/` that another `/` or a `\` follows,
-  or that is the last of the name. `Path::from` could change such a path, so the name `//`
-  could not be published, and it could be listed at the wrong level. The cause was in the
-  `escaping` crate, and 0.2.4 fixes it.
-
-- Fixed: what the id map says about a user could be misread. **If you use your own id
-  map, check that it prints what `id` does**, since a user whose answer isn't clear is
-  now refused.
-  - A group such as `Sales (EMEA), US` or `Team (A) v=2` was cut short, so entries for it
-    did nothing, a deny included.
-  - A primary group that has no name on the server was taken to be the next group that
-    has one.
-  - A user or group could be named so that its members got into another group, for
-    example `x groups=0(wheel)`.
-  - A list with an entry that has no id, or that something other than a space follows,
-    was read as far as it made sense.
-  - On Windows, and when local authentication looks up a user, the output of an id map
-    command that failed was used. On Windows the command now also runs with `LC_ALL=C`.
-
-- Fixed: a user removed from a group kept its rights on a resolver for as long as they
-  stayed connected and busy. Each request now uses the groups the user has at that
-  time, so a change applies to everyone within seconds with the netidx id map, and
-  within `id_map_timeout` otherwise. If a user's groups can't be looked up any more,
-  they are disconnected, as a new connection would be refused. Subscriptions that are
-  already running are not affected.
-
-- Fixed: permissions to publish applied only to what was published after they changed.
-  - A publisher that loses the right to publish a path, because its permissions or its
-    groups change, is no longer given to subscribers who look the path up. The path is
-    still listed. If the right comes back before the publisher is told that it was
-    refused, so does the path, at once. With the netidx id map a change of groups applies
-    within seconds, even to a publisher that has nothing to say.
-  - A path that was refused is now published once it may be. The publisher asks again
-    about some of its refused paths, a minute after a refusal by default and then less
-    often, up to every 8 minutes, and about all of them once one is accepted. It used to
-    take a restart, or another publish of the same path.
-
-- Fixed: a default publisher was not found for a path if another default publisher
-  sorted between the two. One for `/app` did not answer for `/app/foo` if there was one
-  for `/app-two`, nor for `/app/c` if there was one for `/app/b`.
-
-- Fixed: a user could change the name and groups that `Publisher::user` and extended
-  authorization see for them, for example by cutting the group `not-admin` in two, or by
-  presenting the token for a path that ends in a group's name. They could also go on
-  presenting groups that they had been removed from. What the resolver says about a user
-  is now good for 5 minutes, as permissions on paths are. Permissions on paths were not
-  affected, and their tokens have not changed. **While only one of a resolver and a
-  publisher is upgraded, the publisher gets no user**, so `Publisher::user` returns
-  `None` and an extended authorization that needs a user will refuse.
-
-- Fixed: an extended authorization that used its publisher, for example to look up the
-  path of the id it was asked about, hung the publisher, and so did replacing or removing
-  one that owned a `Val`. It is now called with the publisher unlocked, so it may use it
-  freely, and a slow one no longer holds up the other clients. It may now be called for
-  several clients at once.
-
-- Fixed: a publisher could hang if a subscriber connected and another subscribed at the
-  moment that it registered with a resolver.
-
-- Fixed: a parent referral (`"/"`) from a server further down the tree no
-  longer overwrites the client's own root (or caches `"/"` from non-default
-  servers) in the referral router for either `ResolverRead` or `ResolverWrite`.
-
-- Fixed: `ResolverWrite` now manages all desired publishes and per-member
-  resolver connections from a single `WriteMgr` (sharing one publish map per
-  target cluster and keying member connections by `SocketAddr` alone while
-  replacing a connection on config auth changes or when a failed non-default
-  member receives corrected referral auth) instead of splitting state across
-  per-cluster clients keyed by address overlap. Publishes that hit a referral
-  cycle or hop limit during a rolling restart now retry until accepted;
-  members that move down the tree or split out of a cluster no longer collide
-  with or disconnect sibling halves; paths under a child cluster that is
-  removed (including nested removed children, split parents, retired referring
-  members, denied probe paths, publishers beside or based at the removed child,
-  or down clusters whose parent reloaded), replaced by a deeper child, or merged
-  into its parent (including from beside it or when the writer's own cluster
-  joins its parent during interleaved waves) migrate cleanly with exponential
-  backoff on down clusters and idle reaping of replaced dead referrers;
-  cross-cluster unpublishes are batched per member; a down member's connect
-  retry backoff no longer stalls its queue or healthy siblings; and publishes
-  or unpublishes overtaken by `clear()` or a newer write no longer follow
-  referrals to another cluster.
-
-- Fixed: while a resolver cluster was restarted one server at a time to add or
-  remove a child cluster, some of its servers said that the child's paths did
-  not exist. `ResolverWrite` now publishes a path to every server that would
-  accept it until all of them agree.
-
-- Fixed: a resolver could go on listing paths that were no longer published, after
-  its connection fell behind or an anonymous publisher was restarted at the same
-  address, and could be left without any paths if it restarted and the next
-  connection to it was lost.
-
-- Fixed: after a resolver returns a referral, the client now sends each
-  referred request directly to the cluster the referral names instead of
-  re-routing through the prefix cache, where a longer cached prefix (such as
-  the default cluster or a stale child referral) could override a parent
-  referral and loop until the referral limit.
-
-- Fixed: `ResolverWrite` now follows referrals returned on reconnect or when
-  another cluster in the same batch fails or is cancelled, removes referred
-  paths from the referring cluster's publish set (and clears its errors and
-  stale copies on sibling members), and tracks values and default publishers
-  separately at the same path so neither overwrites or unpublishes the other.
-
-- Fixed: one subscriber that stopped reading could stop a publisher. Dropping a
-  value it was subscribed to waited for it with no timeout, and turned off the
-  timeout of the commits after it, so nothing more was published or
-  unpublished and `commit` hung whatever its timeout. Dropping a value no
-  longer waits for its subscribers, and one that has stopped reading is
-  disconnected by the next `commit` with a timeout that has an update for it.
-  So is one that is still reading, if the update and what was queued before it,
-  such as the first values of its subscriptions, can't be sent in that time.
-
-- A connection's buffers start small and grow to fit what is sent, where each
-  took 8 to 16 MB in each direction from the start and kept it. Up to ten
-  buffers of at most 2 MB are kept for reuse in each direction, for all
-  connections together; bigger ones are freed once used. A process that had
-  received files over twelve connections held 75 MB when they went idle, down
-  from about 490 MB. Over loopback most traffic is as fast or up to 45% faster;
-  messages of 64k are 3 to 9% slower, and of 16 MB 8 to 20%.
-
-- An abstract type can register the traits it is to be used through, and an
-  abstract value answers them. `AbstractWrapper::register_trait::<dyn Tr>(|t|
-  t)` says that the wrapped type can be seen as the trait object `dyn Tr`;
-  `Abstract::as_dyn::<dyn Tr>()` is then `Some(&dyn Tr)` for every value of
-  that type, and `Abstract::has_trait(uuid, TypeId)` answers for a type with
-  no value in hand. Code handed a `Value` can so use it through a trait
-  without knowing the concrete type, across crates. The registration is
-  process-local and nothing on the wire changes.
-
-- Periodic timers tick on one wall-clock grid, from the `timer-grid` crate: a
-  timer of period `every` ticks when the wall clock reads a whole multiple of
-  `every` since the Unix epoch. The publisher's heartbeat to each subscriber,
-  the resolver client's heartbeat and linger, the resolver server's read and
-  write timeouts, the subscriber's connection check, the config watcher and
-  the local auth gc all use it, so timers due together fire in one wakeup, and
-  the heartbeats of processes whose clocks agree arrive together too. An idle
-  process that once woke for each connection's heartbeat on its own phase now
-  wakes once a second for all of them. Timeouts still first tick a full period
-  after they start.
-
-- Fixed: a value string holding a control character with no named escape
-  printed as a `\u{hex}` escape the parser refused, so such a value could not
-  be written back from its text. A value string now reads `\u{hex}`, one to
-  six hex digits naming a Unicode scalar value, as that character. The string
-  entry points read a `StringSyntax`: `escaped_string`, `escapes` and
-  `Expected::Escape` take one, and `StringSyntax::new` builds one from the
-  escape char, the characters its strings must escape, the named escapes and
-  the generic arm, its strings reading `\u{hex}` exactly where that arm prints
-  it. `VAL_STRINGS` is value text's, its `escape()` replacing `VAL_ESC`;
-  `escapes` yields `Item`s. A breaking change to netidx-value's API.
-
-- `netidx_value::parser` is the value grammar as plain functions over a `&str`
-  (`value`, `int`, `duration`, `escaped_string`, `not_prefix`, `end`,
-  `whitespace`): each returns what it read and the bytes it consumed, or a
-  `Failure` naming the byte offset where it stopped and what it expected
-  there. The combine parsers the module exported (`value`, `int`, `duration`,
-  `escaped_string`, `not_prefix`, `sep_by_tok`, `sep_by1_tok`, `close_expr`)
-  are gone, and netidx-value no longer depends on combine: a breaking change
-  to netidx-value's API.
-
-- Fixed: a resolver that rejected our certificate was reported as unreachable
-  as well. The read client only recorded a reason when a handshake step
-  failed, so a member that was simply down named nothing, and giving up added
-  `Unreachable` unconditionally to cover it. A one member cluster whose
-  certificate we would not accept therefore said `no resolver server could be
-  reached, tls error` — the misclassification the publisher side already got
-  right. A failed tcp connect now says so where it happens, and giving up adds
-  nothing that was already explained.
-
-- Fixed: a member that left the cluster took its address out of the publisher's
-  member set but left its refusals behind, where they went on counting as a
-  member that could have accepted the path. A path the remaining member was
-  serving read `not published, permission denied`, naming a resolver nobody
-  publishes to any more, and nothing could ever clear it.
-
-- Fixed: `MAX_REQUEST` bounded one hop of a referral walk rather than the
-  walk, so a request the caller was told takes at most that long could take
-  `MAX_REFERRALS` times it — and the caller, having derived its own wait from
-  the figure it was given, heard `ResolveTimeout` instead of the reasons. The
-  walk now shares one budget. The write side is unchanged: every step a write
-  connection takes is bounded already, and nothing derives a promise from how
-  long a publish takes.
-
-- `Publisher::errors` and `Subscriber::errors` restate whatever is already
-  failing when a channel is registered. Nothing else ever restates a condition
-  that has stopped changing, and a publisher built against a resolver that is
-  already down starts failing before its caller can reach `errors` — so the
-  answer to "why isn't this published" depended on who got there first.
-  `netidx record session` waited on a subscription that would never resolve
-  before registering, and so hung with nothing on stderr.
-
-- An unknown `WriteRefusal` no longer fails the whole `ServerHelloWrite`.
-  Pack has no tag it can skip, so a reason added by a future resolver would
-  have turned the one message that says *why* into a decode error, and the
-  publisher would have reported the resolver unreachable. The variant is now
-  `#[pack(other)]`, reported as `PublishError::Refused`.
-
-- A resolver that authenticates a publisher and then cannot decide what it is
-  allowed to do now refuses it with `WriteRefusal::Unauthorized` instead of
-  dropping the socket. A clean handshake followed by a close is
-  indistinguishable from the resolver going away, so the publisher reported
-  `ResolverUnreachable` and retried forever — sending the operator to look at
-  the network for a problem in the user database, usually an id map that is
-  not answering. The publisher reports it as `PublishError::Unauthorized`. The
-  kerberos path looked up the user *after* sending the hello, which is past
-  the last point a reason can be attached, so it now does so before. The
-  resolver logs the reason it refused at `error` rather than `warn`: a
-  publisher is told to come here for it, and env_logger's default filter would
-  otherwise have left it nothing to find.
-
-- Fixed: a resolver behind a dropping firewall — one that accepts and then
-  says nothing, rather than refusing — could carry a request past
-  `MAX_REQUEST` and so past the wait the subscriber derives from it, turning
-  the reasons back into `ResolveTimeout`. Each handshake step carries its own
-  `HELLO_TO`, and a deadline checked only between steps lets one start just
-  under it and finish 13s later. The bound is now enforced on the request
-  rather than trusted to the steps inside it. A member that is merely down
-  cannot show this: it refuses instantly, so no step runs long enough.
-
-- Fixed: a durable subscription reported `ResolveTimeout` rather than why
-  the resolver could not be used, because it stopped waiting after 40s while
-  the resolver client's own retry budget runs to about 70. The subscriber
-  gave up on the resolver before the resolver client did, so the answer it
-  reported was its own timeout. The resolver client now has an explicit
-  bound on how long a request can take, and the subscriber derives its wait
-  from that constant rather than from a number of its own.
-
-- An authentication failure is no longer reported as an unreachable peer.
-  `PublishError` and `SubscribeError` gain `KrbError` and `TlsError`, which
-  say which mechanism failed so the operator knows which kind of message to
-  go find in the log. Before this, a publisher whose certificate the
-  resolver rejected — or whose keytab was wrong — retried forever saying
-  "resolver unreachable", which sends you to look at the network for a
-  problem that is not there and that retrying will never fix. A rejected
-  certificate is recognized wherever it surfaces: a tls 1.3 client finishes
-  its side of the handshake before the server has looked at its
-  certificate, so the rejection arrives as an alert on the next read rather
-  than as a failed `connect`.
-
-- A resolver that refuses a publisher's write address now says why instead
-  of dropping the socket. `ServerHelloWrite` gains a trailing
-  `#[pack(default)] refused: Option<WriteRefusal>`, so this is not a
-  protocol version bump: a 0.32 publisher decodes the message, skips the
-  field, and sees the connection close, exactly as it does today. The
-  publisher reports the reason through `Publisher::errors` — e.g.
-  `NotPublished | LoopbackAddr` — where before this was a `warn!` on a
-  silent retry loop. `check_addr` moves from `netidx_core::utils` to
-  `netidx_netproto::resolver` and returns the `WriteRefusal` it would be
-  sent as, rather than one of six strings.
-
-- Publishers can find out whether their paths are actually published.
-  `Publisher::errors` takes a channel that reports `(Path, PublishErrors)`
-  whenever a path's condition changes; `Publisher::publish_errors` asks about
-  one value, answering for its path and all of its aliases, and
-  `Publisher::publish_errors_for_path` asks about a single name. An empty set
-  means published; a set without `NotPublished` means published but at least
-  one resolver refused it; `NotPublished` means it is not in netidx.
-
-  Everything is reported by path, including what is true of every path: a
-  resolver nobody can reach is named against each path that resolver was
-  holding. Reporting it once against "everything" would only be decodable by
-  someone who knows which referral holds which path, which is the geometry
-  netidx exists to hide, and it could say nothing at all about a
-  `publish_default` base, which has no id, or about an alias the resolver
-  refused when the value's own path was accepted.
-
-  A path published while no resolver is reachable is told its condition too,
-  rather than waiting out the outage — the publish loop waits on the publish
-  it issued, so recording what the resolver client says is its own task.
-
-- Fixed: one path a resolver definitively refused (`Denied`, or a
-  non-absolute path) held that connection `degraded`, which replayed the
-  whole publish set at that member on every reconnect, forever. `degraded`
-  now means the member may not have heard us, not that it disagreed.
-
-- Subscribers can find out why a durable subscription isn't subscribed.
-  `Subscriber::errors` takes a channel that reports `(SubId,
-  SubscribeErrors)` whenever a `Dval`'s error set changes — the union of
-  everything that has gone wrong since it last succeeded, or the empty set
-  when it resubscribes — and `Dval::last_error` asks about one
-  subscription. `SubscribeErrors` is a classification (`Denied`,
-  `NoSuchValue`, `ConnectionLost`, `ResolverDenied`, `NotFound`, ...); the
-  log still carries the diagnosis. Nothing else changes: `subscriber::Event`
-  and therefore the archive record format are untouched.
-
-- The command line tools report both of the above on stderr. A path the
-  resolver will not hold, or a subscription that is not subscribed, is logged
-  at `error` — visible with no `RUST_LOG` set, since env_logger's default
-  filter is `error` — and named by path. Recovery is logged at `info`. Before
-  this, a `netidx publisher` whose paths the resolver refused printed nothing
-  and looked exactly like one that was working. Tools whose subscriptions
-  belong to another crate (`browser`, `wsproxy`, `stress-channel-subscriber`)
-  report the publisher side only; they have no id to path mapping to name a
-  subscription with, and that is their owner's to report.
-
-- **Breaking `netidx` API:** `ResolverRead::resolve` returns a `Result` per
-  path instead of failing the whole batch on the first refusal. Previously a
-  single `Denied` failed every path in the batch, and a resubscription batch
-  can hold 100,000 paths. Failures carry a `ResolverErrors` set, recoverable
-  with `downcast_ref` — a set rather than one reason because a cluster can
-  fail several ways at once and each has a different fix. A subscriber whose
-  cluster has one member with a certificate it will not accept and one member
-  that is down reports `resolver unreachable, tls error` rather than whichever
-  member it happened to try last.
-
-- **Breaking `netidx` API:** the `PermissionDenied` and `NoSuchValue` marker
-  error types are replaced by `SubscribeErrors`.
-
-- **Breaking `netidx` API:** publisher tables returned by
-  `ResolverRead::send` and `ResolverRead::resolve` are now keyed by both the
-  resolver address and resolver-local publisher ID. This prevents publisher
-  records from different referral domains from overwriting one another. This
-  change must ship in a semver-breaking release, not a patch release.
+- **Check permissions and globs before upgrading:**
+  - Deny entries that previously had no effect (single-letter or escaped paths,
+    `list_matching`, `table`, primary groups, `$[user]`/`$[group]` precedence)
+    now enforce.
+  - `$[user]` and `$[group]` now match anywhere in a permission path, `\` and
+    `/` in names are escaped (e.g. `/users/AD\\eric`), and a single `\` before
+    a variable is rejected (use `\\`).
+  - `*`, `?`, and `[!..]` in globs no longer cross `/` (use `**`).
+  - Custom id-map scripts must match standard `id` output; ambiguous output is
+    refused.
+  - During a mixed pre-1.0 / 1.0 resolver and publisher rollout,
+    `Publisher::user` returns `None` until both sides are upgraded (path
+    permission tokens are unaffected).
+- **`netidx` API:**
+  - `ResolverRead::resolve` returns a per-path `Result` carrying
+    `ResolverErrors`, and `ResolverRead` publisher tables (`PublisherTable`) are
+    now keyed by `PublisherKey { resolver, id }`.
+  - `PermissionDenied` and `NoSuchValue` marker errors are replaced by
+    `SubscribeErrors`.
+  - Each subscribed alias of a published value has an independent subscription:
+    one update channel registered on two aliases of the same value now receives
+    each update once per alias.
+  - `DesiredAuth::Tls { identity }` now takes the identity name as written in
+    the config (exact match, not reversed).
+  - `Config::load_default_or_local_only` now returns an error if a default
+    config file exists and is broken instead of falling back to local-only.
+  - `tls::load_key_password` returns `Zeroizing<String>` and no longer touches
+    the in-process password cache; `check_addr` moved from `netidx_core::utils`
+    to `netidx_netproto::resolver` returning `WriteRefusal`.
+  - `Server::reload`'s `NotApplied` gained `parent_changed: bool`.
+- **`netidx-value` API:**
+  - `netidx_value::parser` removed `combine` and exports plain `&str` functions
+    returning `Result<(T, usize), Failure>`.
+  - `escaped_string`, `escapes`, and `Expected::Escape` take `&StringSyntax`;
+    `VAL_STRINGS.escape()` replaces `VAL_ESC`.
 
 # 0.31.10
 
