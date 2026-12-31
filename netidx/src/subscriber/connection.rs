@@ -848,7 +848,7 @@ impl ConnectionCtx {
     // return true if we should keep running, false if we are idle
     fn maybe_disconnect_idle(&mut self, write_con: &mut WriteChannel) -> Result<bool> {
         match self.subscriber.upgrade() {
-            None => Ok(false),
+            None => Ok(self.from_sub.len() > 0),
             Some(subscriber) => {
                 self.prune_pending_writes();
                 self.pending.retain(|_, req| !req.finished.is_canceled());
@@ -1103,7 +1103,7 @@ mod review {
     use super::*;
     use crate::{
         batch_channel::{self, BatchSender},
-        subscriber::Dval,
+        subscriber::{Dval, SubscriberBuilder},
         utils::ChanWrap,
     };
     use bytes::Bytes;
@@ -1623,6 +1623,42 @@ mod review {
             Some(SubStatus::Pending(p)) if p.id == pid_newer
         ));
         let _ = frx2.await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_check_after_subscriber_drop_waits_for_queued_writes() -> Result<()> {
+        let env = crate::InternalOnly::new().await?;
+        let sub = SubscriberBuilder::new(env.cfg()).build()?;
+        let mut c = Ctx::new(&sub);
+        let sub_rx = c.subscribe("/w", Duration::from_secs(100));
+        let id = Id::new();
+        c.from_publisher([From::Subscribed(Path::from("/w"), id, Value::I64(1))]);
+        let val = sub_rx.await??;
+        let _ = c.sent().await;
+
+        let Ctx { mut ctx, mut write, mut sent, to_con, subscriber } = c;
+        val.write(Value::I64(42));
+        to_con.send(ToCon::Shutdown);
+        drop(sub);
+        drop(subscriber);
+
+        let mut hb = DECODE_BATCHES.take();
+        hb.push(From::Heartbeat);
+        assert!(ctx.handle_updates(&mut write, hb)?);
+
+        let batch = ctx.from_sub.try_recv().unwrap();
+        assert!(!ctx.handle_from_sub(&mut write, batch)?);
+        assert!(!ctx.maybe_disconnect_idle(&mut write)?);
+
+        write.flush().await?;
+        let mut out = vec![];
+        sent.receive_batch(&mut out).await?;
+        assert!(matches!(
+            out.as_slice(),
+            [To::Write(wid, false, Value::I64(42), _)] if *wid == id
+        ));
+        drop(val);
         Ok(())
     }
 }
