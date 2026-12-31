@@ -1,0 +1,165 @@
+use package::{
+  Fingerprint, Target, change_password_at, connect, info,
+  ceremony::{questions, result}
+};
+use super::{
+  Toast, admin_text, panels, toast_layers,
+  landing::{self, Connected},
+  theme::{self, hint}
+};
+use tui::{
+  line, line_edit,
+  input_handler::{Event, KeyEvent, on_press},
+  layout::{child, layout},
+  paragraph::paragraph,
+  text::text
+};
+
+type Screen = [`Landing, `Connect, `Panels];
+
+let remote = |#q, #book_dir, #server = "", #refresh = never()| {
+  // ── connection state ──
+  let mut target = never<Target>();
+  let mut screen: Screen = select server {
+    "" => `Landing,
+    _ => `Connect
+  };
+  let mut ed = line_edit::state(server);
+  // a connect request. A domain the landing screen verified against its
+  // saved fingerprint brings that glyph and connects without the gesture
+  let mut connect_req = never<{ server: string, glyph: [Fingerprint, null] }>();
+  let mut conn_err: [string, null] = null;
+  conn_err <- connect_req ~ null;
+  let connect_c = connect(#glyph: connect_req.glyph, connect_req.server);
+  *q <- questions(connect_c);
+  // ── the landing screen: known admin domains ──
+  let mut connected: [Connected, null] = null;
+  let land = landing::landing(
+    #book_dir: book_dir,
+    #connected: &connected,
+    #refresh: refresh,
+    #on_connect: |c| on c {
+      connect_req <- { server: c.server, glyph: c.glyph };
+      ed <- { value: c.server, cursor: str::len(c.server) };
+      screen <- `Connect;
+      null
+    },
+    #on_manual: |e| { screen <- e ~ `Connect; null }
+  );
+  // the CA fingerprint the operator confirmed during this connect, so
+  // a follow-on ceremony against the same server skips the gesture
+  let mut glyph: [Fingerprint, null] = null;
+  glyph <- connect_req ~ null;
+  glyph <- select questions(connect_c) {
+    `ConfirmIdentity({ identity, .. }) => identity.fingerprint,
+    _ => never()
+  };
+  // a reset password authorizes nothing but its own replacement: the
+  // CA refuses the session and names the admin, and that routes here
+  let mut must_change = never<string>();
+  let connect_r = result(connect_c);
+  {
+    catch(e) select (e.0).error {
+      `PasswordChangeRequired(name) => must_change <- name,
+      other => conn_err <- admin_text(other)
+    };
+    seq connect_r {
+      let t = connect_r?;
+      target <- t;
+      screen <- `Panels;
+      connected <- select info(t) {
+        `Remote({ server, identity, .. }) =>
+          { domain: identity.domain, server, fingerprint: identity.fingerprint.code },
+        `Local(_) => null
+      }
+    }
+  };
+  let mut toast: [Toast, null] = null;
+  let chpw_at_c = on must_change {
+    change_password_at(#admin: must_change, #glyph: glyph, connect_req.server)
+  };
+  *q <- questions(chpw_at_c);
+  let chpw_r = result(chpw_at_c);
+  {
+    catch(e) conn_err <- admin_text((e.0).error);
+    seq chpw_r {
+      chpw_r?;
+      toast <- {
+        title: "Password changed",
+        lines: ["Connect again with the new password."],
+        error: false
+      }
+    }
+  };
+  let connect_keys = |ev, k: KeyEvent| on k {
+    select k.code {
+      `Enter => {
+        select ed.value {
+          "" => never(),
+          v => connect_req <- { server: v, glyph: null }
+        };
+        `Stop
+      },
+      `Esc => { screen <- `Landing; `Stop },
+      _ => line_edit::handle(&mut ed, ev)
+    }
+  };
+  let pan = panels::panels(
+    #q: q,
+    #entry: `Menu,
+    #on_close: |why| {
+      screen <- select why {
+        `Back => `Landing,
+        `SessionLost => `Connect
+      };
+      null
+    },
+    target
+  );
+  let handle = |e: Event| select e {
+    `Paste(_) => select e ~ screen {
+      `Landing => land.handle(e),
+      `Connect => line_edit::handle(&mut ed, e),
+      `Panels => pan.handle(e)
+    },
+    _ => on_press(e, |k| select k ~ screen {
+      `Landing => land.handle(e),
+      `Connect => connect_keys(e, k),
+      `Panels => pan.handle(e)
+    })
+  };
+  let conn_err_lines = select conn_err {
+    null as _ => [],
+    m => [line(#style: theme::error, m)]
+  };
+  let connect_view = theme::panel(
+    #title: "Connect to an admin domain",
+    #legend: " Enter connect · Esc back ",
+    layout(#direction: &`Vertical, &[
+      child(#constraint: `Length(2),
+        paragraph(#style: &hint, &"Enter the admin server's address (host:port).")),
+      child(#constraint: `Length(1), text(#style: &theme::field, &[line_edit::view(&ed)])),
+      child(#constraint: `Length(1), text(&conn_err_lines))
+    ])
+  );
+  let body = select screen {
+    `Landing => land.view,
+    `Connect => connect_view,
+    `Panels => pan.view
+  };
+  let status = select screen {
+    `Landing => land.status,
+    `Connect => line(" type an address · Enter connect · Esc back "),
+    `Panels => pan.status
+  };
+  {
+    view: body,
+    handle,
+    status,
+    layers: array::concat(pan.layers, toast_layers(&mut toast)),
+    in_tool: select screen {
+      `Landing => false,
+      _ => true
+    }
+  }
+}

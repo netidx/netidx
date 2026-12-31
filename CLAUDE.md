@@ -1,8 +1,4 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
-## Overview
+# Netidx Project Overview
 
 Netidx is a high-performance, distributed publish-subscribe middleware for Rust. It enables publishing values in one program and consuming them in another, either locally or across a network, using a hierarchical namespace with globally unique paths.
 
@@ -23,6 +19,62 @@ cargo build -p netidx-tools
 # Build all targets
 cargo build --all-targets
 ```
+
+### Windows
+
+`netidx` and `netidx-tools` must compile for Windows. Nothing else in the repo
+checks this, and it has silently rotted before — a crate reorganization moved
+portable modules behind a unix gate and the Windows build stayed broken for
+months. Run this alongside the normal build whenever you touch the admin crates:
+
+```bash
+rustup target add x86_64-pc-windows-gnu   # once
+cargo check -p netidx-tools -p netidx-admin -p graphix-package-netidx-admin --target x86_64-pc-windows-gnu --all-targets
+```
+
+Baseline is zero errors and zero warnings. Gate an item `#[cfg(unix)]` only when
+it genuinely needs a unix-only facility (openssl, the `SO_PEERCRED` control
+socket, the daemon); gating something merely because its caller is gated pushes
+the boundary the wrong way.
+
+### The admin layering rule
+
+`netidx-admin` owns every decision. `netidx-tools/src/admin/` (the strict CLI)
+and the TUI are presentation, and a third GUI frontend is planned, so anything
+implemented in a frontend has to be written again for it. The TUI is the Graphix
+program in `graphix-package-netidx-admin`, run by bare `netidx admin` through
+the driver in `netidx-tools/src/admin/tui.rs`.
+
+When you are unsure which side something belongs on, ask:
+
+> Is this about the operator's convenience, or about the system?
+
+Convenience — bookmarks, which panel opens first, sort order, scroll position,
+what to render — is UI and stays in the frontend. Anything that reads or writes
+the netidx installation, decides what the system does, or states a rule about
+how the system behaves is library, **as data**: a danger rule returns a
+structured risk and the frontend renders the dialog; a computed default returns
+a value and the frontend shows it in a field. A default is a decision — it is
+the answer an unattended install uses — so defaults move. The exception is a
+default that is a property of the display.
+
+Staying in the frontend: `$EDITOR` invocation, sudo/su escalation, terminal
+suspend/resume, the two `Answerer` impls, clap flag declarations, every
+`println!` and widget, navigation and keymaps, and confirm-dialog *wording* (not
+the predicate behind it).
+
+Two things this went wrong through before, both of which have tests now:
+
+- A `Field` declared in `netidx-admin::answer` but only ever answered by a
+  frontend means the library named a decision and let someone else own the
+  ceremony around it. `every_field_the_engine_declares_is_a_question_the_engine_asks`
+  fails on that.
+- A constant written out at each use rather than referenced. 730 days was in
+  four places before anyone noticed.
+
+Method joins `Answerer` only if all three frontends must answer it *and* the
+strict CLI has a flag that could. Never add a generic select-from-rows,
+render-a-table, toast, or refresh hook; that turns `Answerer` into a UI toolkit.
 
 ### Testing
 ```bash
@@ -184,6 +236,29 @@ The reviewer will change CR to XCR when addressed and may add explanation. On fo
 - **Connection pooling**: Subscriber reuses connections to same publisher
 - **Configuration**: JSON files at `~/.config/netidx.json` or system-wide
 - **Async runtime**: Uses tokio for all async operations
+
+## Workspace Dependencies
+
+Every external dependency MUST be a workspace dependency. Declare the
+version/features once in the root `Cargo.toml` under
+`[workspace.dependencies]`, and reference it from each member crate as
+`foo = { workspace = true }` (add per-crate `features`/`default-features`
+on the `workspace = true` line only when a crate genuinely needs them).
+
+This rule applies to **all** dependency tables — `[dependencies]`,
+`[dev-dependencies]`, `[build-dependencies]`, and target-specific
+`[target.'cfg(...)'.dependencies]` — in every member crate.
+
+The only exception is path dependencies on other crates **in this
+workspace** (e.g. `netidx-core = { path = "../netidx-core", version =
+"0.32.0" }`); those stay inline because they carry a `path`. External
+path dependencies (e.g. the `graphix-*` crates from the sibling repo)
+still go through `[workspace.dependencies]`.
+
+When adding a new external crate to any member, add it to
+`[workspace.dependencies]` first, then reference it with
+`{ workspace = true }`. `cfg/tls/id-win` is `exclude`d from the
+workspace and is not subject to this rule.
 
 ## Transport & Networking
 

@@ -1,0 +1,10 @@
+let drift = 'netidx_admin_drift;
+let list = 'netidx_admin_list_servers;
+let remove = 'netidx_admin_remove_server;
+let reconcile_ca = 'netidx_admin_reconcile_ca;
+let set_read_gate = 'netidx_admin_set_read_gate;
+let list_pending_delegations = 'netidx_admin_list_pending_delegations;
+let approve_delegation = 'netidx_admin_approve_delegation;
+let deny_delegation = |#reason = null, #code, t| 'netidx_admin_deny_delegation;
+let list_service_servers = 'netidx_admin_list_service_servers;
+let service_control = 'netidx_admin_service_control

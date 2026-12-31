@@ -18,7 +18,14 @@ struct BatchSenderInner<T: Send + Sync + 'static>(Arc<Mutex<BatchChannelInner<T>
 
 impl<T: Send + Sync + 'static> Drop for BatchSenderInner<T> {
     fn drop(&mut self) {
-        self.0.lock().send_closed = true;
+        let notify = {
+            let mut inner = self.0.lock();
+            inner.send_closed = true;
+            inner.notify.take()
+        };
+        if let Some(sender) = notify {
+            let _: result::Result<_, _> = sender.send(());
+        }
     }
 }
 
@@ -33,7 +40,7 @@ impl<T: Send + Sync + 'static> Clone for BatchSender<T> {
 
 impl<T: Send + Sync + 'static> BatchSender<T> {
     pub(crate) fn send(&self, m: T) -> bool {
-        let mut inner = self.0 .0.lock();
+        let mut inner = self.0.0.lock();
         if inner.recv_closed {
             false
         } else {
@@ -59,14 +66,27 @@ impl<T: Send + Sync + 'static> Drop for BatchReceiver<T> {
 
 impl<T: Send + Sync + 'static> BatchReceiver<T> {
     pub(crate) fn close(&self) {
-        let mut inner = self.0.lock();
-        inner.recv_closed = true;
-        inner.queue.clear();
-        inner.notify = None;
+        let pending = {
+            let mut inner = self.0.lock();
+            inner.recv_closed = true;
+            (mem::take(&mut *inner.queue), inner.notify.take())
+        };
+        drop(pending);
     }
 
     pub(crate) fn len(&self) -> usize {
         self.0.lock().queue.len()
+    }
+
+    /// Take whatever is queued right now, if anything.
+    pub(crate) fn try_recv(&self) -> Option<GPooled<Vec<T>>> {
+        let mut inner = self.0.lock();
+        if inner.queue.is_empty() {
+            None
+        } else {
+            let v = inner.pool.take();
+            Some(mem::replace(&mut inner.queue, v))
+        }
     }
 
     pub(crate) async fn recv(&self) -> Option<GPooled<Vec<T>>> {
@@ -101,4 +121,53 @@ pub(crate) fn channel<T: Send + Sync + 'static>() -> (BatchSender<T>, BatchRecei
     let sender = BatchSender(Arc::new(BatchSenderInner(inner.clone())));
     let receiver = BatchReceiver(inner);
     (sender, receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_releases_the_channel_before_dropping_queued_requests() {
+        struct Request(Arc<Mutex<BatchChannelInner<Request>>>);
+
+        impl Drop for Request {
+            fn drop(&mut self) {
+                let inner =
+                    self.0.try_lock().expect("channel locked during request drop");
+                assert!(inner.recv_closed);
+            }
+        }
+
+        let (sender, receiver) = channel();
+        assert!(sender.send(Request(receiver.0.clone())));
+        receiver.close();
+        assert_eq!(receiver.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_last_sender_wakes_waiting_recv() {
+        use std::time::Duration;
+        let (tx1, rx) = channel::<u64>();
+        let tx2 = tx1.clone();
+        let recv_task = tokio::spawn(async move { rx.recv().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tx1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), async {
+                while !recv_task.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_err(),
+            "channel closed while another sender still exists"
+        );
+        drop(tx2);
+        let res = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .expect("recv did not wake after last sender dropped")
+            .unwrap();
+        assert!(res.is_none());
+    }
 }

@@ -27,7 +27,6 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 derive_builder = { workspace = true }
 diligent-date-parser = { workspace = true }
-env_logger = { workspace = true }
 fs3 = { workspace = true }
 futures = { workspace = true }
 nohash = { workspace = true }
@@ -49,3 +48,6 @@ tokio = { workspace = true }
 triomphe = { workspace = true }
 uuid = { workspace = true }
 zstd = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }

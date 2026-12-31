@@ -1,7 +1,9 @@
 use super::{
-    auth::{Permissions, UserInfo},
+    auth::{PMap, Permissions, UserInfo},
     secctx::{SecCtx, SecCtxDataReadGuard},
-    store::{self, COLS_POOL, MAX_READ_BATCH, MAX_WRITE_BATCH, PATH_POOL, REF_POOL},
+    store::{
+        self, COLS_POOL, MAX_READ_BATCH, MAX_WRITE_BATCH, PATH_POOL, REF_POOL, Referrals,
+    },
 };
 use crate::{
     channel::Channel,
@@ -20,7 +22,7 @@ use anyhow::Result;
 use chrono::prelude::*;
 use futures::{
     channel::{
-        mpsc::{unbounded, UnboundedReceiver, UnboundedSender},
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
         oneshot::{self, Canceled},
     },
     future::join_all,
@@ -29,18 +31,25 @@ use futures::{
 };
 use log::{info, trace};
 use nohash::IntMap;
+use parking_lot::RwLock as SyncRwLock;
 use poolshark::global::{GPooled, Pool};
+use rand::{RngExt, rng, seq::SliceRandom};
 use std::{
     collections::{BTreeMap, VecDeque},
-    hash::{Hash, Hasher},
+    hash::{DefaultHasher, Hash, Hasher},
     mem,
     net::SocketAddr,
     ops::Deref,
     result,
     sync::{Arc, LazyLock},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
-use tokio::task;
+use tokio::task::{self, JoinHandle};
+use triomphe::Arc as TArc;
+
+/// Flush outgoing replies once this many bytes are queued so large responses
+/// stream in bounded chunks under `flush_progress_timeout`.
+pub(super) const FLUSH_THRESHOLD: usize = 1024 * 1024;
 
 type ReadB = Vec<(u64, ToRead)>;
 type ReadR = VecDeque<(u64, FromRead)>;
@@ -68,6 +77,8 @@ static WRITE_SHARD_BATCH: LazyLock<Pool<Vec<GPooled<WriteB>>>> =
 
 struct ReadRequest {
     uifo: Arc<UserInfo>,
+    referrals: TArc<Referrals>,
+    pmap: Option<TArc<PMap>>,
     batch: GPooled<ReadB>,
 }
 
@@ -79,39 +90,48 @@ struct ReadResponse {
 struct WriteRequest {
     uifo: Arc<UserInfo>,
     publisher: Arc<Publisher>,
+    referrals: TArc<Referrals>,
+    pmap: Option<TArc<PMap>>,
     batch: GPooled<WriteB>,
+}
+
+/// Everything that is neither a read nor a write: bookkeeping the server
+/// itself asks of a shard.
+enum Internal {
+    PublishedForId(PublisherId, oneshot::Sender<AHashSet<Path>>),
+    #[cfg(test)]
+    ExitForTest,
 }
 
 #[derive(Clone)]
 struct Shard {
     read: UnboundedSender<(ReadRequest, oneshot::Sender<ReadResponse>)>,
     write: UnboundedSender<(WriteRequest, oneshot::Sender<GPooled<WriteR>>)>,
-    internal: UnboundedSender<(PublisherId, oneshot::Sender<AHashSet<Path>>)>,
+    internal: UnboundedSender<Internal>,
 }
 
 impl Shard {
     fn new(
         shard: usize,
-        parent: Option<Referral>,
-        children: BTreeMap<Path, Referral>,
+        referrals: TArc<Referrals>,
         secctx: SecCtx,
         resolver: SocketAddr,
-    ) -> Self {
+    ) -> (Self, JoinHandle<()>) {
         let (read, read_rx) = unbounded();
         let (write, write_rx) = unbounded();
         let (internal, mut internal_rx) = unbounded();
         let mut read_rx = read_rx.fuse();
         let mut write_rx = write_rx.fuse();
         let t = Shard { read, write, internal };
-        task::spawn(async move {
+        let handle = task::spawn(async move {
             let mut last_shrink = Utc::now();
-            let mut store = store::Store::new(parent, children);
+            let mut store = store::Store::with_referrals(referrals);
             loop {
                 select! {
                     batch = read_rx.next() => match batch {
                         None => break,
                         Some((req, reply)) => {
-                let secctx = secctx.read().await;
+                            let secctx = secctx.read().await;
                             let r = Shard::process_read_batch(
                                 shard,
                                 &mut store,
@@ -125,20 +145,20 @@ impl Shard {
                     batch = write_rx.next() => match batch {
                         None => break,
                         Some((req, reply)) => {
-                let secctx = secctx.read().await;
                             let r = Shard::process_write_batch(
                                 &mut store,
-                                &secctx,
                                 req
                             ).await;
                             let _ = reply.send(r);
                         }
                     },
-                    id = internal_rx.next() => match id {
+                    msg = internal_rx.next() => match msg {
                         None => break,
-                        Some((id, reply)) => {
+                        Some(Internal::PublishedForId(id, reply)) => {
                             let _ = reply.send(store.published_for_id(&id));
                         }
+                        #[cfg(test)]
+                        Some(Internal::ExitForTest) => break,
                     }
                 }
                 let now = Utc::now();
@@ -149,7 +169,7 @@ impl Shard {
             }
             info!("shard loop finished")
         });
-        t
+        (t, handle)
     }
 
     async fn process_read_batch<'a>(
@@ -167,7 +187,8 @@ impl Shard {
             batch: FROM_READ_POOL.take(),
         };
         let uifo = req.uifo;
-        let pmap = secctx.pmap();
+        let referrals = &req.referrals;
+        let pmap = req.pmap.as_deref();
         let mut n = 0;
         for (id, m) in req.batch.drain(..) {
             if n > 10_000 {
@@ -177,7 +198,7 @@ impl Shard {
             resp.batch.push_back(match m {
                 ToRead::Resolve(path) => {
                     n += 1;
-                    if let Some(r) = store.check_referral(&path) {
+                    if let Some(r) = referrals.check_referral(&path) {
                         (id, FromRead::Referral(r))
                     } else {
                         match pmap {
@@ -201,6 +222,7 @@ impl Shard {
                                     let (flags, publishers) = store.resolve_and_sign(
                                         &mut resp.publishers,
                                         &secctx,
+                                        pmap,
                                         &uifo,
                                         now,
                                         perm,
@@ -221,7 +243,7 @@ impl Shard {
                 }
                 ToRead::List(path) => {
                     n += 10;
-                    if let Some(r) = store.check_referral(&path) {
+                    if let Some(r) = referrals.check_referral(&path) {
                         (id, FromRead::Referral(r))
                     } else {
                         let allowed = pmap
@@ -236,11 +258,11 @@ impl Shard {
                 }
                 ToRead::ListMatching(set) => {
                     n += 1000;
-                    let mut referrals = REF_POOL.take();
+                    let mut refs = REF_POOL.take();
                     if shard == 0 {
                         for glob in set.iter() {
-                            store.referrals_in_scope(
-                                &mut *referrals,
+                            referrals.referrals_in_scope(
+                                &mut *refs,
                                 glob.base(),
                                 glob.scope(),
                             )
@@ -259,41 +281,51 @@ impl Shard {
                         })
                         .unwrap_or(true);
                     if !allowed {
-                        let lm = ListMatching { referrals, matched: PATH_BPOOL.take() };
+                        let lm =
+                            ListMatching { referrals: refs, matched: PATH_BPOOL.take() };
                         (id, FromRead::ListMatching(lm))
                     } else {
                         let mut matched = PATH_BPOOL.take();
                         matched.push(store.list_matching(&set));
-                        let lm = ListMatching { referrals, matched };
+                        let lm = ListMatching { referrals: refs, matched };
                         (id, FromRead::ListMatching(lm))
                     }
                 }
                 ToRead::GetChangeNr(path) => {
                     n += 1;
-                    let mut referrals = REF_POOL.take();
+                    let mut refs = REF_POOL.take();
                     if shard == 0 {
-                        store.referrals_in_scope(&mut referrals, &*path, &Scope::Subtree);
+                        referrals.referrals_in_scope(&mut refs, &*path, &Scope::Subtree);
                     }
                     let allowed = pmap
                         .map(|pmap| pmap.allowed(&*path, Permissions::LIST, &*uifo))
                         .unwrap_or(true);
                     if !allowed {
                         let change_number = Z64(0);
-                        let cn = GetChangeNr { change_number, referrals, resolver };
+                        let cn = GetChangeNr { change_number, referrals: refs, resolver };
                         (id, FromRead::GetChangeNr(cn))
                     } else {
                         let change_number = store.get_change_nr(&path);
-                        let cn = GetChangeNr { change_number, referrals, resolver };
+                        let cn = GetChangeNr { change_number, referrals: refs, resolver };
                         (id, FromRead::GetChangeNr(cn))
                     }
                 }
                 ToRead::Table(path) => {
                     n += 10;
-                    if let Some(r) = store.check_referral(&path) {
+                    if let Some(r) = referrals.check_referral(&path) {
                         (id, FromRead::Referral(r))
                     } else {
+                        // the columns are the names under every row
+                        let rows = Scope::Finite(Path::levels(&path) + 1);
                         let allowed = pmap
-                            .map(|pmap| pmap.allowed(&*path, Permissions::LIST, &*uifo))
+                            .map(|pmap| {
+                                pmap.allowed_in_scope(
+                                    &path,
+                                    &rows,
+                                    Permissions::LIST,
+                                    &*uifo,
+                                )
+                            })
                             .unwrap_or(true);
                         if !allowed {
                             (id, FromRead::Denied)
@@ -309,14 +341,14 @@ impl Shard {
         resp
     }
 
-    async fn process_write_batch<'a>(
+    async fn process_write_batch(
         store: &mut store::Store,
-        secctx: &SecCtxDataReadGuard<'a>,
         mut req: WriteRequest,
     ) -> GPooled<WriteR> {
         let uifo = &*req.uifo;
         let publisher = req.publisher;
-        let pmap = secctx.pmap();
+        let referrals = &req.referrals;
+        let pmap = req.pmap.as_deref();
         let publish = |s: &mut store::Store,
                        path: Path,
                        default: bool,
@@ -324,7 +356,7 @@ impl Shard {
          -> FromWrite {
             if !Path::is_absolute(&*path) {
                 FromWrite::Error("absolute paths required".into())
-            } else if let Some(r) = s.check_referral(&path) {
+            } else if let Some(r) = referrals.check_referral(&path) {
                 FromWrite::Referral(r)
             } else {
                 let perm = if default {
@@ -336,6 +368,8 @@ impl Shard {
                     s.publish(path, &publisher, default, flags);
                     FromWrite::Published
                 } else {
+                    // a client never unpublishes what it was refused
+                    s.unpublish(&publisher, default, path);
                     FromWrite::Denied
                 }
             }
@@ -374,7 +408,7 @@ impl Shard {
                     n += 5;
                     if !Path::is_absolute(&*path) {
                         (id, FromWrite::Error("absolute paths required".into()))
-                    } else if let Some(r) = store.check_referral(&path) {
+                    } else if let Some(r) = referrals.check_referral(&path) {
                         (id, FromWrite::Referral(r))
                     } else {
                         store.unpublish(&publisher, false, path);
@@ -385,7 +419,7 @@ impl Shard {
                     n += 5;
                     if !Path::is_absolute(&*path) {
                         (id, FromWrite::Error("absolute paths required".into()))
-                    } else if let Some(r) = store.check_referral(&path) {
+                    } else if let Some(r) = referrals.check_referral(&path) {
                         (id, FromWrite::Referral(r))
                     } else {
                         store.unpublish(&publisher, true, path);
@@ -417,45 +451,24 @@ struct QueuedWrite {
     result: oneshot::Sender<Result<GPooled<Vec<(u64, FromWrite)>>>>,
 }
 
-pub(super) struct StoreInner {
+struct Shards {
     shards: Vec<Shard>,
     shard_mask: usize,
-    tx_write: UnboundedSender<QueuedWrite>,
+    referrals: SyncRwLock<TArc<Referrals>>,
+    secctx: SecCtx,
 }
 
-#[derive(Clone)]
-pub(super) struct Store(Arc<StoreInner>);
-
-impl Deref for Store {
-    type Target = StoreInner;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
+impl Shards {
+    fn shard(&self, path: &Path) -> usize {
+        let mut hasher = AHasher::default();
+        path.hash(&mut hasher);
+        hasher.finish() as usize & self.shard_mask
     }
-}
 
-impl Store {
-    pub(super) fn new(
-        parent: Option<Referral>,
-        children: BTreeMap<Path, Referral>,
-        secctx: SecCtx,
-        resolver: SocketAddr,
-    ) -> Self {
-        let shards = std::cmp::max(1, num_cpus::get().next_power_of_two());
-        let shard_mask = shards - 1;
-        let shards = (0..shards)
-            .into_iter()
-            .map(|i| {
-                Shard::new(i, parent.clone(), children.clone(), secctx.clone(), resolver)
-            })
-            .collect();
-        let (tx_write, rx_write) = unbounded();
-        let t = Store(Arc::new(StoreInner { shards, shard_mask, tx_write }));
-        task::spawn({
-            let t = t.clone();
-            async { t.write_task(rx_write).await }
-        });
-        t
+    fn write_shard_batch(&self) -> GPooled<Vec<GPooled<WriteB>>> {
+        let mut b = WRITE_SHARD_BATCH.take();
+        b.extend((0..self.shards.len()).map(|_| TO_WRITE_POOL.take()));
+        b
     }
 
     async fn handle_queued_write(
@@ -517,13 +530,22 @@ impl Store {
             }
             trace!("handle_write_batch dispatching {} messages to shards", n);
             if by_shard.iter().all(|v| v.is_empty()) {
-                assert!(finished);
-                break;
+                if finished {
+                    break;
+                }
+                continue;
             }
+            let referrals = self.referrals.read().clone();
+            let pmap = self.secctx.pmap().await;
             let mut r = join_all(by_shard.drain(..).enumerate().map(|(i, batch)| {
                 let (tx, rx) = oneshot::channel();
-                let publisher = publisher.clone();
-                let req = WriteRequest { uifo: uifo.clone(), publisher, batch };
+                let req = WriteRequest {
+                    uifo: uifo.clone(),
+                    publisher: publisher.clone(),
+                    referrals: referrals.clone(),
+                    pmap: pmap.clone(),
+                    batch,
+                };
                 let _ = self.shards[i].write.unbounded_send((req, tx));
                 rx
             }))
@@ -537,30 +559,88 @@ impl Store {
         Ok(replies)
     }
 
-    async fn write_task(self, mut rx: UnboundedReceiver<QueuedWrite>) {
+    async fn write_task(shards: TArc<Self>, mut rx: UnboundedReceiver<QueuedWrite>) {
         while let Some(mut w) = rx.next().await {
             let msgs = w.msgs.drain(..);
-            let res = self.handle_queued_write(w.uifo, w.publisher, msgs).await;
+            let res = shards.handle_queued_write(w.uifo, w.publisher, msgs).await;
             let _ = w.result.send(res);
         }
         info!("write task shutting down")
     }
+}
 
-    fn shard(&self, path: &Path) -> usize {
-        let mut hasher = AHasher::default();
-        path.hash(&mut hasher);
-        hasher.finish() as usize & self.shard_mask
+pub(super) struct StoreInner {
+    shards: TArc<Shards>,
+    tx_write: UnboundedSender<QueuedWrite>,
+    epoch: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct Store(Arc<StoreInner>);
+
+impl Deref for Store {
+    type Target = StoreInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Store {
+    pub(super) fn new(
+        parent: Option<Referral>,
+        children: BTreeMap<Path, Referral>,
+        secctx: SecCtx,
+        resolver: SocketAddr,
+    ) -> (Self, Vec<JoinHandle<()>>) {
+        let num_shards = std::cmp::max(1, num_cpus::get().next_power_of_two());
+        let shard_mask = num_shards - 1;
+        let initial_referrals = TArc::new(Referrals { parent, children });
+        let mut shards = Vec::with_capacity(num_shards);
+        let mut tasks = Vec::with_capacity(num_shards + 1);
+        for i in 0..num_shards {
+            let (shard, handle) =
+                Shard::new(i, initial_referrals.clone(), secctx.clone(), resolver);
+            shards.push(shard);
+            tasks.push(handle);
+        }
+        let shards = TArc::new(Shards {
+            shards,
+            shard_mask,
+            referrals: SyncRwLock::new(initial_referrals),
+            secctx,
+        });
+        let (tx_write, rx_write) = unbounded();
+        let epoch = rng().random();
+        let t = Store(Arc::new(StoreInner { shards: shards.clone(), tx_write, epoch }));
+        tasks.push(task::spawn(Shards::write_task(shards, rx_write)));
+        (t, tasks)
+    }
+
+    #[cfg(test)]
+    pub(super) fn kill_shard_for_test(&self, idx: usize) {
+        let _ = self.shards.shards[idx].internal.unbounded_send(Internal::ExitForTest);
+    }
+
+    /// Atomically swap the live referrals snapshot consulted by every shard.
+    pub(super) fn set_referrals(
+        &self,
+        parent: Option<Referral>,
+        children: BTreeMap<Path, Referral>,
+    ) {
+        let mut cur = self.shards.referrals.write();
+        *cur = TArc::new(cur.updated(parent, &children));
+    }
+
+    fn cn_hasher(&self) -> DefaultHasher {
+        let mut h = DefaultHasher::new();
+        self.epoch.hash(&mut h);
+        h
     }
 
     fn read_shard_batch(&self) -> GPooled<Vec<GPooled<ReadB>>> {
         let mut b = READ_SHARD_BATCH.take();
-        b.extend((0..self.shards.len()).into_iter().map(|_| TO_READ_POOL.take()));
-        b
-    }
-
-    fn write_shard_batch(&self) -> GPooled<Vec<GPooled<WriteB>>> {
-        let mut b = WRITE_SHARD_BATCH.take();
-        b.extend((0..self.shards.len()).into_iter().map(|_| TO_WRITE_POOL.take()));
+        b.extend((0..self.shards.shards.len()).map(|_| TO_READ_POOL.take()));
         b
     }
 
@@ -568,6 +648,7 @@ impl Store {
         &self,
         con: &mut Channel,
         uifo: Arc<UserInfo>,
+        flush_timeout: Duration,
         mut msgs: impl Iterator<Item = ToRead>,
     ) -> Result<()> {
         let mut finished = false;
@@ -582,7 +663,7 @@ impl Store {
                         break;
                     }
                     Some(ToRead::Resolve(path)) => {
-                        let s = self.shard(&path);
+                        let s = self.shards.shard(&path);
                         by_shard[s].push((n, ToRead::Resolve(path)));
                         c += 1;
                     }
@@ -617,11 +698,18 @@ impl Store {
                 assert!(finished);
                 break Ok(());
             }
+            let referrals = self.shards.referrals.read().clone();
+            let pmap = self.shards.secctx.pmap().await;
             let mut replies =
                 join_all(by_shard.drain(..).enumerate().map(|(i, batch)| {
                     let (tx, rx) = oneshot::channel();
-                    let req = ReadRequest { uifo: uifo.clone(), batch };
-                    let _ = self.shards[i].read.unbounded_send((req, tx));
+                    let req = ReadRequest {
+                        uifo: uifo.clone(),
+                        referrals: referrals.clone(),
+                        pmap: pmap.clone(),
+                        batch,
+                    };
+                    let _ = self.shards.shards[i].read.unbounded_send((req, tx));
                     rx
                 }))
                 .await
@@ -633,6 +721,9 @@ impl Store {
             }
             for (_, p) in publishers.drain() {
                 con.queue_send(&FromRead::Publisher(p))?;
+                if con.bytes_queued() >= FLUSH_THRESHOLD {
+                    con.flush_progress_timeout(flush_timeout).await?;
+                }
             }
             let mut replies = {
                 let mut r = REPLIES.take();
@@ -645,7 +736,7 @@ impl Store {
                         .iter()
                         .all(|v| v.front().map(|v| i == v.0).unwrap_or(false))
                 {
-                    let r = replies
+                    let mut r = replies
                         .iter_mut()
                         .find_map(|r| {
                             if r.front().map(|v| v.0 == i).unwrap_or(false) {
@@ -656,6 +747,11 @@ impl Store {
                         })
                         .unwrap()
                         .1;
+                    if let FromRead::GetChangeNr(cn) = &mut r {
+                        let mut h = self.cn_hasher();
+                        (*cn.change_number).hash(&mut h);
+                        cn.change_number = Z64(h.finish());
+                    }
                     con.queue_send(&r)?;
                 } else {
                     match replies[0].pop_front().unwrap() {
@@ -710,16 +806,18 @@ impl Store {
                         (_, FromRead::GetChangeNr(cn)) => {
                             let referrals = cn.referrals;
                             let resolver = cn.resolver;
-                            let mut change_number = cn.change_number;
+                            let mut h = self.cn_hasher();
+                            (*cn.change_number).hash(&mut h);
                             for i in 1..replies.len() {
                                 if let (_, FromRead::GetChangeNr(cn)) =
                                     replies[i].pop_front().unwrap()
                                 {
-                                    *change_number += *cn.change_number;
+                                    (*cn.change_number).hash(&mut h);
                                 } else {
                                     panic!("desynced getchangenumber")
                                 }
                             }
+                            let change_number = Z64(h.finish());
                             con.queue_send(&FromRead::GetChangeNr(GetChangeNr {
                                 referrals,
                                 resolver,
@@ -753,8 +851,11 @@ impl Store {
                         }
                     }
                 }
+                if con.bytes_queued() >= FLUSH_THRESHOLD {
+                    con.flush_progress_timeout(flush_timeout).await?;
+                }
             }
-            con.flush().await?;
+            con.flush_progress_timeout(flush_timeout).await?;
             if finished {
                 break Ok(());
             }
@@ -763,7 +864,7 @@ impl Store {
 
     pub(super) async fn handle_batch_write(
         &self,
-        mut con: Option<&mut Channel>,
+        mut con: Option<(&mut Channel, Duration)>,
         uifo: Arc<UserInfo>,
         publisher: Arc<Publisher>,
         msgs: GPooled<Vec<ToWrite>>,
@@ -778,7 +879,8 @@ impl Store {
         let mut replies = rx.await??;
         replies.sort_unstable_by_key(|(n, _)| *n);
         trace!("handle_write_batch {} replies", replies.len());
-        if let Some(c) = con.as_mut() {
+        if let Some((c, flush_timeout)) = con.as_mut() {
+            let flush_timeout = *flush_timeout;
             let mut iter = replies.drain(..).peekable();
             while let Some((n, m)) = iter.next() {
                 while let Some((i, m2)) = iter.peek() {
@@ -791,8 +893,11 @@ impl Store {
                     iter.next();
                 }
                 c.queue_send(&m)?;
+                if c.bytes_queued() >= FLUSH_THRESHOLD {
+                    c.flush_progress_timeout(flush_timeout).await?;
+                }
             }
-            c.flush().await?;
+            c.flush_progress_timeout(flush_timeout).await?;
         }
         trace!("handle_write_batch processed replies");
         Ok(())
@@ -803,17 +908,18 @@ impl Store {
         uifo: Arc<UserInfo>,
         publisher: Arc<Publisher>,
     ) -> Result<()> {
-        use rand::{rng, seq::SliceRandom};
         trace!("clearing publisher {:?}", &publisher);
-        let mut published_paths = join_all(self.shards.iter().map(|shard| {
+        let mut published_paths = Vec::new();
+        for s in join_all(self.shards.shards.iter().map(|shard| {
             let (tx, rx) = oneshot::channel();
-            let _ = shard.internal.unbounded_send((publisher.id, tx));
+            let _ =
+                shard.internal.unbounded_send(Internal::PublishedForId(publisher.id, tx));
             rx
         }))
         .await
-        .into_iter()
-        .flat_map(|s| s.unwrap().into_iter().map(ToWrite::Unpublish))
-        .collect::<Vec<_>>();
+        {
+            published_paths.extend(s?.into_iter().map(ToWrite::Unpublish));
+        }
         published_paths.shuffle(&mut rng());
         // clear the vast majority of published paths using resources fairly
         self.handle_batch_write(

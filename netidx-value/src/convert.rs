@@ -1,6 +1,6 @@
 use crate::{Typ, ValArray, Value};
 use ahash::{AHashMap, AHashSet};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use chrono::prelude::*;
@@ -39,6 +39,32 @@ pub trait FromValue {
     }
 }
 
+/// A struct value is an array of `[name, value]` pairs. The scan starts at
+/// `cursor` and wraps, so fields read in wire order (sorted, as graphix and
+/// the derives write them) are each found in one step.
+pub fn derive_struct_field<'a>(
+    fields: &'a [Value],
+    cursor: &mut usize,
+    name: &str,
+) -> Result<Option<&'a Value>> {
+    let n = fields.len();
+    for k in 0..n {
+        let i = (*cursor + k) % n;
+        match &fields[i] {
+            Value::Array(pair) if pair.len() == 2 => match &pair[0] {
+                Value::String(s) if s.as_str() == name => {
+                    *cursor = i + 1;
+                    return Ok(Some(&pair[1]));
+                }
+                Value::String(_) => (),
+                v => bail!("struct field name must be a string, got {v}"),
+            },
+            v => bail!("expected a struct field, got {v}"),
+        }
+    }
+    Ok(None)
+}
+
 impl FromValue for Value {
     fn from_value(v: Value) -> Result<Self> {
         Ok(v)
@@ -58,15 +84,15 @@ impl<T: Into<Value> + Copy> From<&T> for Value {
 impl FromValue for u8 {
     fn from_value(v: Value) -> Result<Self> {
         let v = v.cast_to::<u32>()?;
-        if v <= u8::MAX as u32 {
-            Ok(v as u8)
-        } else {
-            bail!("can't cast")
-        }
+        if v <= u8::MAX as u32 { Ok(v as u8) } else { bail!("can't cast") }
     }
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as u8),
+            Value::I8(v) => Some(v as u8),
+            Value::U16(v) => Some(v as u8),
+            Value::I16(v) => Some(v as u8),
             Value::U32(v) | Value::V32(v) => Some(v as u8),
             Value::U64(v) | Value::V64(v) => Some(v as u8),
             Value::I32(v) | Value::Z32(v) => Some(v as u8),
@@ -78,7 +104,7 @@ impl FromValue for u8 {
 
 impl From<u8> for Value {
     fn from(v: u8) -> Value {
-        Value::U32(v as u32)
+        Value::U8(v)
     }
 }
 
@@ -94,6 +120,10 @@ impl FromValue for i8 {
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as i8),
+            Value::I8(v) => Some(v as i8),
+            Value::U16(v) => Some(v as i8),
+            Value::I16(v) => Some(v as i8),
             Value::U32(v) | Value::V32(v) => Some(v as i8),
             Value::U64(v) | Value::V64(v) => Some(v as i8),
             Value::I32(v) | Value::Z32(v) => Some(v as i8),
@@ -105,22 +135,22 @@ impl FromValue for i8 {
 
 impl From<i8> for Value {
     fn from(v: i8) -> Value {
-        Value::I32(v as i32)
+        Value::I8(v)
     }
 }
 
 impl FromValue for u16 {
     fn from_value(v: Value) -> Result<Self> {
         let v = v.cast_to::<u32>()?;
-        if v <= u16::MAX as u32 {
-            Ok(v as u16)
-        } else {
-            bail!("can't cast")
-        }
+        if v <= u16::MAX as u32 { Ok(v as u16) } else { bail!("can't cast") }
     }
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as u16),
+            Value::I8(v) => Some(v as u16),
+            Value::U16(v) => Some(v as u16),
+            Value::I16(v) => Some(v as u16),
             Value::U32(v) | Value::V32(v) => Some(v as u16),
             Value::U64(v) | Value::V64(v) => Some(v as u16),
             Value::I32(v) | Value::Z32(v) => Some(v as u16),
@@ -132,7 +162,7 @@ impl FromValue for u16 {
 
 impl From<u16> for Value {
     fn from(v: u16) -> Value {
-        Value::U32(v as u32)
+        Value::U16(v)
     }
 }
 
@@ -148,6 +178,10 @@ impl FromValue for i16 {
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as i16),
+            Value::I8(v) => Some(v as i16),
+            Value::U16(v) => Some(v as i16),
+            Value::I16(v) => Some(v as i16),
             Value::U32(v) | Value::V32(v) => Some(v as i16),
             Value::U64(v) | Value::V64(v) => Some(v as i16),
             Value::I32(v) | Value::Z32(v) => Some(v as i16),
@@ -159,13 +193,17 @@ impl FromValue for i16 {
 
 impl From<i16> for Value {
     fn from(v: i16) -> Value {
-        Value::I32(v as i32)
+        Value::I16(v)
     }
 }
 
 impl FromValue for u32 {
     fn from_value(v: Value) -> Result<Self> {
         match v {
+            Value::U8(v) => Ok(v as u32),
+            Value::I8(v) => Ok(v as u32),
+            Value::U16(v) => Ok(v as u32),
+            Value::I16(v) => Ok(v as u32),
             Value::U32(v) | Value::V32(v) => Ok(v),
             Value::U64(v) | Value::V64(v) => Ok(v as u32),
             Value::I32(v) | Value::Z32(v) => Ok(v as u32),
@@ -183,6 +221,10 @@ impl FromValue for u32 {
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as u32),
+            Value::I8(v) => Some(v as u32),
+            Value::U16(v) => Some(v as u32),
+            Value::I16(v) => Some(v as u32),
             Value::U32(v) | Value::V32(v) => Some(v),
             Value::U64(v) | Value::V64(v) => Some(v as u32),
             Value::I32(v) | Value::Z32(v) => Some(v as u32),
@@ -201,6 +243,10 @@ impl From<u32> for Value {
 impl FromValue for i32 {
     fn from_value(v: Value) -> Result<Self> {
         match v {
+            Value::U8(v) => Ok(v as i32),
+            Value::I8(v) => Ok(v as i32),
+            Value::U16(v) => Ok(v as i32),
+            Value::I16(v) => Ok(v as i32),
             Value::I32(v) | Value::Z32(v) => Ok(v),
             Value::U32(v) | Value::V32(v) => Ok(v as i32),
             Value::U64(v) | Value::V64(v) => Ok(v as i32),
@@ -218,6 +264,10 @@ impl FromValue for i32 {
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as i32),
+            Value::I8(v) => Some(v as i32),
+            Value::U16(v) => Some(v as i32),
+            Value::I16(v) => Some(v as i32),
             Value::I32(v) | Value::Z32(v) => Some(v),
             Value::U32(v) | Value::V32(v) => Some(v as i32),
             Value::U64(v) | Value::V64(v) => Some(v as i32),
@@ -236,6 +286,10 @@ impl From<i32> for Value {
 impl FromValue for u64 {
     fn from_value(v: Value) -> Result<Self> {
         match v {
+            Value::U8(v) => Ok(v as u64),
+            Value::I8(v) => Ok(v as u64),
+            Value::U16(v) => Ok(v as u64),
+            Value::I16(v) => Ok(v as u64),
             Value::U64(v) | Value::V64(v) => Ok(v),
             Value::U32(v) | Value::V32(v) => Ok(v as u64),
             Value::I32(v) | Value::Z32(v) => Ok(v as u64),
@@ -253,6 +307,10 @@ impl FromValue for u64 {
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as u64),
+            Value::I8(v) => Some(v as u64),
+            Value::U16(v) => Some(v as u64),
+            Value::I16(v) => Some(v as u64),
             Value::U64(v) | Value::V64(v) => Some(v),
             Value::U32(v) | Value::V32(v) => Some(v as u64),
             Value::I32(v) | Value::Z32(v) => Some(v as u64),
@@ -277,6 +335,10 @@ impl From<usize> for Value {
 impl FromValue for usize {
     fn from_value(v: Value) -> Result<Self> {
         match v {
+            Value::U8(v) => Ok(v as usize),
+            Value::I8(v) => Ok(v as usize),
+            Value::U16(v) => Ok(v as usize),
+            Value::I16(v) => Ok(v as usize),
             Value::U64(v) | Value::V64(v) => Ok(v as usize),
             Value::U32(v) | Value::V32(v) => Ok(v as usize),
             Value::I32(v) | Value::Z32(v) => Ok(v as usize),
@@ -294,6 +356,10 @@ impl FromValue for usize {
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as usize),
+            Value::I8(v) => Some(v as usize),
+            Value::U16(v) => Some(v as usize),
+            Value::I16(v) => Some(v as usize),
             Value::U64(v) | Value::V64(v) => Some(v as usize),
             Value::U32(v) | Value::V32(v) => Some(v as usize),
             Value::I32(v) | Value::Z32(v) => Some(v as usize),
@@ -306,6 +372,10 @@ impl FromValue for usize {
 impl FromValue for i64 {
     fn from_value(v: Value) -> Result<Self> {
         match v {
+            Value::U8(v) => Ok(v as i64),
+            Value::I8(v) => Ok(v as i64),
+            Value::U16(v) => Ok(v as i64),
+            Value::I16(v) => Ok(v as i64),
             Value::I64(v) | Value::Z64(v) => Ok(v),
             Value::U32(v) | Value::V32(v) => Ok(v as i64),
             Value::U64(v) | Value::V64(v) => Ok(v as i64),
@@ -323,6 +393,10 @@ impl FromValue for i64 {
 
     fn get(v: Value) -> Option<Self> {
         match v {
+            Value::U8(v) => Some(v as i64),
+            Value::I8(v) => Some(v as i64),
+            Value::U16(v) => Some(v as i64),
+            Value::I16(v) => Some(v as i64),
             Value::I64(v) | Value::Z64(v) => Some(v),
             Value::U32(v) | Value::V32(v) => Some(v as i64),
             Value::U64(v) | Value::V64(v) => Some(v as i64),
@@ -636,6 +710,28 @@ impl FromValue for bool {
 impl From<bool> for Value {
     fn from(v: bool) -> Value {
         Value::Bool(v)
+    }
+}
+
+impl FromValue for () {
+    fn from_value(v: Value) -> Result<Self> {
+        match v {
+            Value::Null => Ok(()),
+            v => bail!("expected null, got {v}"),
+        }
+    }
+
+    fn get(v: Value) -> Option<Self> {
+        match v {
+            Value::Null => Some(()),
+            _ => None,
+        }
+    }
+}
+
+impl From<()> for Value {
+    fn from(_: ()) -> Value {
+        Value::Null
     }
 }
 

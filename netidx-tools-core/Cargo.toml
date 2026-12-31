@@ -17,5 +17,6 @@ default = []
 krb5_iov = ["netidx/krb5_iov"]
 
 [dependencies]
+anyhow = { workspace = true }
 netidx = { path = "../netidx", version = "0.32.0", default-features = false }
-structopt = { workspace = true }
+clap = { workspace = true }

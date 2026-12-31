@@ -1,0 +1,4 @@
+let list_resolver_clusters = 'netidx_admin_list_resolver_clusters;
+let show = 'netidx_admin_show_perms;
+let set = 'netidx_admin_set_perm;
+let remove = 'netidx_admin_remove_perm

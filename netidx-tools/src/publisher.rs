@@ -1,5 +1,6 @@
 use ahash::AHashMap;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
+use clap::Args;
 use futures::{
     channel::mpsc::{self, Receiver},
     prelude::*,
@@ -17,24 +18,18 @@ use nohash::IntMap;
 use parking_lot::Mutex;
 use poolshark::global::GPooled;
 use std::{convert::From, sync::Arc, time::Duration};
-use structopt::StructOpt;
 use tokio::{
-    io::{stdin, stdout, AsyncBufReadExt, AsyncWriteExt, BufReader},
-    signal, task,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, stdin, stdout},
+    task,
 };
 
-#[derive(StructOpt, Debug)]
+#[derive(Args, Debug)]
 pub(crate) struct Params {
-    #[structopt(
-        short = "b",
-        long = "bind",
-        help = "configure the bind address e.g. local, 192.168.0.0/16"
-    )]
+    /// configure the bind address e.g. local, 192.168.0.0/16
+    #[arg(short, long)]
     pub(crate) bind: Option<BindCfg>,
-    #[structopt(
-        long = "timeout",
-        help = "require subscribers to consume values before timeout (seconds)"
-    )]
+    /// require subscribers to consume values before timeout (seconds)
+    #[arg(long)]
     pub(crate) timeout: Option<u64>,
 }
 
@@ -90,6 +85,7 @@ pub(super) async fn run(config: Config, auth: DesiredAuth, params: Params) -> Re
         .build()
         .await
         .context("creating publisher")?;
+    crate::log_errors::publisher(&publisher);
     let (writes_tx, writes_rx) = mpsc::channel(100);
     let mut buf = String::new();
     let mut stdin = BufReader::new(stdin());
@@ -175,8 +171,8 @@ pub(super) async fn run(config: Config, auth: DesiredAuth, params: Params) -> Re
         batch.commit(timeout).await
     };
     warn!("read loop exited {:?}, running until killed", res);
-    // run until we are killed even if stdin closes or ends
-    signal::ctrl_c().await.context("failed to listen for ctrl-c")?;
+    // run until we are asked to stop even if stdin closes or ends
+    netidx_activation::shutdown::wait().await;
     publisher.shutdown().await;
     Ok(())
 }

@@ -1,0 +1,7 @@
+let show = 'netidx_admin_show_id_map;
+let add_group = 'netidx_admin_id_map_add_group;
+let remove_group = 'netidx_admin_id_map_remove_group;
+let add_user = |#groups = null, san, primary_group, t| 'netidx_admin_id_map_add_user;
+let remove_user = 'netidx_admin_id_map_remove_user;
+let add_member = 'netidx_admin_id_map_add_member;
+let remove_member = 'netidx_admin_id_map_remove_member

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use bytes::{Buf, BufMut};
 use chrono::prelude::*;
+use clap::Args;
 use netidx::{
     config::Config,
     pack::{Pack, PackError},
@@ -8,22 +9,15 @@ use netidx::{
     publisher::{BindCfg, DesiredAuth, PublisherBuilder},
 };
 use netidx_protocols::pack_channel::server::{Connection, Listener};
-use structopt::StructOpt;
 use tokio::task;
 
-#[derive(StructOpt, Debug)]
+#[derive(Args, Debug)]
 pub(super) struct Params {
-    #[structopt(
-        short = "b",
-        long = "bind",
-        help = "configure the bind address e.g. 192.168.0.0/16, 127.0.0.1:5000"
-    )]
+    /// configure the bind address e.g. 192.168.0.0/16, 127.0.0.1:5000
+    #[arg(short, long)]
     bind: Option<BindCfg>,
-    #[structopt(
-        long = "base",
-        help = "base path",
-        default_value = "/local/channel/bench"
-    )]
+    /// base path
+    #[arg(long, default_value = "/local/channel/bench")]
     base: Path,
 }
 
@@ -85,6 +79,7 @@ async fn run_publisher(config: Config, auth: DesiredAuth, p: Params) -> Result<(
         .build()
         .await
         .context("create publisher")?;
+    crate::log_errors::publisher(&publisher);
     let mut listener = Listener::new(&publisher, None, p.base.clone()).await?;
     loop {
         let client = listener.accept().await?;

@@ -1,7 +1,7 @@
 use crate::{pack::Pack, utils};
-use anyhow::{anyhow, Error, Result};
+use anyhow::{Error, Result, anyhow};
 use byteorder::{BigEndian, ByteOrder};
-use bytes::{buf::UninitSlice, Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut, buf::UninitSlice};
 use cross_krb5::K5Ctx;
 use futures::{
     channel::{
@@ -13,43 +13,60 @@ use futures::{
     select_biased, stream,
 };
 use log::{info, trace};
-use poolshark::global::{GPooled, Pool};
+use poolshark::{
+    Poolable,
+    global::{GPooled, Pool},
+};
 
 use parking_lot::Mutex;
 use std::{
     clone::Clone,
+    collections::VecDeque,
     fmt::Debug,
     mem,
     ops::{Deref, DerefMut},
-    sync::{Arc, LazyLock},
+    pin::Pin,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     task, time,
 };
+use triomphe::Arc as TArc;
 
-const BUF: usize = 8388608;
+/// The least room a read is given.
+const READ: usize = 64 * 1024;
+/// The biggest buffer kept for the next batch. A bigger one is freed.
+const KEEP: usize = 2 * 1024 * 1024;
+/// How many buffers are kept in each direction, for all connections.
+const KEPT: usize = 10;
 const LEN_MASK: u32 = 0x7FFFFFFF;
 const MAX_BATCH: usize = 0x3FFFFFFF;
 const ENC_MASK: u32 = 0x80000000;
+/// Grace period `flush_task` gets to drain already-queued batches after a
+/// normal drop of `WriteChannel` / `Channel`.
+const DRAIN_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
-pub struct K5CtxWrap<C: K5Ctx + Debug + Send + Sync + 'static>(Arc<Mutex<C>>);
+pub struct K5CtxWrap<C: K5Ctx + Debug + Send + 'static>(Arc<Mutex<C>>);
 
-impl<C: K5Ctx + Debug + Send + Sync + 'static> K5CtxWrap<C> {
+impl<C: K5Ctx + Debug + Send + 'static> K5CtxWrap<C> {
     pub fn new(ctx: C) -> Self {
         K5CtxWrap(Arc::new(Mutex::new(ctx)))
     }
 }
 
-impl<C: K5Ctx + Debug + Send + Sync + 'static> Clone for K5CtxWrap<C> {
+impl<C: K5Ctx + Debug + Send + 'static> Clone for K5CtxWrap<C> {
     fn clone(&self) -> Self {
         K5CtxWrap(Arc::clone(&self.0))
     }
 }
 
-impl<C: K5Ctx + Debug + Send + Sync + 'static> Deref for K5CtxWrap<C> {
+impl<C: K5Ctx + Debug + Send + 'static> Deref for K5CtxWrap<C> {
     type Target = Mutex<C>;
 
     fn deref(&self) -> &Self::Target {
@@ -57,10 +74,12 @@ impl<C: K5Ctx + Debug + Send + Sync + 'static> Deref for K5CtxWrap<C> {
     }
 }
 
-/// Send a single unencrypted message directly to the specified
-/// socket. This is intended to be used to do some initialization
-/// before the proper channel can be created.
-pub(crate) async fn write_raw<T: Pack, S: AsyncWrite + Unpin>(
+/// Write a single, small, unencrypted message to the specified socket,
+/// length-prefixed (4-byte big-endian). Intended for connection
+/// initialization before the encrypted `Channel` is established — e.g.
+/// the resolver's plaintext version/hello preamble. Pairs with
+/// [`read_raw`].
+pub async fn write_raw<T: Pack, S: AsyncWrite + Unpin>(
     socket: &mut S,
     msg: &T,
 ) -> Result<()> {
@@ -81,8 +100,10 @@ pub(crate) async fn write_raw<T: Pack, S: AsyncWrite + Unpin>(
 
 /// Read a single, small, unencrypted message from the specified
 /// socket. This is intended to be used to do some initialization
-/// before the proper channel can be created.
-pub(crate) async fn read_raw<T: Pack, S: AsyncRead + Unpin, const MAX: usize>(
+/// before the proper channel can be created. Rejects a frame with the
+/// encrypted-flag bit set (the MSB of the length). Pairs with
+/// [`write_raw`].
+pub async fn read_raw<T: Pack, S: AsyncRead + Unpin, const MAX: usize>(
     socket: &mut S,
 ) -> Result<T> {
     let mut buf = [0u8; MAX];
@@ -108,6 +129,7 @@ async fn flush_buf<B: Buf, S: AsyncWrite + Send + 'static>(
     soc: &mut WriteHalf<S>,
     buf: B,
     encrypted: bool,
+    bytes_written: &AtomicU64,
 ) -> Result<()> {
     let len = if encrypted {
         buf.remaining() as u32 | ENC_MASK
@@ -119,32 +141,170 @@ async fn flush_buf<B: Buf, S: AsyncWrite + Send + 'static>(
     while buf.has_remaining() {
         let i = buf.remaining();
         soc.write_buf(&mut buf).await?;
-        trace!("flush_buf wrote {}", i - buf.remaining());
+        let wrote = i - buf.remaining();
+        if wrote == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write zero byte into writer",
+            )
+            .into());
+        }
+        bytes_written.fetch_add(wrote as u64, Ordering::Relaxed);
+        trace!("flush_buf wrote {}", wrote);
     }
     soc.flush().await?;
     Ok(())
 }
 
-fn flush_task<
-    C: K5Ctx + Debug + Send + Sync + 'static,
-    S: AsyncWrite + Send + 'static,
->(
+async fn flush_with_stop<B: Buf, S: AsyncWrite + Send + 'static>(
+    soc: &mut WriteHalf<S>,
+    buf: B,
+    encrypted: bool,
+    bytes_written: &AtomicU64,
+    drain_grace: Duration,
+    stop: &mut future::Fuse<oneshot::Receiver<()>>,
+    draining: &mut bool,
+    mut deadline: Pin<&mut time::Sleep>,
+) -> Result<()> {
+    let flush = flush_buf(soc, buf, encrypted, bytes_written);
+    tokio::pin!(flush);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut flush => return res,
+            r = &mut *stop, if !*draining => match r {
+                Ok(()) => bail!("channel aborted"),
+                Err(_) => {
+                    *draining = true;
+                    deadline.as_mut().reset(time::Instant::now() + drain_grace);
+                }
+            },
+            _ = &mut deadline, if *draining => bail!("drain grace period expired"),
+        }
+    }
+}
+
+/// Have glibc hold on to freed memory. By default it returns the top of the
+/// heap to the kernel at every chance, and a program passing on messages of
+/// 64k or more spends its time faulting it back in. Once it has seen a block
+/// this big freed it waits for more. A program that has set malloc's
+/// thresholds itself is not affected.
+fn hold_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::{hint::black_box, sync::Once};
+        static HELD: Once = Once::new();
+        HELD.call_once(|| drop(black_box(Vec::<u8>::with_capacity(8 * 1024 * 1024))));
+    }
+}
+
+/// A batch to send. Its memory is used again once it has been written.
+#[derive(Default)]
+struct OutBuf(BytesMut);
+
+impl Poolable for OutBuf {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.0.clear()
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl OutBuf {
+    fn take() -> GPooled<Self> {
+        static POOL: LazyLock<Pool<OutBuf>> = LazyLock::new(|| Pool::new(KEPT, KEEP));
+        POOL.take()
+    }
+
+    fn none() -> GPooled<Self> {
+        GPooled::orphan(Self::default())
+    }
+}
+
+struct FlushCounters {
+    bytes_written: AtomicU64,
+    batches_flushed: AtomicU64,
+}
+
+impl FlushCounters {
+    fn new() -> Self {
+        Self { bytes_written: AtomicU64::new(0), batches_flushed: AtomicU64::new(0) }
+    }
+}
+
+fn flush_task<C: K5Ctx + Debug + Send + 'static, S: AsyncWrite + Send + 'static>(
     ctx: Option<K5CtxWrap<C>>,
     mut soc: WriteHalf<S>,
-) -> Sender<BytesMut> {
-    let (tx, mut rx): (Sender<BytesMut>, Receiver<BytesMut>) = mpsc::channel(3);
+    stop: oneshot::Receiver<()>,
+    counters: TArc<FlushCounters>,
+    drain_grace: Duration,
+) -> Sender<GPooled<OutBuf>> {
+    let (tx, mut rx) = mpsc::channel::<GPooled<OutBuf>>(3);
     task::spawn(async move {
+        let mut stop = stop.fuse();
+        let mut draining = false;
+        let deadline = time::sleep(Duration::ZERO);
+        tokio::pin!(deadline);
         let res = loop {
-            match rx.next().await {
-                None => break Ok(()),
-                Some(data) => match ctx {
-                    None => try_cf!(flush_buf(&mut soc, data, false).await),
-                    Some(ref ctx) => {
-                        let msg = try_cf!(ctx.lock().wrap_iov(true, data));
-                        try_cf!(flush_buf(&mut soc, msg, true).await);
+            let mut data = tokio::select! {
+                biased;
+                r = &mut stop, if !draining => match r {
+                    Ok(()) => break Err(anyhow!("channel aborted")),
+                    Err(_) => {
+                        draining = true;
+                        deadline.as_mut().reset(time::Instant::now() + drain_grace);
+                        continue;
                     }
                 },
+                _ = &mut deadline, if draining => {
+                    break Err(anyhow!("drain grace period expired"))
+                }
+                next = rx.next() => match next {
+                    None => break Ok(()),
+                    Some(data) => data,
+                },
+            };
+            match ctx {
+                None => try_cf!(
+                    flush_with_stop(
+                        &mut soc,
+                        &data.0[..],
+                        false,
+                        &counters.bytes_written,
+                        drain_grace,
+                        &mut stop,
+                        &mut draining,
+                        deadline.as_mut(),
+                    )
+                    .await
+                ),
+                Some(ref ctx) => {
+                    let len = data.0.len();
+                    let msg = try_cf!(ctx.lock().wrap_iov(true, data.0.split()));
+                    try_cf!(
+                        flush_with_stop(
+                            &mut soc,
+                            msg,
+                            true,
+                            &counters.bytes_written,
+                            drain_grace,
+                            &mut stop,
+                            &mut draining,
+                            deadline.as_mut(),
+                        )
+                        .await
+                    );
+                    // msg shared this memory, and is gone
+                    let _ = data.0.try_reclaim(len);
+                }
             }
+            counters.batches_flushed.fetch_add(1, Ordering::Release);
         };
         info!("flush task shutting down {:?}", res)
     });
@@ -152,59 +312,92 @@ fn flush_task<
 }
 
 pub(crate) struct WriteChannel {
-    to_flush: Sender<BytesMut>,
-    buf: BytesMut,
-    boundries: Vec<usize>,
+    to_flush: Sender<GPooled<OutBuf>>,
+    /// Sending `()` cancels `flush_task` immediately; dropping starts the
+    /// drain grace period.
+    stop: Option<oneshot::Sender<()>>,
+    counters: TArc<FlushCounters>,
+    batches_queued: u64,
+    /// Batches with no room for another message, oldest first.
+    full: VecDeque<GPooled<OutBuf>>,
+    buf: GPooled<OutBuf>,
 }
 
 impl WriteChannel {
     pub(crate) fn new<
-        C: K5Ctx + Debug + Send + Sync + 'static,
+        C: K5Ctx + Debug + Send + 'static,
         S: AsyncWrite + Send + 'static,
     >(
         ctx: Option<K5CtxWrap<C>>,
         socket: WriteHalf<S>,
     ) -> WriteChannel {
+        Self::new_with_drain_grace(ctx, socket, DRAIN_GRACE)
+    }
+
+    fn new_with_drain_grace<
+        C: K5Ctx + Debug + Send + 'static,
+        S: AsyncWrite + Send + 'static,
+    >(
+        ctx: Option<K5CtxWrap<C>>,
+        socket: WriteHalf<S>,
+        drain_grace: Duration,
+    ) -> WriteChannel {
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let counters = TArc::new(FlushCounters::new());
         WriteChannel {
-            to_flush: flush_task(ctx, socket),
-            buf: BytesMut::with_capacity(BUF),
-            boundries: Vec::new(),
+            to_flush: flush_task(
+                ctx,
+                socket,
+                stop_rx,
+                TArc::clone(&counters),
+                drain_grace,
+            ),
+            stop: Some(stop_tx),
+            counters,
+            batches_queued: 0,
+            full: VecDeque::new(),
+            buf: OutBuf::none(),
         }
+    }
+
+    /// Immediately cancel the background flush task and drop all queued
+    /// outgoing batches, releasing the socket and buffers without waiting for
+    /// the normal drop drain grace period.
+    pub(crate) fn abort(&mut self) {
+        self.clear();
+        self.to_flush.close_channel();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.stop.is_none()
     }
 
     /// Queue a message for sending. This only encodes the message and
     /// writes it to the buffer, you must call flush actually send it.
     pub(crate) fn queue_send<T: Pack>(&mut self, msg: &T) -> Result<()> {
         let len = msg.encoded_len();
-        if len > MAX_BATCH as usize {
+        if len > MAX_BATCH {
             return Err(anyhow!("message length {} exceeds max size {}", len, MAX_BATCH));
         }
-        if self.buf.remaining_mut() < len {
-            self.buf.reserve(self.buf.capacity());
+        if self.buf.0.len() + len > MAX_BATCH {
+            self.full.push_back(mem::replace(&mut self.buf, OutBuf::take()));
+        } else if self.buf.0.is_empty() {
+            self.buf = OutBuf::take();
         }
-        let buf_len = self.buf.remaining();
-        let mut pushed = false;
-        if (buf_len - self.boundries.last().copied().unwrap_or(0)) + len > MAX_BATCH {
-            let prev_len: usize = self.boundries.iter().sum();
-            self.boundries.push(buf_len - prev_len);
-            pushed = true;
-        }
-        match msg.encode(&mut self.buf) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.buf.resize(buf_len, 0x0);
-                if pushed {
-                    self.boundries.pop();
-                }
-                Err(Error::from(e))
-            }
-        }
+        let start = self.buf.0.len();
+        msg.encode(&mut self.buf.0).map_err(|e| {
+            self.buf.0.truncate(start);
+            Error::from(e)
+        })
     }
 
     /// Clear unflused queued messages
     pub(crate) fn clear(&mut self) {
-        self.boundries.clear();
-        self.buf.clear();
+        self.full.clear();
+        self.buf = OutBuf::none();
     }
 
     /// Queue and flush one message.
@@ -215,7 +408,22 @@ impl WriteChannel {
 
     /// Return the number of bytes queued for sending.
     pub(crate) fn bytes_queued(&self) -> usize {
-        self.buf.remaining()
+        self.full.iter().chain([&self.buf]).map(|b| b.0.len()).sum()
+    }
+
+    /// Total payload bytes written to the underlying socket by `flush_task`.
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.counters.bytes_written.load(Ordering::Relaxed)
+    }
+
+    /// Number of batches handed to `flush_task`.
+    pub(crate) fn batches_queued(&self) -> u64 {
+        self.batches_queued
+    }
+
+    /// Number of batches `flush_task` has finished writing to the socket.
+    pub(crate) fn batches_flushed(&self) -> u64 {
+        self.counters.batches_flushed.load(Ordering::Acquire)
     }
 
     /// Initiate sending all outgoing messages. The actual send will
@@ -235,25 +443,32 @@ impl WriteChannel {
     /// channel is full. Return true if all data was flushed,
     /// otherwise false.
     pub(crate) fn try_flush(&mut self) -> Result<bool> {
-        while self.buf.has_remaining() {
-            let boundry = self.boundries.first().copied().unwrap_or(self.buf.len());
-            let chunk = self.buf.split_to(boundry);
-            match self.to_flush.try_send(chunk) {
-                Ok(()) => {
-                    if self.boundries.len() > 0 {
-                        self.boundries.remove(0);
-                    }
-                }
-                Err(e) if e.is_full() => {
-                    let mut chunk = e.into_inner();
-                    chunk.unsplit(self.buf.split());
-                    self.buf = chunk;
-                    return Ok(false);
-                }
-                Err(_) => bail!("can't flush to closed connection"),
+        while let Some(batch) = self.full.pop_front() {
+            if let Some(batch) = self.try_send(batch)? {
+                self.full.push_front(batch);
+                return Ok(false);
+            }
+        }
+        if !self.buf.0.is_empty() {
+            let batch = mem::replace(&mut self.buf, OutBuf::none());
+            if let Some(batch) = self.try_send(batch)? {
+                self.buf = batch;
+                return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Give `batch` to the flush task, or back if it has no room.
+    fn try_send(&mut self, batch: GPooled<OutBuf>) -> Result<Option<GPooled<OutBuf>>> {
+        match self.to_flush.try_send(batch) {
+            Ok(()) => {
+                self.batches_queued += 1;
+                Ok(None)
+            }
+            Err(e) if e.is_full() => Ok(Some(e.into_inner())),
+            Err(_) => bail!("can't flush to closed connection"),
+        }
     }
 
     /// Initiate sending all outgoing messages and wait `timeout` for
@@ -261,6 +476,42 @@ impl WriteChannel {
     /// have been sent.
     pub(crate) async fn flush_timeout(&mut self, timeout: Duration) -> Result<()> {
         Ok(time::timeout(timeout, self.flush()).await??)
+    }
+
+    /// Initiate sending all outgoing messages, resetting `timeout` whenever a
+    /// queued chunk is accepted by `flush_task` or `flush_task` makes socket
+    /// write progress. Aborts the channel and returns an error if `timeout`
+    /// elapses with no progress.
+    pub(crate) async fn flush_progress_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<()> {
+        loop {
+            if self.try_flush()? {
+                return Ok(());
+            }
+            let mut progress = self.counters.bytes_written.load(Ordering::Relaxed);
+            loop {
+                match time::timeout(
+                    timeout,
+                    future::poll_fn(|cx| self.to_flush.poll_ready(cx)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => break,
+                    Ok(Err(_)) => bail!("can't flush to closed connection"),
+                    Err(_) => {
+                        let now = self.counters.bytes_written.load(Ordering::Relaxed);
+                        if now != progress {
+                            progress = now;
+                            continue;
+                        }
+                        self.abort();
+                        bail!("flush timed out")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -270,22 +521,25 @@ struct PBuf {
 }
 
 impl PBuf {
-    // reserve additional mutable capacity
-    fn reserve_mut(&mut self, n: usize) {
-        let rem = self.remaining_mut();
-        self.data.reserve(rem + n)
+    fn empty() -> Self {
+        Self { data: GPooled::orphan(Vec::new()), pos: 0 }
+    }
+
+    /// Make room to read more, `missing` bytes of it to finish a batch.
+    fn make_room(&mut self, missing: usize) {
+        let enough = if self.has_remaining() { missing.min(READ / 4) } else { READ };
+        if self.remaining_mut() < enough && self.pos > 0 {
+            self.data.drain(..self.pos);
+            self.pos = 0;
+        }
+        if self.remaining_mut() < enough {
+            let most = self.data.capacity().max(READ);
+            self.data.reserve_exact(missing.clamp(READ, most));
+        }
     }
 
     fn extend_from_slice(&mut self, d: &[u8]) {
-        if self.remaining_mut() < d.len() {
-            self.reserve_mut(d.len());
-        }
-        self.chunk_mut()[..d.len()].copy_from_slice(d);
-        unsafe { self.advance_mut(d.len()) }
-    }
-
-    fn capacity(&self) -> usize {
-        self.data.capacity()
+        self.data.extend_from_slice(d)
     }
 
     fn resize(&mut self, n: usize, t: u8) {
@@ -322,7 +576,7 @@ impl PBuf {
 
 impl Default for PBuf {
     fn default() -> Self {
-        static POOL: LazyLock<Pool<Vec<u8>>> = LazyLock::new(|| Pool::new(10, BUF << 2));
+        static POOL: LazyLock<Pool<Vec<u8>>> = LazyLock::new(|| Pool::new(KEPT, KEEP));
 
         Self { data: POOL.take(), pos: 0 }
     }
@@ -376,7 +630,7 @@ impl DerefMut for PBuf {
     }
 }
 
-fn read_task<C: K5Ctx + Debug + Send + Sync + 'static, S: AsyncRead + Send + 'static>(
+fn read_task<C: K5Ctx + Debug + Send + 'static, S: AsyncRead + Send + 'static>(
     stop: oneshot::Receiver<()>,
     mut soc: ReadHalf<S>,
     ctx: Option<K5CtxWrap<C>>,
@@ -387,6 +641,7 @@ fn read_task<C: K5Ctx + Debug + Send + Sync + 'static, S: AsyncRead + Send + 'st
         let mut stop = stop.fuse();
         let mut buf = PBuf::default();
         let res: Result<()> = 'main: loop {
+            let mut missing = mem::size_of::<u32>();
             while buf.remaining() >= mem::size_of::<u32>() {
                 let (encrypted, len) = {
                     let hdr = BigEndian::read_u32(&*buf);
@@ -402,6 +657,7 @@ fn read_task<C: K5Ctx + Debug + Send + Sync + 'static, S: AsyncRead + Send + 'st
                         buf.remaining() - mem::size_of::<u32>(),
                         len
                     );
+                    missing = len + mem::size_of::<u32>() - buf.remaining();
                     break;
                 } else if !encrypted {
                     if ctx.is_some() {
@@ -423,9 +679,7 @@ fn read_task<C: K5Ctx + Debug + Send + Sync + 'static, S: AsyncRead + Send + 'st
                     try_cf!(break, 'main, tx.send(dec_buf).await);
                 }
             }
-            if buf.remaining_mut() < BUF {
-                buf.reserve_mut(std::cmp::max(buf.capacity(), BUF));
-            }
+            buf.make_room(missing);
             trace!("reading more from socket");
             select_biased! {
                 _ = stop => break Ok(()),
@@ -444,13 +698,13 @@ fn read_task<C: K5Ctx + Debug + Send + Sync + 'static, S: AsyncRead + Send + 'st
 
 pub(crate) struct ReadChannel {
     buf: PBuf,
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
     incoming: stream::Fuse<Receiver<PBuf>>,
 }
 
 impl ReadChannel {
     pub(crate) fn new<
-        C: K5Ctx + Debug + Send + Sync + 'static,
+        C: K5Ctx + Debug + Send + 'static,
         S: AsyncRead + Send + 'static,
     >(
         k5ctx: Option<K5CtxWrap<C>>,
@@ -459,13 +713,23 @@ impl ReadChannel {
         let (stop_tx, stop_rx) = oneshot::channel();
         ReadChannel {
             buf: PBuf::default(),
-            _stop: stop_tx,
+            stop: Some(stop_tx),
             incoming: read_task(stop_rx, socket, k5ctx).fuse(),
         }
     }
 
+    pub(crate) fn abort(&mut self) {
+        self.buf = PBuf::empty();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.incoming.get_mut().close();
+        while self.incoming.get_mut().try_recv().is_ok() {}
+    }
+
     /// Read a load of bytes from the socket into the read buffer
     pub(crate) async fn fill_buffer(&mut self) -> Result<()> {
+        self.buf = PBuf::empty();
         if let Some(chunk) = self.incoming.next().await {
             self.buf = chunk;
             Ok(())
@@ -528,16 +792,33 @@ pub(crate) struct Channel {
 
 impl Channel {
     pub(crate) fn new<
-        C: K5Ctx + Debug + Send + Sync + 'static,
+        C: K5Ctx + Debug + Send + 'static,
         S: AsyncRead + AsyncWrite + Send + 'static,
     >(
         k5ctx: Option<K5CtxWrap<C>>,
         socket: S,
     ) -> Channel {
+        hold_freed_memory();
         let (rh, wh) = io::split(socket);
         Channel {
             read: ReadChannel::new(k5ctx.clone(), rh),
             write: WriteChannel::new(k5ctx, wh),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_with_drain_grace<
+        C: K5Ctx + Debug + Send + 'static,
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    >(
+        k5ctx: Option<K5CtxWrap<C>>,
+        socket: S,
+        drain_grace: Duration,
+    ) -> Channel {
+        let (rh, wh) = io::split(socket);
+        Channel {
+            read: ReadChannel::new(k5ctx.clone(), rh),
+            write: WriteChannel::new_with_drain_grace(k5ctx, wh, drain_grace),
         }
     }
 
@@ -557,22 +838,37 @@ impl Channel {
         self.write.send_one(msg).await
     }
 
-    #[allow(dead_code)]
     pub(crate) fn bytes_queued(&self) -> usize {
         self.write.bytes_queued()
     }
 
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.write.bytes_written()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn flush(&mut self) -> Result<(), Error> {
         Ok(self.write.flush().await?)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn try_flush(&mut self) -> Result<bool> {
-        self.write.try_flush()
-    }
-
     pub(crate) async fn flush_timeout(&mut self, timeout: Duration) -> Result<(), Error> {
         self.write.flush_timeout(timeout).await
+    }
+
+    pub(crate) async fn flush_progress_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let res = self.write.flush_progress_timeout(timeout).await;
+        if res.is_err() && self.write.is_aborted() {
+            self.read.abort();
+        }
+        res
+    }
+
+    pub(crate) fn abort(&mut self) {
+        self.write.abort();
+        self.read.abort();
     }
 
     pub(crate) async fn receive<T: Pack + Debug>(&mut self) -> Result<T, Error> {
@@ -592,5 +888,403 @@ impl Channel {
         F: FnMut(T),
     {
         self.read.receive_batch_fn(f).await
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::pack::PackError;
+    use bytes::Bytes;
+    use cross_krb5::ClientCtx;
+    use tokio::io::DuplexStream;
+
+    fn channels() -> (WriteChannel, ReadChannel) {
+        let (a, b) = io::duplex(100_000);
+        let (_, write) = Channel::new::<ClientCtx, DuplexStream>(None, a).split();
+        let (read, _) = Channel::new::<ClientCtx, DuplexStream>(None, b).split();
+        (write, read)
+    }
+
+    fn message(i: usize, len: usize) -> Bytes {
+        (0..len).map(|j| (i * 31 + j) as u8).collect()
+    }
+
+    /// Lengths on both sides of every size a buffer is grown to or kept at.
+    const LENS: [usize; 12] = [
+        0,
+        1,
+        READ / 4,
+        READ - 5,
+        READ,
+        3,
+        READ + 1,
+        KEEP - 5,
+        KEEP + 1,
+        7,
+        3 * KEEP,
+        100,
+    ];
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_of_every_size_arrive_whole_and_in_order() -> Result<()> {
+        let (mut write, mut read) = channels();
+        let sent = task::spawn(async move {
+            // batches of one message, then of two, then of three ...
+            for per_batch in 1..=LENS.len() {
+                for (i, len) in LENS.into_iter().enumerate() {
+                    write.queue_send(&message(i, len))?;
+                    if i % per_batch == 0 {
+                        write.flush().await?;
+                    }
+                }
+            }
+            write.flush().await?;
+            Ok::<_, Error>(write)
+        });
+        for _ in 1..=LENS.len() {
+            for (i, len) in LENS.into_iter().enumerate() {
+                assert!(read.receive::<Bytes>().await? == message(i, len), "{i}");
+            }
+        }
+        sent.await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_the_flush_task_has_no_room_for_waits_its_turn() -> Result<()> {
+        let (mut write, mut read) = channels();
+        let mut n = 0;
+        while {
+            write.queue_send(&message(n, READ))?;
+            n += 1;
+            write.try_flush()?
+        } {}
+        assert!(write.bytes_queued() > 0);
+        write.queue_send(&message(n, READ))?;
+        n += 1;
+        let sent = task::spawn(async move { write.flush().await.map(|()| write) });
+        for i in 0..n {
+            assert!(read.receive::<Bytes>().await? == message(i, READ), "{i}");
+        }
+        assert_eq!(sent.await??.bytes_queued(), 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_big_batch_leaves_no_big_buffer_behind() -> Result<()> {
+        let (mut write, mut read) = channels();
+        for len in [8 * KEEP, 1] {
+            let sent = task::spawn(async move {
+                write.send_one(&message(0, len)).await.map(|()| write)
+            });
+            assert_eq!(read.receive::<Bytes>().await?.len(), len);
+            write = sent.await??;
+            assert_eq!(write.buf.0.capacity(), 0);
+        }
+        assert!(read.buf.data.capacity() <= KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_encode_leaves_the_batch_as_it_was() {
+        #[derive(Debug)]
+        struct Fails;
+
+        impl Pack for Fails {
+            fn encoded_len(&self) -> usize {
+                1
+            }
+
+            fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+                buf.put_u8(0);
+                Err(PackError::InvalidFormat)
+            }
+
+            fn decode(_: &mut impl Buf) -> Result<Self, PackError> {
+                Err(PackError::InvalidFormat)
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let (mut write, _read) = channels();
+        write.queue_send(&1u64).unwrap();
+        let queued = write.buf.0.clone();
+        assert!(write.queue_send(&Fails).is_err());
+        assert_eq!(write.buf.0, queued);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_channel_lets_go_of_a_peer_that_stopped_reading() {
+        assert_eq!(DRAIN_GRACE, Duration::from_secs(60));
+        let (a, mut peer) = io::duplex(1000);
+        let mut con = Channel::new_with_drain_grace::<ClientCtx, DuplexStream>(
+            None,
+            a,
+            Duration::from_millis(300),
+        );
+        con.send_one(&message(0, 100_000)).await.unwrap();
+        drop(con);
+        // Within the drain grace period the socket is still held for draining.
+        time::sleep(Duration::from_millis(120)).await;
+        assert!(peer.write_u8(0).await.is_ok());
+        // Once the drain grace period expires, flush_task drops the socket.
+        time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            peer.write_u8(0).await.is_err(),
+            "after the drain grace period the socket is still open"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_channel_drains_queued_batches_within_grace_period() -> Result<()> {
+        let (a, b) = io::duplex(1000);
+        let mut write = Channel::new::<ClientCtx, DuplexStream>(None, a);
+        let (mut read, _wb) = Channel::new::<ClientCtx, DuplexStream>(None, b).split();
+        let expected = message(7, 100_000);
+        write.send_one(&expected).await?;
+        drop(write);
+        time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(read.receive::<Bytes>().await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_aborted_channel_releases_its_peer_immediately() {
+        let (a, mut peer) = io::duplex(1000);
+        let mut con = Channel::new::<ClientCtx, DuplexStream>(None, a);
+        con.send_one(&message(0, 100_000)).await.unwrap();
+        con.abort();
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            peer.write_u8(0).await.is_err(),
+            "an aborted channel did not release its socket immediately"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flush_progress_timeout_resets_on_progress_and_aborts_on_stall() -> Result<()>
+    {
+        // Slow-but-live peer: total transfer takes well over the 250ms timeout,
+        // but keeps making progress within each 250ms window.
+        let (a, b) = io::duplex(4 * 1024);
+        let mut con = Channel::new::<ClientCtx, DuplexStream>(None, a);
+        let (mut read, _wb) = Channel::new::<ClientCtx, DuplexStream>(None, b).split();
+        let count = 8usize;
+        let size = 32 * 1024;
+        let reader = task::spawn(async move {
+            for i in 0..count {
+                time::sleep(Duration::from_millis(80)).await;
+                let got = read.receive::<Bytes>().await?;
+                assert_eq!(got, message(i, size));
+            }
+            Ok::<_, Error>(())
+        });
+        for i in 0..count {
+            con.queue_send(&message(i, size))?;
+            con.flush_progress_timeout(Duration::from_millis(250)).await?;
+        }
+        reader.await??;
+
+        // Stalled peer: stops reading completely; flush_progress_timeout times
+        // out and immediately aborts the channel.
+        let (a, mut peer) = io::duplex(1000);
+        let mut con = Channel::new::<ClientCtx, DuplexStream>(None, a);
+        let mut timed_out = false;
+        for i in 0..10 {
+            con.queue_send(&message(i, 100_000))?;
+            if con.flush_progress_timeout(Duration::from_millis(150)).await.is_err() {
+                timed_out = true;
+                break;
+            }
+        }
+        assert!(timed_out, "stalled peer should trigger flush_progress_timeout");
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            peer.write_u8(0).await.is_err(),
+            "timed-out flush_progress_timeout did not abort the channel immediately"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_pack_leaves_nothing_behind() {
+        let bad = (1u64, chrono::Duration::MAX);
+        assert!(utils::pack(&bad).is_err());
+        assert_eq!(utils::make_sha3_token([&b"x"[..]]).len(), 64);
+        assert!(utils::pack(&bad).is_err());
+        assert_eq!(&utils::pack(&2u64).unwrap()[..], &2u64.to_be_bytes());
+    }
+
+    /// Stands in for kerberos: seals in place and shares the caller's memory.
+    #[derive(Debug, Default)]
+    struct RevCtx {
+        sent: u64,
+        recvd: u64,
+    }
+
+    impl K5Ctx for RevCtx {
+        type Buffer = BytesMut;
+        type IOVBuffer =
+            bytes::buf::Chain<bytes::buf::Chain<BytesMut, BytesMut>, BytesMut>;
+
+        fn wrap(&mut self, _: bool, _: &[u8]) -> Result<Self::Buffer> {
+            unimplemented!()
+        }
+
+        fn wrap_iov(&mut self, _: bool, mut msg: BytesMut) -> Result<Self::IOVBuffer> {
+            let sum = msg.iter().fold(0u64, |s, b| s.wrapping_mul(31) + *b as u64);
+            msg.iter_mut().for_each(|b| *b ^= 0x5A);
+            let mut hdr = BytesMut::new();
+            hdr.put_u64(self.sent);
+            self.sent += 1;
+            let mut trailer = BytesMut::new();
+            trailer.put_u64(sum);
+            Ok(Buf::chain(Buf::chain(hdr, msg), trailer))
+        }
+
+        fn unwrap(&mut self, mut msg: &[u8]) -> Result<Self::Buffer> {
+            if msg.get_u64() != self.recvd {
+                bail!("out of order")
+            }
+            self.recvd += 1;
+            let mut data = BytesMut::from(&msg[..msg.len() - 8]);
+            data.iter_mut().for_each(|b| *b ^= 0x5A);
+            let sum = data.iter().fold(0u64, |s, b| s.wrapping_mul(31) + *b as u64);
+            if (&msg[msg.len() - 8..]).get_u64() != sum {
+                bail!("altered")
+            }
+            Ok(data)
+        }
+
+        fn unwrap_iov(&mut self, _: usize, _: &mut BytesMut) -> Result<BytesMut> {
+            unimplemented!()
+        }
+
+        fn ttl(&mut self) -> Result<Duration> {
+            unimplemented!()
+        }
+    }
+
+    fn rand<T, R>(range: R) -> T
+    where
+        T: rand::distr::uniform::SampleUniform,
+        R: rand::distr::uniform::SampleRange<T>,
+    {
+        rand::RngExt::random_range(&mut rand::rng(), range)
+    }
+
+    async fn stress_one(id: u64, encrypted: bool, until: time::Instant) -> usize {
+        let (a, b) = io::duplex(rand(100..200_000));
+        let ctx = || encrypted.then(|| K5CtxWrap::new(RevCtx::default()));
+        let (ra, mut write) = Channel::new(ctx(), a).split();
+        let (mut read, _wb) = Channel::new(ctx(), b).split();
+        let (tx, mut expect) = tokio::sync::mpsc::unbounded_channel::<(u64, usize)>();
+        let body = move |n: u64, len: usize| -> Bytes {
+            (0..len).map(|j| (id * 7 + n * 31 + j as u64) as u8).collect()
+        };
+        let writer = task::spawn(async move {
+            let mut n = 0u64;
+            let mut queued = vec![];
+            while time::Instant::now() < until {
+                for _ in 0..rand(0..8) {
+                    let len = match rand(0..100) {
+                        0 => rand(KEEP - 40..KEEP + 40),
+                        1..5 => rand(0..600_000),
+                        5..20 => rand(READ - 40..READ + 40),
+                        20..40 => rand(READ / 4 - 40..READ / 4 + 40),
+                        _ => rand(0..200),
+                    };
+                    write.queue_send(&(n, body(n, len))).unwrap();
+                    queued.push((n, len));
+                    n += 1;
+                }
+                let flushed = match rand(0..10) {
+                    0 => {
+                        write.clear();
+                        queued.clear();
+                        true
+                    }
+                    1..4 => write.try_flush().unwrap(),
+                    4..7 => {
+                        let to = Duration::from_micros(rand(0..300));
+                        write.flush_timeout(to).await.is_ok()
+                    }
+                    _ => {
+                        write.flush().await.unwrap();
+                        true
+                    }
+                };
+                assert_eq!(flushed, write.bytes_queued() == 0);
+                if flushed {
+                    queued.drain(..).for_each(|m| tx.send(m).unwrap());
+                }
+            }
+            write.flush().await.unwrap();
+            queued.drain(..).for_each(|m| tx.send(m).unwrap());
+            drop(ra);
+        });
+        let mut got = 0;
+        let mut batch: Vec<(u64, Bytes)> = vec![];
+        loop {
+            let stop = Duration::from_micros(rand(0..200));
+            let r = if rand(0..2) == 0 {
+                time::timeout(stop, read.receive_batch(&mut batch)).await
+            } else {
+                time::timeout(stop, read.receive_batch_fn(|m| batch.push(m))).await
+            };
+            for (n, data) in batch.drain(..) {
+                let (en, elen) = expect.recv().await.expect("a message nobody sent");
+                assert_eq!((n, data.len()), (en, elen));
+                assert!(data == body(n, elen), "message {n} of {elen} bytes is damaged");
+                got += 1;
+            }
+            if let Ok(Err(_)) = r {
+                break;
+            }
+        }
+        writer.await.unwrap();
+        assert!(expect.recv().await.is_none(), "a message was lost");
+        got
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "takes 30 s"]
+    async fn stress() {
+        let until = time::Instant::now() + Duration::from_secs(30);
+        let n = future::join_all(
+            (0..24).map(|i| task::spawn(stress_one(i, i % 2 == 0, until))),
+        )
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .sum::<usize>();
+        println!("{n} messages arrived whole and in order");
+    }
+
+    /// Twelve batches just under and over the limit of a batch.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn batches_over_the_limit() {
+        let (mut write, mut read) = channels();
+        let big = Bytes::from(vec![7u8; 400 * 1024 * 1024]);
+        let sent = task::spawn(async move {
+            for i in 0..5u64 {
+                write.queue_send(&(i, big.clone())).unwrap();
+            }
+            write.queue_send(&(5u64, Bytes::from_static(b"last"))).unwrap();
+            assert_eq!(write.full.len(), 2);
+            write.flush().await.unwrap();
+            assert_eq!(write.bytes_queued(), 0);
+            assert!(write.queue_send(&Bytes::from(vec![0u8; MAX_BATCH + 1])).is_err());
+            write
+        });
+        for i in 0..6u64 {
+            let (n, b) = read.receive::<(u64, Bytes)>().await.unwrap();
+            assert_eq!(n, i);
+            assert_eq!(b.len(), if i == 5 { 4 } else { 400 * 1024 * 1024 });
+        }
+        sent.await.unwrap();
     }
 }

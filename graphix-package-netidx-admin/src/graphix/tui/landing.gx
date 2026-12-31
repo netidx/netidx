@@ -1,0 +1,248 @@
+use package::discovery::{discover_domains, identity_at, local_domain};
+use super::{admin_text, identity_lines, selected, theme::{self, hint}};
+use tui::{
+  line, span,
+  input_handler::{Event, on_press},
+  layout::{child, layout},
+  list::list,
+  paragraph::paragraph,
+  text::text
+};
+
+type Report = { title: string, lines: Array<string> };
+
+// record a domain under its fingerprint: a new address joins the
+// saved ones, a changed name replaces the saved one
+let upsert = |book: Book, domain: string, addr: string, fp: string| -> Book
+  select array::find(book.domains, |k| k.fingerprint == fp) {
+    null as _ => { domains: array::push(book.domains, { domain, fingerprint: fp, addrs: [addr] }) },
+    _ => {
+      domains: array::map(book.domains, |k| select k.fingerprint == fp {
+        true => {
+          domain,
+          fingerprint: fp,
+          addrs: select array::find(k.addrs, |a| a == addr) {
+            null as _ => array::push(k.addrs, addr),
+            _ => k.addrs
+          }
+        },
+        false => k
+      })
+    }
+  };
+
+let upsert_local = |book: Book, own: [{ domain: string, fingerprint: string, addr: [string, null] }, null]| -> Book
+  select own {
+    null as _ => book,
+    o => select o.addr {
+      null as _ => book,
+      addr => upsert(book, o.domain, addr, o.fingerprint)
+    }
+  };
+
+// the saved admin domains: loaded once (the bookmarks file under `dir`,
+// then this host's own domain from its install record), and after that
+// whatever `edit` last said, which is also what the file gets. Absent
+// until the load is done, so an edit computed from it waits for the load
+let saved_domains = |#notice: &mut [string, null], dir: [string, null], edit: Book| -> Book {
+  let path = sys::join_path(dir$, "admin-domains.json");
+  let mut known: Book = seq {
+    let blank: Book = { domains: [] };
+    let book = select dir {
+      null as _ => blank,
+      _ => select sys::fs::is_file(path) {
+        error as _ => blank,
+        file => seq {
+          try {
+            let loaded: Book = json::read(sys::fs::read_all(file)?)?;
+            loaded
+          } with(e) {
+            *notice <- "could not load the admin domain list: [(e.0).error]";
+            blank
+          }
+        }
+      }
+    };
+    upsert_local(book, local_domain(true))
+  };
+  known <- edit;
+  {
+    catch(e) *notice <- "could not save the admin domain list: [(e.0).error]";
+    seqq let (dir, edit) = (dir$, edit) {
+      sys::fs::create_dir(#all: true, dir)?;
+      sys::fs::write_all(#path: path, json::write_str(#pretty: true, edit)?)?
+    }
+  };
+  known
+};
+
+// the saved domains that answer: each one's addresses are tried in
+// order and the first whose identity matches the saved fingerprint is
+// its row. Checked a quarter second after `known` settles and on every
+// `recheck`; `polling` is true while a check runs
+let reachable = |#polling: &mut bool, known: Book, recheck: Any| {
+  let mut verify: Any = known;
+  verify <- recheck;
+  let mut visible = [];
+  seqq sys::time::after_idle(duration:250.ms, verify) {
+    *polling <- true;
+    visible <- array::filter_map(known.domains, |k| {
+      let verified = array::filter_map(k.addrs, |a| select identity_at(a) {
+        error as _ => null,
+        id if id.fingerprint.code == k.fingerprint => `Keep(a),
+        _ => null
+      });
+      select verified {
+        [] => null,
+        [addr, ..] => `Keep({ known: k, addr })
+      }
+    });
+    *polling <- false
+  };
+  visible
+};
+
+// one discovery pass per `at`: the saved domains with every domain that
+// verified recorded at each of its servers, an edit. `toast` gets what
+// the pass found, or why it failed, and a failed pass is no edit
+let discovered = |#toast: &mut [Report, null], known: Book, at: Any| -> Book {
+  catch(e) *toast <- { title: "Discovery failed", lines: [admin_text((e.0).error)] };
+  seq at {
+    let found = discover_domains(at)?;
+    let verified = array::filter_map(found.domains, |r| select r.identity {
+      null as _ => null,
+      id => `Keep({ domain: r.domain, servers: r.servers, fp: id.fingerprint.code })
+    });
+    *toast <- select array::len(found.diagnosis) {
+      0 => select array::len(verified) {
+        0 => { title: "Discovery", lines: ["No admin domain answered on the local network."] },
+        n => { title: "Discovery", lines: ["Found [n] admin domain(s); they are saved."] }
+      },
+      _ => { title: "Discovery", lines: found.diagnosis }
+    };
+    array::fold(verified, known, |acc, v| array::fold(
+      v.servers,
+      acc,
+      |b, s| upsert(b, v.domain, s, v.fp)
+    ))
+  }
+};
+
+let landing = |
+  #book_dir,
+  #connected,
+  #refresh = never(),
+  #on_connect,
+  #on_manual
+| {
+  // ── the bookmarks ──
+  let mut notice: [string, null] = null;
+  let mut edit = never();
+  let known = saved_domains(#notice: &mut notice, book_dir, edit);
+  // ── verification ──
+  let mut polling = true;
+  let mut recheck = never();
+  let visible = reachable(#polling: &mut polling, known, recheck);
+  // ── a session the tab established is remembered, and re-checked ──
+  seq let session = (*connected)$ {
+    edit <- upsert(known, session.domain, session.server, session.fingerprint)
+  };
+  // ── local install changes, tab entry, and `r` re-read this host's own
+  // domain and re-verify reachability ──
+  let mut sync_local: Any = never();
+  sync_local <- refresh;
+  let synced = seqq let t = sync_local {
+    let next = upsert_local(known, local_domain(t));
+    select next == known {
+      true => `Same(t),
+      false => `Updated(next)
+    }
+  };
+  edit <- select synced {
+    `Updated(b) => b,
+    `Same(_) => never()
+  };
+  recheck <- select synced {
+    `Same(t) => t,
+    `Updated(_) => never()
+  };
+  // ── discovery: what verified is recorded ──
+  let mut toast: [Report, null] = null;
+  let mut discover_at = never();
+  edit <- discovered(#toast: &mut toast, known, discover_at);
+  // ── keys ──
+  let mut sel = 0;
+  let row = selected(visible, sel);
+  let handle = |e: Event| on_press(e, |k| on k {
+    select k.code {
+      `Up | `Char("k") => { sel <- max(0, sel - 1); `Stop },
+      `Down | `Char("j") => { sel <- min(max(0, array::len(visible) - 1), sel + 1); `Stop },
+      kk@ `Char("d") => { discover_at <- kk; `Stop },
+      kk@ `Char("c") => { on_manual(kk); `Stop },
+      kk@ `Char("r") => { sync_local <- kk; `Stop },
+      `Enter => {
+        select toast {
+          null as _ => {
+            let r = row$;
+            on_connect({ server: r.addr, glyph: package::parse_fingerprint(r.known.fingerprint)$ })
+          },
+          _ => toast <- null
+        };
+        `Stop
+      },
+      `Esc => { toast <- null; `Stop },
+      _ => `Continue
+    }
+  });
+  // ── the view ──
+  let empty = select (array::len(known.domains), polling, array::len(visible)) {
+    (0, _, _) => [line(#style: hint,
+      "No saved admin domains yet. Press d to discover admin domains on the local network, or c to connect to one by address.")],
+    (_, true, 0) => [line(#style: hint, "Checking saved admin domains…")],
+    (_, false, 0) => [line(#style: hint,
+      "No saved admin domain is reachable here right now (an admin domain only shows once its identity has been re-verified at a saved address). Press r to re-check.")],
+    _ => []
+  };
+  let items = array::map(visible, |v| line(array::concat(
+    [span("[v.known.domain] ")],
+    [span(#style: hint, "([v.addr])")]
+  )));
+  let side = select row {
+    null as _ => [],
+    r => select package::parse_fingerprint(r.known.fingerprint) {
+      error as _ => [line(#style: hint, "saved fingerprint does not parse")],
+      fp => array::concat([line(#style: hint, "CA glyph")], identity_lines(fp))
+    }
+  };
+  let notice_lines = select notice {
+    null as _ => [],
+    m => [line(#style: theme::error, m)]
+  };
+  let toast_lines = select toast {
+    null as _ => [],
+    t => array::concat([line(#style: theme::heading, t.title)], array::map(t.lines, |l| line(l)))
+  };
+  let legend = " Enter connect · d discover · c connect direct · r refresh ";
+  let view = theme::panel(
+    #title: "Admin Domains",
+    #legend: legend,
+    layout(#direction: &`Horizontal, &[
+      child(#constraint: `Min(30), layout(#direction: &`Vertical, &[
+        child(#constraint: `Length(array::len(empty)), paragraph(#trim: &false, &empty)),
+        child(#constraint: `Min(1), list(
+          #highlight_style: &theme::selected,
+          #highlight_symbol: &theme::marker,
+          #selected: &sel,
+          &items)),
+        child(#constraint: `Length(array::len(toast_lines)), paragraph(#trim: &false, &toast_lines)),
+        child(#constraint: `Length(array::len(notice_lines)), text(&notice_lines))
+      ])),
+      child(#constraint: `Length(28), paragraph(#alignment: &`Center, #trim: &false, &side))
+    ])
+  );
+  {
+    view,
+    handle,
+    status: line(legend)
+  }
+}

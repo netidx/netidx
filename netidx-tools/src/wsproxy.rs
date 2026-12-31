@@ -27,6 +27,7 @@ pub(super) async fn run(
                 .await
                 .context("creating publisher")?;
             let subscriber = Subscriber::new(cfg, auth).context("creating subscriber")?;
+            crate::log_errors::publisher(&publisher);
             Ok((publisher, subscriber))
         }
     };

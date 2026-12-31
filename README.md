@@ -29,7 +29,8 @@ read and write.
 - Capable of handling tens of millions of updates per second between a single publisher and subscriber
 
 **🔐 Secure by Default**
-- Built-in Kerberos v5 and TLS support with mutual authentication
+- Built-in Kerberos v5, TLS, and Local (Unix socket / Windows named pipe) authentication
+- Built-in Certificate Authority, automatic cert renewal, and TPM / Secure Enclave key sealing
 - Centralized authorization policies
 - Encryption for all network traffic
 
@@ -41,9 +42,9 @@ read and write.
 
 **🛠️ Production Ready**
 - Used in financial trading systems for years
-- Automatic reconnection and state recovery
-- Integration with corporate auth systems (AD, Kerberos v5, etc)
-- Tools for debugging and administration
+- Automatic reconnection, live config/cert reload, and state recovery
+- Integration with corporate auth systems (AD, Kerberos v5, etc) or built-in PKI
+- Interactive TUI and scriptable CLI (`netidx admin`) for setup, PKI, and fleet management
 - Add-In for real time data in Excel
 
 ## Quick Example
@@ -52,8 +53,9 @@ Publishing sensor data is just a few lines:
 
 ```rust
 use netidx::{
-    publisher::{Publisher, Value, BindCfg},
-    config::Config, path::Path, resolver::Auth,
+    config::Config,
+    path::Path,
+    publisher::{DesiredAuth, PublisherBuilder},
 };
 use tokio::time::{self, Duration};
 
@@ -68,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
 
     let temp = publisher.publish(
         Path::from("/sensors/lab/temperature"),
-        get_temperature_reading().await
+        get_temperature_reading().await,
     )?;
 
     loop {
@@ -83,29 +85,28 @@ async fn main() -> anyhow::Result<()> {
 Subscribing is equally straightforward:
 
 ```rust
+use futures::{channel::mpsc, prelude::*};
 use netidx::{
-    subscriber::{Subscriber, UpdatesFlags},
-    config::Config, path::Path, resolver::Auth,
+    config::Config,
+    path::Path,
+    subscriber::{DesiredAuth, Subscriber, UpdatesFlags},
 };
-use futures::{prelude::*, channel::mpsc};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cfg = Config::load_default()?;
-    let subscriber = Subscriber::new(cfg, Auth::Anonymous)?;
+    let subscriber = Subscriber::new(cfg, DesiredAuth::Anonymous)?;
 
-    let temp = subscriber.subscribe(
-        Path::from("/sensors/lab/temperature")
-    ).await?;
-
+    let temp = subscriber.subscribe(Path::from("/sensors/lab/temperature"));
+    temp.wait_subscribed().await;
     println!("Current temperature: {:?}", temp.last());
 
     let (tx, mut rx) = mpsc::channel(10);
     temp.updates(UpdatesFlags::empty(), tx);
 
-    while let Some(batch) = rx.next().await {
-        for (_, value) in batch {
-            println!("Temperature updated: {:?}", value);
+    while let Some(mut batch) = rx.next().await {
+        for (_, event) in batch.drain(..) {
+            println!("Temperature updated: {:?}", event);
         }
     }
     Ok(())
@@ -132,15 +133,15 @@ Netidx shines in scenarios where you need:
 - **Efficient** - Direct TCP, connection pooling, batching, zero-copy where possible
 - **Durable subscriptions** - Automatic reconnection with state recovery
 - **Powerful queries** - Glob patterns, structural queries, browsing
-- **Enterprise auth** - Kerberos v5 (including Active Directory) and TLS
-- **Batteries included** - CLI tools, archiving, RPC framework, browser GUI
+- **Enterprise auth** - Kerberos v5 (including Active Directory), TLS with built-in CA, and Local auth
+- **Batteries included** - CLI tools, interactive admin TUI (`netidx admin`), process supervisor (`netidx-activation`), archiving, RPC framework, TUI & GTK browsers
 
 ## Getting Started
 
 1. **Try the examples** (zero configuration required):
    ```bash
    # Clone the repo
-   git clone https://github.com/estokes/netidx.git
+   git clone https://github.com/netidx/netidx.git
    cd netidx
 
    # Run the basic pub/sub example
@@ -155,9 +156,13 @@ Netidx shines in scenarios where you need:
    cargo install netidx-tools
    ```
 
-3. **Start a resolver server** (like DNS for netidx):
+3. **Set up a local workstation or a TLS-secured network:**
    ```bash
-   netidx resolver-server --config /path/to/resolver.json
+   # Single-machine workstation (local resolver + client + OS service)
+   netidx admin workstation install --with-service
+
+   # Or launch the interactive TUI to set up a CA, resolvers, and workstations
+   netidx admin
    ```
 
 4. **Explore with the browser:**
@@ -207,7 +212,7 @@ fault tolerance, load, and site autonomy.
 - You need built-in security and authorization
 
 **Maybe not:**
-- You want complex event processing/filtering (the network is not a database)
+- You want complex event processing/filtering (netidx is not a database)
 - You need exactly-once processing guarantees (we provide reliable streaming with at-most-once or at-least-once depending on durability configuration)
 - You're looking for simple point-to-point RPC (just use gRPC)
 
@@ -236,12 +241,12 @@ them.
 
 Need to record and replay historical data? **netidx-archive** provides high-performance event logging with smart storage management:
 
-- **Network Event logging** - Capture all updates to subscribed paths to disk
+- **Network event logging** - Capture all updates to subscribed paths to disk
 - **Event logging at the source** - Use the netidx-archive crate directly in your publisher for the cleanest possible historical record
 - **On-demand replay** - Replay historical data for any time range
 - **Tail the stream** - Start where you left off after an interruption and continue following the event stream when you catch up
 - **Transparent compression** - Automatic compression reduces storage costs
-- **Optional tiered storage** - Configure an storage hierarchy (e.g., flash for recent data, S3 for deep archive)
+- **Optional tiered storage** - Configure a storage hierarchy (e.g., flash for recent data, S3 for deep archive)
 
 Real-world example: Market data logging with 2TB of local flash for
 frequently accessed periods, automatically going out to S3 when users

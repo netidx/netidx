@@ -1,12 +1,12 @@
 use crate::config::Config;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::{
     env,
     fs::{File, OpenOptions},
     future,
-    io::{stdin, ErrorKind},
+    io::{ErrorKind, stdin},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
     process::Command,
@@ -31,7 +31,7 @@ fn get_env_as<T: FromStr>(name: &str, default: T) -> T {
 }
 
 fn client_cfg_for_addr(addr: SocketAddr) -> Result<Config> {
-    use crate::config::{self, file, DefaultAuthMech};
+    use crate::config::{self, DefaultAuthMech, file};
     let cfg = file::ConfigBuilder::default()
         .addrs(vec![(addr, file::Auth::Anonymous)])
         .default_auth(DefaultAuthMech::Anonymous)
@@ -49,7 +49,7 @@ pub(super) fn maybe_run_local_resolver() -> Result<()> {
     // lazy initialization may not work correctly.
     #[cfg(windows)]
     {
-        use windows::Win32::Networking::WinSock::{WSAStartup, WSADATA};
+        use windows::Win32::Networking::WinSock::{WSADATA, WSAStartup};
         unsafe {
             let mut wsa_data: WSADATA = std::mem::zeroed();
             let result = WSAStartup(0x0202, &mut wsa_data); // Request Winsock 2.2
@@ -82,14 +82,17 @@ pub(super) fn maybe_run_local_resolver() -> Result<()> {
                 self,
                 config::{self, file},
             };
+            listener.set_nonblocking(true)?;
             let listener = TcpListener::from_std(listener)?;
             let addr = listener.local_addr()?;
             let cfg = file::ConfigBuilder::default()
-                .member_servers(vec![file::MemberServerBuilder::default()
-                    .auth(file::Auth::Anonymous)
-                    .addr(addr)
-                    .bind_addr("127.0.0.1".parse()?)
-                    .build()?])
+                .member_servers(vec![
+                    file::MemberServerBuilder::default()
+                        .auth(file::Auth::Anonymous)
+                        .addr(addr)
+                        .bind_addr("127.0.0.1".parse()?)
+                        .build()?,
+                ])
                 .build()?;
             let cfg = config::Config::from_file(cfg)?;
             let _server = resolver_server::Server::new_local_only(cfg, listener).await?;
@@ -103,18 +106,18 @@ fn open_out(tmp: &PathBuf, name: &str) -> Result<File> {
 }
 
 #[cfg(windows)]
-fn start_local_resolver(l: TcpListener) -> Result<()> {
+fn start_local_resolver(l: std::net::TcpListener) -> Result<()> {
     use std::{
         os::{
             raw::c_void,
             windows::{
-                io::{AsRawSocket, FromRawHandle},
+                io::{AsRawSocket, FromRawHandle, IntoRawSocket},
                 process::CommandExt,
             },
         },
         process::Stdio,
     };
-    use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
     use windows::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
     let raw_handle = l.as_raw_socket() as *mut c_void;
     // Make the handle inheritable
@@ -126,9 +129,10 @@ fn start_local_resolver(l: TcpListener) -> Result<()> {
     let td = TempDir::new("netidx_resolver")?.into_path();
     let stdout = Stdio::from(open_out(&td, "stdout")?);
     let stderr = Stdio::from(open_out(&td, "stderr")?);
+    let stdin = unsafe { Stdio::from_raw_handle(l.into_raw_socket() as *mut c_void) };
     Command::new(exe)
         .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
-        .stdin(unsafe { Stdio::from_raw_handle(raw_handle) })
+        .stdin(stdin)
         .env(VAR_WE_ARE_RESOLVER, "true")
         .env(VAR_RESOLVER_TMPDIR, &td)
         .stdout(stdout)
@@ -138,13 +142,12 @@ fn start_local_resolver(l: TcpListener) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn start_local_resolver(l: TcpListener) -> Result<PathBuf> {
+fn start_local_resolver(l: std::net::TcpListener) -> Result<PathBuf> {
     use daemonize::{Daemonize, Outcome, Stdio};
     use std::os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{FromRawFd, IntoRawFd},
         unix::process::CommandExt,
     };
-    let raw_fd = l.as_raw_fd();
     let current_exe = env::current_exe()?;
     let td = TempDir::new("netidx_resolver")?.into_path();
     let stdout = Stdio::from(open_out(&td, "stdout")?);
@@ -160,6 +163,7 @@ fn start_local_resolver(l: TcpListener) -> Result<PathBuf> {
             Ok(td)
         }
         Outcome::Child(_) => {
+            let raw_fd = l.into_raw_fd();
             let err = Command::new(current_exe)
                 .env(VAR_WE_ARE_RESOLVER, "true")
                 .env(VAR_RESOLVER_TMPDIR, &td)
@@ -171,10 +175,10 @@ fn start_local_resolver(l: TcpListener) -> Result<PathBuf> {
     }
 }
 
-pub(super) async fn find_or_start_resolver() -> Result<Config> {
+pub(super) fn find_or_start_resolver() -> Result<Config> {
     let port = get_env_as::<u16>(VAR_RESOLVER_PORT, DEFAULT_PORT);
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-    match TcpListener::bind(addr).await {
+    match std::net::TcpListener::bind(addr) {
         Ok(l) => {
             start_local_resolver(l)?;
             client_cfg_for_addr(addr)
@@ -183,5 +187,20 @@ pub(super) async fn find_or_start_resolver() -> Result<Config> {
             ErrorKind::AddrInUse => client_cfg_for_addr(addr),
             _ => bail!(e),
         },
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[tokio::test]
+    async fn std_listener_converts_to_tokio_after_set_nonblocking() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(listener)?;
+        assert_eq!(listener.local_addr()?, addr);
+        Ok(())
     }
 }

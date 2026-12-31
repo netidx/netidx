@@ -1,0 +1,7 @@
+let local = |#cfg_path = null, trigger| 'netidx_admin_local;
+let parse_fingerprint = 'netidx_admin_parse_fingerprint;
+let identicon = 'netidx_admin_identicon;
+let info = 'netidx_admin_info;
+let logout = 'netidx_admin_logout;
+let connect = |#admin = null, #password = null, #ca_dir = null, #glyph = null, server| 'netidx_admin_connect;
+let change_password_at = |#admin = null, #password = null, #ca_dir = null, #glyph = null, #new_password = null, server| 'netidx_admin_change_password_at

@@ -1,3 +1,147 @@
+# 1.0.0
+
+Netidx 1.0 adds a complete administration, PKI, and process-supervision stack
+(six new crates), rewrites the resolver client for dynamic cluster topology
+changes, hardens the resolver server and publisher against security and
+availability bugs, and brings live zero-downtime reloads, error observability,
+and significant memory and CPU improvements across the workspace.
+
+## Administration, PKI, and Operations
+
+- **Admin control plane & PKI (`netidx-admin`, `netidx-admin-proto`,
+  `graphix-package-netidx-admin`):** Built-in Certificate Authority (standalone
+  or intermediate under an external PKI) with fingerprint-verified enrollment,
+  short-lived certificates, unattended automatic renewal (`admin-agent` /
+  `renewd`), CRL distribution, scoped role-based administrators, sealed cached
+  sessions (`login`/`logout`), subtree delegation, mDNS discovery, and live CA
+  backup and disaster recovery (with monotonic `ca_epoch` reconciliation when
+  restoring an older backup onto a live cluster).
+  - Desired-state convergence for cluster permissions, resolver configs, and
+    id-maps with `netidx admin drift` detection.
+  - Both a scriptable strict CLI (`netidx admin ...`) and an interactive Graphix
+    TUI (bare `netidx admin`), sharing one decision engine.
+- **Process supervisor (`netidx-activation`):** Cross-platform supervisor
+  (`systemd` on Linux, `launchd` on macOS, Task Scheduler + Job Objects on
+  Windows) for `OnStart` and `OnAccess` netidx services, with lazy client-config
+  loading and remote service control over the admin plane.
+- **ID-mapper daemon (`netidx-id-map`):** Unix-socket group and identity mapper
+  for TLS deployments, with live config reload and immediate propagation of
+  group changes.
+- **Hardware-bound secret sealing (`netidx-tpm`):** Seals TLS private-key
+  passwords, CA autorenew keytabs, and cached admin sessions to TPM 2.0 (Linux
+  `/dev/tpmrm0`, Windows TBS) or macOS Secure Enclave, with zeroization of key
+  and password buffers in memory.
+
+## Core Runtime, Topology, and Performance
+
+- **Dynamic cluster & resolver-client rewrite (`netidx`):** Rebuilt
+  `ResolverWrite` around a unified state machine (`WriteMgr`) — verified with an
+  in-memory simulator and Stateright model checker — handling live cluster
+  splits, merges, delegation add/remove, member moves, rolling restarts, and
+  referral walks without dropping or stranding publishes. Durable subscriptions
+  now resolve per cluster as responses arrive, so healthy clusters connect
+  immediately instead of stalling behind an unreachable child.
+- **Live reload & read gating:** Resolvers, publishers, subscribers
+  (`follow_config`), and id-maps follow config, permissions, TLS
+  certificate/key, and CRL changes live without restarting. Unified resolver
+  read gating (`ReadGate` / `delay_reads`) lets starting or joining replicas
+  populate before serving reads.
+- **Error observability:** `Publisher::errors`, `Publisher::publish_errors`,
+  `Subscriber::errors`, and `Dval::last_error` report per-path and
+  per-subscription error sets distinguishing TLS/Kerberos auth failures,
+  resolver refusals (`WriteRefusal`), and unreachable peers. CLI tools report
+  publish and subscribe failures on stderr by default.
+- **Memory, timers, and throughput:** Connection buffers start small, grow on
+  demand, and share a bounded reuse pool (cutting idle multi-connection memory
+  ~6× while speeding up most loopback traffic). Periodic heartbeats, timeouts,
+  and watchers align on a single wall-clock grid (`timer-grid`), coalescing
+  wakeups across connections. Added TLS session caching, per-thread array free
+  lists in `netidx-value`, and zero-alloc `FromValue` struct derives.
+- **Windows & authentication:** Added Windows `Local` authentication
+  (SID/impersonation), Windows workstation enrollment/supervision/renewal,
+  Kerberos auth hardening with a KDC test harness, and closest-suffix TLS
+  identity selection.
+
+## Security and Reliability Hardening
+
+- **Permissions, globs, and live revocation:** Closed deny bypasses in
+  `list_matching`, `table`, `$[group]` tie-breaking, primary-group matching,
+  single-letter/escaped paths, and non-English locales (`LC_ALL=C`). Group
+  removals and publish-permission revocations apply within seconds to active
+  connections and already-published paths, and previously refused paths retry
+  automatically once allowed. User-info tokens are signed per field with a
+  5-minute lifetime (`TOKEN_MAX_AGE`). `$[user]` and `$[group]` work anywhere in
+  permission paths (including multiple times and with surrounding text), and
+  strict `id` output parsing rejects ambiguous or injected group names.
+- **DoS and stability fixes:** Bounded resolver TLS handshakes, non-ASCII auth
+  paths, per-user async id-map lookups, heartbeat floods, slow-reply progress
+  timeouts, connection slot leaks, and 60s channel close drains. Slow
+  subscribers no longer stall a publisher's `commit` or value drops (added
+  `UpdateBatch::commit_without_pushback`), extended-auth callbacks run unlocked
+  without deadlocking the publisher, `Publisher::downgrade` / `PublisherWeak`
+  and clean shutdown semantics eliminate reference cycles and hangs, and
+  root-level `list("/")`/`table("/")`, default-publisher lookup, and expired
+  referral bugs are fixed.
+
+## Values, Protocols, and Tools
+
+- **`netidx-value` & `netidx-derive`:** Replaced the `combine`-based value
+  parser with a hand-written parser (`netidx_value::parser`), added full
+  `\u{hex}` Unicode escape round-tripping (escaping bidi, zero-width, and
+  separator controls) via `StringSyntax`, exact cross-type numeric ordering
+  (`Num`), trait-object downcasting on `Abstract` (`AbstractWrapper::register_trait`,
+  `Abstract::as_dyn`), cycle-collector tracing (`Value::edges`, `trace::Edge`),
+  stack-safe recursion via `stacker`, and pluggable `Shape` support for derives.
+- **`netidx-core` & `netidx-protocols`:** Added `Path::ancestors`,
+  `find_ancestor`, and `find_ancestor_mut`; fixed trailing/repeated escaped `/`
+  handling via `escaping` 0.2.4; guaranteed write-before-unsubscribe delivery
+  and clean channel drain; `rpc::Proc` now owns its published paths for
+  immediate republish on drop and reads argument names per call.
+- **`netidx-wsproxy`, `netidx-container`, `netidx-archive`, `netidx-ffi`,
+  `netidx-tools`:** Slow-client handling and per-websocket publisher/subscriber
+  isolation in `wsproxy`; path-boundary and nested-glob fixes in `container` and
+  `archive`; deep-error stack-overflow fix in `netidx-ffi`; migrated CLI parsing
+  from `structopt` to `clap` and updated the TUI browser and admin TUI to
+  Graphix 0.9.
+
+## Breaking Changes and Upgrade Notes
+
+- **Check permissions and globs before upgrading:**
+  - Deny entries that previously had no effect (single-letter or escaped paths,
+    `list_matching`, `table`, primary groups, `$[user]`/`$[group]` precedence)
+    now enforce.
+  - `$[user]` and `$[group]` now match anywhere in a permission path, `\` and
+    `/` in names are escaped (e.g. `/users/AD\\eric`), and a single `\` before
+    a variable is rejected (use `\\`).
+  - `*`, `?`, and `[!..]` in globs no longer cross `/` (use `**`).
+  - Custom id-map scripts must match standard `id` output; ambiguous output is
+    refused.
+  - During a mixed pre-1.0 / 1.0 resolver and publisher rollout,
+    `Publisher::user` returns `None` until both sides are upgraded (path
+    permission tokens are unaffected).
+- **`netidx` API:**
+  - `ResolverRead::resolve` returns a per-path `Result` carrying
+    `ResolverErrors`, and `ResolverRead` publisher tables (`PublisherTable`) are
+    now keyed by `PublisherKey { resolver, id }`.
+  - `PermissionDenied` and `NoSuchValue` marker errors are replaced by
+    `SubscribeErrors`.
+  - Each subscribed alias of a published value has an independent subscription:
+    one update channel registered on two aliases of the same value now receives
+    each update once per alias.
+  - `DesiredAuth::Tls { identity }` now takes the identity name as written in
+    the config (exact match, not reversed).
+  - `Config::load_default_or_local_only` now returns an error if a default
+    config file exists and is broken instead of falling back to local-only.
+  - `tls::load_key_password` returns `Zeroizing<String>` and no longer touches
+    the in-process password cache; `check_addr` moved from `netidx_core::utils`
+    to `netidx_netproto::resolver` returning `WriteRefusal`.
+  - `Server::reload`'s `NotApplied` gained `parent_changed: bool`.
+- **`netidx-value` API:**
+  - `netidx_value::parser` removed `combine` and exports plain `&str` functions
+    returning `Result<(T, usize), Failure>`.
+  - `escaped_string`, `escapes`, and `Expected::Escape` take `&StringSyntax`;
+    `VAL_STRINGS.escape()` replaces `VAL_ESC`.
+
 # 0.31.10
 
 - replace fxhash and siphash with a mix of nohash and ahash, yielding a 12%

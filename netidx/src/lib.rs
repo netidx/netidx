@@ -144,14 +144,28 @@ pub use poolshark as pool;
 
 mod batch_channel;
 mod channel;
+/// Low-level length-prefixed framing for unencrypted connection
+/// preambles (before the encrypted `Channel` is established). Used by
+/// the resolver client/server handshake and by `netidx-admin`'s
+/// resolver-name probe.
+pub use channel::{read_raw, write_raw};
 pub mod config;
+mod config_file;
 mod os;
+
+/// Small Windows integration helpers shared by netidx's own processes.
+#[cfg(windows)]
+pub mod windows {
+    pub use crate::os::windows::current_user_sid_string;
+}
 pub mod publisher;
 pub mod resolver_client;
 pub mod resolver_server;
 pub mod subscriber;
 #[cfg(test)]
 mod test;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod tls;
 
 use anyhow::Result;
@@ -200,18 +214,20 @@ impl InternalOnly {
         let resolver = {
             use resolver_server::config::{self, file};
             let cfg = file::ConfigBuilder::default()
-                .member_servers(vec![file::MemberServerBuilder::default()
-                    .auth(file::Auth::Anonymous)
-                    .addr("127.0.0.1:0".parse()?)
-                    .bind_addr("127.0.0.1".parse()?)
-                    .build()?])
+                .member_servers(vec![
+                    file::MemberServerBuilder::default()
+                        .auth(file::Auth::Anonymous)
+                        .addr("127.0.0.1:0".parse()?)
+                        .bind_addr("127.0.0.1".parse()?)
+                        .build()?,
+                ])
                 .build()?;
             let cfg = config::Config::from_file(cfg)?;
             resolver_server::Server::new(cfg.clone(), false, 0).await?
         };
         let addr = *resolver.local_addr();
         let cfg = {
-            use config::{self, file, DefaultAuthMech};
+            use config::{self, DefaultAuthMech, file};
             let cfg = file::ConfigBuilder::default()
                 .addrs(vec![(addr, file::Auth::Anonymous)])
                 .default_auth(DefaultAuthMech::Anonymous)

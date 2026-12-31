@@ -1,6 +1,6 @@
 use crate::{
     config::{RecordConfig, RotateDirective},
-    logfile::{BatchItem, Id, BATCH_POOL},
+    logfile::{BATCH_POOL, BatchItem, Id},
     logfile_collection::ArchiveCollectionWriter,
     recorder::{BCastMsg, ShardId, Shards},
 };
@@ -17,14 +17,14 @@ use futures::{
 use log::{error, info, warn};
 use netidx::{
     path::Path,
-    protocol::glob::{Glob, GlobSet},
+    protocol::glob::GlobSet,
     resolver_client::{ChangeTracker, ResolverRead},
     subscriber::{Dval, Event, SubId, Subscriber, UpdatesFlags},
     utils::{self, Batched},
 };
 use nohash::IntMap;
 use poolshark::global::GPooled;
-use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
     task,
     time::{self, Instant},
@@ -34,23 +34,14 @@ use tokio::{
 struct CTS(BTreeMap<Path, ChangeTracker>);
 
 impl CTS {
-    fn new(globs: &Vec<Glob>) -> CTS {
+    fn new(globs: &GlobSet) -> CTS {
         let mut btm = BTreeMap::new();
-        for glob in globs {
+        for glob in globs.iter() {
             let base = glob.base();
-            match btm
-                .range::<str, (Bound<&str>, Bound<&str>)>((
-                    Bound::Unbounded,
-                    Bound::Excluded(base),
-                ))
-                .next_back()
-            {
-                Some((p, _)) if Path::is_parent(p, base) => (),
-                None | Some(_) => {
-                    let base = Path::from(ArcStr::from(base));
-                    let ct = ChangeTracker::new(base.clone());
-                    btm.insert(base, ct);
-                }
+            if Path::find_ancestor(&btm, base).is_none() {
+                let base = Path::from(ArcStr::from(base));
+                let ct = ChangeTracker::new(base.clone());
+                btm.insert(base, ct);
             }
         }
         CTS(btm)
@@ -85,7 +76,7 @@ async fn list_task(
     resolver: ResolverRead,
     spec: GlobSet,
 ) -> Result<()> {
-    use rand::{rng, RngExt};
+    use rand::{RngExt, rng};
     let mut cts = CTS::new(&spec);
     let max_jitter = interval.as_secs_f64() * 0.1;
     while let Some(reply) = rx.next().await {
@@ -345,4 +336,32 @@ pub(super) async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use netidx::protocol::glob::Glob;
+
+    fn cts_keys(patterns: &[&str]) -> Vec<String> {
+        let globs: Vec<Glob> =
+            patterns.iter().map(|s| Glob::new(ArcStr::from(*s)).unwrap()).collect();
+        let set = GlobSet::new(false, globs).unwrap();
+        CTS::new(&set).0.into_keys().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn cts_dedups_bases_across_intervening_siblings() {
+        assert_eq!(
+            cts_keys(&["/db/**", "/db-old/**", "/db/sub/**"]),
+            vec!["/db", "/db-old"],
+        );
+        assert_eq!(
+            cts_keys(&["/db/**", "/db.bak/**", "/db old/**", "/db/a/b/**"]),
+            vec!["/db", "/db old", "/db.bak"],
+        );
+        assert_eq!(cts_keys(&["/foo/**", "/foobar/**"]), vec!["/foo", "/foobar"]);
+        assert_eq!(cts_keys(&["/db/a*", "/db/b*"]), vec!["/db"]);
+        assert_eq!(cts_keys(&["/**", "/a/**", "/a-b/**"]), vec!["/"]);
+    }
 }

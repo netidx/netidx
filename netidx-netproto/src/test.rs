@@ -62,7 +62,7 @@ mod resolver {
             FromRead, FromWrite, GetChangeNr, HashMethod, ListMatching, Publisher,
             PublisherId, PublisherPriority, PublisherRef, ReadyForOwnershipCheck,
             Referral, Resolved, Secret, ServerHelloWrite, Table, TargetAuth, ToRead,
-            ToWrite,
+            ToWrite, WriteRefusal,
         },
     };
     use netidx_core::pack::PackError;
@@ -146,15 +146,140 @@ mod resolver {
         ]
     }
 
+    /// `ServerHelloWrite` as 0.32 encodes it, so that appending `refused` can
+    /// be shown not to break either direction. Do not "fix" this to match the
+    /// current type: it is a fixture of what is already on the wire.
+    #[derive(Clone, Debug, PartialEq, Eq, netidx_derive::Pack)]
+    struct ServerHelloWriteBefore {
+        ttl: u64,
+        ttl_expired: bool,
+        auth: AuthWrite,
+        resolver_id: SocketAddr,
+    }
+
+    #[test]
+    fn a_refusal_breaks_neither_direction() {
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let before = ServerHelloWriteBefore {
+            ttl: 120,
+            ttl_expired: false,
+            auth: AuthWrite::Anonymous,
+            resolver_id: addr,
+        };
+        // a 0.33 publisher reading a 0.32 resolver
+        let mut buf = pack(&before).unwrap();
+        let after = <ServerHelloWrite as Pack>::decode(&mut buf).unwrap();
+        assert_eq!(after.refused, None);
+        assert_eq!(after.mount, None);
+        assert_eq!(after.ttl, before.ttl);
+        assert_eq!(after.resolver_id, before.resolver_id);
+        // a 0.32 publisher reading a 0.33 resolver that is refusing it: it
+        // skips the fields it doesn't know and then sees the connection close,
+        // which is what it sees today
+        let refusing = ServerHelloWrite {
+            ttl: 120,
+            ttl_expired: false,
+            auth: AuthWrite::Anonymous,
+            resolver_id: addr,
+            refused: Some(WriteRefusal::LoopbackAddr),
+            mount: Some(Path::from("/a/b")),
+        };
+        let mut buf = pack(&refusing).unwrap();
+        assert_eq!(<ServerHelloWriteBefore as Pack>::decode(&mut buf).unwrap(), before);
+        let mut buf = pack(&refusing).unwrap();
+        let decoded = <ServerHelloWrite as Pack>::decode(&mut buf).unwrap();
+        assert_eq!(decoded, refusing);
+    }
+
+    /// A resolver from the future, refusing for a reason that does not exist
+    /// yet. Add reasons to the end of this and leave the current type alone.
+    #[derive(Clone, Debug, PartialEq, Eq, netidx_derive::Pack)]
+    enum WriteRefusalAfter {
+        Unknown,
+        LinkLocalAddr,
+        BroadcastAddr,
+        PrivateAddr,
+        UnspecifiedAddr,
+        MulticastAddr,
+        LoopbackAddr,
+        Unauthorized,
+        SomeoneElsesProblem,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, netidx_derive::Pack)]
+    struct ServerHelloWriteAfter {
+        ttl: u64,
+        ttl_expired: bool,
+        auth: AuthWrite,
+        resolver_id: SocketAddr,
+        #[pack(default)]
+        refused: Option<WriteRefusalAfter>,
+    }
+
+    /// An unrecognised reason must decode as `Unknown` rather than failing
+    /// the whole hello.
+    #[test]
+    fn a_reason_from_the_future_is_still_a_refusal() {
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let future = ServerHelloWriteAfter {
+            ttl: 120,
+            ttl_expired: false,
+            auth: AuthWrite::Anonymous,
+            resolver_id: addr,
+            refused: Some(WriteRefusalAfter::SomeoneElsesProblem),
+        };
+        let mut buf = pack(&future).unwrap();
+        let now = <ServerHelloWrite as Pack>::decode(&mut buf).unwrap();
+        assert_eq!(now.refused, Some(WriteRefusal::Unknown));
+        assert_eq!(now.resolver_id, addr);
+    }
+
+    /// Tags are positional, so the order of the variants is the wire format.
+    /// Adding a reason anywhere but the end renumbers everything below it.
+    #[test]
+    fn the_reasons_keep_their_tags() {
+        use WriteRefusal as W;
+        use WriteRefusalAfter as A;
+        for (now, after) in [
+            (W::Unknown, A::Unknown),
+            (W::LinkLocalAddr, A::LinkLocalAddr),
+            (W::BroadcastAddr, A::BroadcastAddr),
+            (W::PrivateAddr, A::PrivateAddr),
+            (W::UnspecifiedAddr, A::UnspecifiedAddr),
+            (W::MulticastAddr, A::MulticastAddr),
+            (W::LoopbackAddr, A::LoopbackAddr),
+            (W::Unauthorized, A::Unauthorized),
+        ] {
+            let mut buf = pack(&now).unwrap();
+            assert_eq!(<WriteRefusalAfter as Pack>::decode(&mut buf).unwrap(), after);
+        }
+    }
+
+    fn write_refusal() -> impl Strategy<Value = WriteRefusal> {
+        prop_oneof![
+            Just(WriteRefusal::LinkLocalAddr),
+            Just(WriteRefusal::BroadcastAddr),
+            Just(WriteRefusal::PrivateAddr),
+            Just(WriteRefusal::UnspecifiedAddr),
+            Just(WriteRefusal::MulticastAddr),
+            Just(WriteRefusal::LoopbackAddr),
+            Just(WriteRefusal::Unauthorized),
+            Just(WriteRefusal::Unknown),
+        ]
+    }
+
     fn server_hello_write() -> impl Strategy<Value = ServerHelloWrite> {
-        (any::<u64>(), any::<bool>(), any::<SocketAddr>(), auth_write()).prop_map(
-            |(ttl, ttl_expired, resolver_id, auth)| ServerHelloWrite {
-                ttl,
-                ttl_expired,
-                auth,
-                resolver_id,
-            },
+        (
+            any::<u64>(),
+            any::<bool>(),
+            any::<SocketAddr>(),
+            auth_write(),
+            option(write_refusal()),
+            option(path()),
         )
+            .prop_map(|(ttl, ttl_expired, resolver_id, auth, refused, mount)| {
+                ServerHelloWrite { ttl, ttl_expired, auth, resolver_id, refused, mount }
+            })
     }
 
     fn glob() -> impl Strategy<Value = Glob> {
@@ -344,7 +469,46 @@ mod resolver {
         ]
     }
 
+    fn hash_of(r: &Referral) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(r, &mut h);
+        std::hash::Hasher::finish(&h)
+    }
+
+    fn referral_with(addrs: &[&str]) -> Referral {
+        Referral {
+            path: Path::from("/"),
+            ttl: None,
+            addrs: GPooled::orphan(
+                addrs
+                    .iter()
+                    .map(|a| (a.parse::<SocketAddr>().unwrap(), Auth::Anonymous))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// `Referral` keys the resolver client's connection cache, so `Hash` and
+    /// `Eq` must agree. Adding a member to a cluster produces exactly the pair
+    /// that used to break it: the old addrs are a prefix of the new ones.
+    #[test]
+    fn referral_eq_is_not_prefix_eq() {
+        let one = referral_with(&["192.0.2.1:4564"]);
+        let two = referral_with(&["192.0.2.1:4564", "192.0.2.2:4564"]);
+        assert_ne!(one, two);
+        assert_ne!(two, one);
+        assert_eq!(one, referral_with(&["192.0.2.1:4564"]));
+    }
+
     proptest! {
+        /// Anything `Eq` says is equal must hash equal.
+        #[test]
+        fn test_referral_hash_agrees_with_eq(a in referral(), b in referral()) {
+            if a == b {
+                prop_assert_eq!(hash_of(&a), hash_of(&b));
+            }
+        }
+
         #[test]
         fn test_fuzz0(b in bytes()) {
             fuzz(b)
@@ -572,7 +736,7 @@ mod publisher {
             prop_oneof![
                 collection::vec(inner.clone(), 0..100)
                     .prop_map(|e| Value::Array(ValArray::from(e))),
-                inner.clone().prop_map(|v| Value::Error(Arc::new(v))),
+                inner.clone().prop_map(|v| Value::Error(v.into())),
                 collection::vec((inner.clone(), inner.clone()), 0..100).prop_map(|v| {
                     Value::Map(immutable_chunkmap::map::Map::from_iter(dbg!(v)))
                 })

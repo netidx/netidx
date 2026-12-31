@@ -1,9 +1,8 @@
-use crate::publisher;
+use crate::{gx, publisher};
 use anyhow::{Context, Result};
 use arcstr::literal;
-use graphix_compiler::expr::Source;
-use graphix_rt::NoExt;
-use graphix_shell::{Mode, ShellBuilder};
+use graphix_package_core::NetConfig;
+use graphix_shell::ShellBuilder;
 use netidx::{
     config::Config,
     publisher::{DesiredAuth, PublisherBuilder},
@@ -16,12 +15,6 @@ pub async fn run(
     auth: DesiredAuth,
     params: publisher::Params,
 ) -> Result<()> {
-    let (mt, rx) = graphix_package::MainThreadHandle::new();
-    std::thread::spawn(move || {
-        while let Ok(_) = rx.recv() {
-            panic!("The main thread is not available")
-        }
-    });
     let publisher = PublisherBuilder::new(cfg.clone())
         .desired_auth(auth.clone())
         .bind_cfg(params.bind)
@@ -29,12 +22,10 @@ pub async fn run(
         .await
         .context("creating publisher")?;
     let subscriber = Subscriber::new(cfg, auth).context("create subscriber")?;
-    ShellBuilder::<NoExt>::default()
-        .mode(Mode::Script(Source::Internal(literal!(include_str!("browser.gx")))))
-        .publisher(publisher)
-        .subscriber(subscriber)
-        .no_init(true)
-        .build()?
-        .run(mt)
-        .await
+    crate::log_errors::publisher(&publisher);
+    let net_config = NetConfig::Ready { publisher, subscriber };
+    let shell = ShellBuilder::default().setup_context(Box::new(move |ctx| {
+        ctx.libstate.set(net_config.clone());
+    }));
+    gx::run_tui(shell, literal!(include_str!("browser.gx"))).await
 }

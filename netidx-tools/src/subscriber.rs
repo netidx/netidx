@@ -1,13 +1,7 @@
-use anyhow::{anyhow, Context, Error, Result};
+use anyhow::{Context, Error, Result, anyhow};
 use arcstr::ArcStr;
 use bytes::BytesMut;
-use combine::{
-    parser::char::spaces,
-    sep_by,
-    stream::{position, Range},
-    token, EasyParser, ParseError, Parser, RangeStream,
-};
-use escaping::Escape;
+use clap::Args;
 use futures::{
     channel::mpsc::{self, Receiver, Sender},
     prelude::*,
@@ -17,9 +11,11 @@ use futures::{
 use netidx::{
     config::Config,
     path::Path,
-    protocol::value_parser::{escaped_string, value, VAL_ESC, VAL_MUST_ESC},
+    protocol::value_parser::{self, Expected, Failure, Item, StringSyntax},
     resolver_client::DesiredAuth,
-    subscriber::{Dval, Event, SubId, Subscriber, Typ, UpdatesFlags, Value},
+    subscriber::{
+        Dval, Event, SubId, SubscribeErrors, Subscriber, Typ, UpdatesFlags, Value,
+    },
     utils::{BatchItem, Batched},
 };
 use netidx_protocols::rpc::client::Proc;
@@ -32,58 +28,71 @@ use std::{
     sync::LazyLock,
     time::{Duration, Instant},
 };
-use structopt::StructOpt;
 use tokio::{
-    io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{self, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     time,
 };
 
-#[derive(StructOpt, Debug)]
+#[derive(Args, Debug)]
 pub(super) struct Params {
-    #[structopt(
-        short = "o",
-        long = "oneshot",
-        help = "unsubscribe after printing one value for each subscription"
-    )]
+    /// unsubscribe after printing one value for each subscription
+    #[arg(short, long)]
     oneshot: bool,
-    #[structopt(short = "n", long = "no-stdin", help = "don't read commands from stdin")]
+    /// don't read commands from stdin
+    #[arg(short, long)]
     no_stdin: bool,
-    #[structopt(short = "r", long = "raw", help = "don't print the path or the type")]
+    /// don't print the path or the type
+    #[arg(short, long)]
     raw: bool,
-    #[structopt(
-        short = "t",
-        long = "subscribe-timeout",
-        help = "cancel subscription unless it succeeds within timeout"
-    )]
+    /// cancel subscription unless it succeeds within timeout
+    #[arg(short = 't', long)]
     subscribe_timeout: Option<u64>,
-    #[structopt(name = "paths")]
     paths: Vec<String>,
 }
 
-static RPC_ARG_ESC: LazyLock<Escape> =
-    LazyLock::new(|| Escape::new('\\', &['\\', '='], &[], None).unwrap());
+const RPC_ARG_MUST_ESC: [char; 2] = ['\\', '='];
+static RPC_ARG_STRINGS: LazyLock<StringSyntax> =
+    LazyLock::new(|| StringSyntax::new('\\', &RPC_ARG_MUST_ESC, &[], None).unwrap());
 
-fn rpc_arg<I>() -> impl Parser<I, Output = (String, Value)>
+async fn write_buffer<W>(writer: &mut W, buffer: &mut BytesMut) -> Result<()>
 where
-    I: RangeStream<Token = char>,
-    I::Error: ParseError<I::Token, I::Range, I::Position>,
-    I::Range: Range,
+    W: AsyncWrite + Unpin,
 {
-    (
-        spaces().with(escaped_string(&['\\', '='], &RPC_ARG_ESC)),
-        spaces().with(token('=')),
-        spaces().with(value(&VAL_MUST_ESC, &VAL_ESC)),
-    )
-        .map(|(arg_name, _, arg_val)| (arg_name, arg_val))
+    if !buffer.is_empty() {
+        let to_write = buffer.split().freeze();
+        writer.write_all(&to_write).await?;
+        writer.flush().await?;
+    }
+    Ok(())
 }
 
-fn rpc_args<I>() -> impl Parser<I, Output = Vec<(String, Value)>>
-where
-    I: RangeStream<Token = char>,
-    I::Error: ParseError<I::Token, I::Range, I::Position>,
-    I::Range: Range,
-{
-    sep_by(rpc_arg(), spaces().with(token(',')))
+/// `name=value, ...`, all of `s`, whitespace around it and around each
+/// comma, none for whitespace alone: a name runs to its `=`, `\=` and
+/// `\\` writing `=` and `\` in it, and a value is a value literal.
+fn rpc_args(s: &str) -> std::result::Result<Vec<(String, Value)>, Failure> {
+    let ws = |at: usize| at + value_parser::whitespace(&s[at..]);
+    let expect = |at: usize, c: char, items: &'static [Item]| match s[at..].starts_with(c)
+    {
+        true => Ok(at + 1),
+        false => Err(Failure { offset: at, expected: Expected::OneOf(items) }),
+    };
+    let mut args = vec![];
+    let mut at = ws(0);
+    if at == s.len() {
+        return Ok(args);
+    }
+    loop {
+        let (name, n) = value_parser::escaped_string(&s[at..], &RPC_ARG_STRINGS)
+            .map_err(|f| f.after(at))?;
+        at = expect(at + n, '=', &[Item::Char('=')])?;
+        let (v, n) = value_parser::value(&s[at..]).map_err(|f| f.after(at))?;
+        args.push((name.into_owned(), v));
+        at = ws(at + n);
+        if at == s.len() {
+            return Ok(args);
+        }
+        at = ws(expect(at, ',', &[Item::Char(','), Item::Text("end of input")])?);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -117,10 +126,7 @@ impl FromStr for In {
             let path = Path::from(ArcStr::from(path));
             let args = match parts.next() {
                 None => vec![],
-                Some(s) => rpc_args()
-                    .easy_parse(position::Stream::new(s))
-                    .map(|(r, _)| r)
-                    .map_err(|e| anyhow!(format!("{}", e)))?,
+                Some(s) => rpc_args(s).map_err(|f| anyhow!("{}", f.in_text(s)))?,
             };
             Ok(In::Call(path, args))
         } else {
@@ -188,6 +194,7 @@ impl<'a> Out<'a> {
 
 struct Ctx {
     sender_updates: Sender<GPooled<Vec<(SubId, Event)>>>,
+    errors: Receiver<GPooled<Vec<(SubId, SubscribeErrors)>>>,
     paths: HashMap<SubId, Path>,
     subscriptions: HashMap<Path, Dval>,
     rpcs: HashMap<Path, Proc>,
@@ -205,11 +212,18 @@ struct Ctx {
     subscribe_timeout: Option<Duration>,
 }
 
+fn completes_oneshot(event: &Event) -> bool {
+    matches!(event, Event::Update(_))
+}
+
 impl Ctx {
     fn new(subscriber: Subscriber, p: Params) -> Self {
         let (sender_updates, updates) = mpsc::channel(100);
+        let (sender_errors, errors) = mpsc::channel(3);
+        subscriber.errors(sender_errors);
         Ctx {
             sender_updates,
+            errors,
             paths: HashMap::new(),
             subscriber,
             subscriptions: HashMap::new(),
@@ -339,14 +353,8 @@ impl Ctx {
     }
 
     async fn flush(&mut self) -> Result<()> {
-        if self.to_stdout.len() > 0 {
-            let to_write = self.to_stdout.split().freeze();
-            self.stdout.write_all(&*to_write).await?;
-        }
-        if self.to_stderr.len() > 0 {
-            let to_write = self.to_stderr.split().freeze();
-            self.stderr.write_all(&*to_write).await?;
-        }
+        write_buffer(&mut self.stdout, &mut self.to_stdout).await?;
+        write_buffer(&mut self.stderr, &mut self.to_stderr).await?;
         Ok(())
     }
 
@@ -384,9 +392,16 @@ impl Ctx {
                         if self.subscribe_timeout.is_some() {
                             self.subscribe_ts.remove(path);
                         }
+                        // Resolver referral changes can transiently deliver an
+                        // Unsubscribed event before the subscription reconnects
+                        // at another hierarchy level. `--oneshot` promises one
+                        // value, so only an actual update completes it; treating
+                        // Unsubscribed as success exits silently before the
+                        // redirected value arrives.
+                        let received_value = completes_oneshot(&value);
                         Out { raw: self.raw, path: &**path, value }
                             .write(&mut self.to_stdout)?;
-                        if self.oneshot {
+                        if self.oneshot && received_value {
                             if let Some(path) = self.paths.get(&id).cloned() {
                                 self.remove_subscription(&path);
                             }
@@ -399,6 +414,100 @@ impl Ctx {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    #[derive(Default)]
+    struct FlushProbe {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for FlushProbe {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.bytes.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn call_args(s: &str) -> Result<Vec<(String, Value)>> {
+        match format!("CALL|/rpc|{s}").parse::<In>()? {
+            In::Call(_, args) => Ok(args),
+            i => panic!("{i:?}"),
+        }
+    }
+
+    #[test]
+    fn call_reads_named_value_arguments() {
+        let s = |s: &str| Value::String(ArcStr::from(s));
+        for none in ["", " ", "\t", " \n "] {
+            assert_eq!(call_args(none).unwrap(), vec![], "{none:?}");
+        }
+        assert_eq!(call_args("a=1").unwrap(), vec![("a".into(), Value::I64(1))]);
+        assert_eq!(
+            call_args(r#"a=1, b="x",c\=d=[u8:2, null] "#).unwrap(),
+            vec![
+                ("a".into(), Value::I64(1)),
+                ("b".into(), s("x")),
+                ("c=d".into(), Value::Array([Value::U8(2), Value::Null].into())),
+            ]
+        );
+        assert_eq!(
+            call_args(r#"\\=error:"e""#).unwrap(),
+            vec![("\\".into(), Value::error("e"))]
+        );
+        for bad in ["a=1x", "a=1 b=2", "a=1,", "a", "a=", r"a\q=1", "a=[1"] {
+            assert!(call_args(bad).is_err(), "{bad}")
+        }
+        assert_eq!(
+            format!("{}", call_args("a=1, b=2 3").unwrap_err()),
+            "Parse error at line: 1, column: 10\nUnexpected `3`\nExpected `,` or end of input\n"
+        );
+    }
+
+    #[test]
+    fn oneshot_waits_through_referral_unsubscribe_for_a_value() {
+        assert!(!completes_oneshot(&Event::Unsubscribed));
+        assert!(completes_oneshot(&Event::Update(Value::Bool(true))));
+    }
+
+    #[tokio::test]
+    async fn buffered_output_is_flushed_before_oneshot_exit() {
+        let mut writer = FlushProbe::default();
+        let mut buffer = BytesMut::from(&b"value\n"[..]);
+
+        write_buffer(&mut writer, &mut buffer).await.unwrap();
+
+        assert_eq!(writer.bytes, b"value\n");
+        assert_eq!(writer.flushes, 1);
+        assert!(buffer.is_empty());
     }
 }
 
@@ -419,6 +528,15 @@ pub(super) async fn run(cfg: Config, auth: DesiredAuth, p: Params) -> Result<()>
             u = ctx.updates.next() => match ctx.process_update(u).await {
                 Ok(()) => (),
                 Err(_) => break,
+            },
+            e = ctx.errors.next() => if let Some(mut batch) = e {
+                for (id, errors) in batch.drain(..) {
+                    // a subscription we have since removed is not ours to
+                    // explain, and we no longer have a name for it
+                    if let Some(path) = ctx.paths.get(&id) {
+                        crate::log_errors::subscription(path, errors)
+                    }
+                }
             },
             r = ctx.requests.next() => match ctx.process_request(r).await {
                 Ok(()) => (),

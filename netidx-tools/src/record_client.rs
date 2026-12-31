@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use arcstr::literal;
 use bytes::BytesMut;
 use chrono::prelude::*;
+use clap::{Args, Subcommand};
 use netidx::{
     path::Path,
     resolver_client::{Glob, GlobSet},
@@ -13,79 +14,86 @@ use netidx_archive::{
     recorder_client::{Client, OneshotReplyShard},
 };
 use netidx_tools_core::ClientParams;
-use std::{collections::HashSet, future, path::PathBuf};
-use structopt::StructOpt;
-use tokio::io::{stdout, AsyncWriteExt};
+use std::{
+    collections::{HashMap, HashSet},
+    future,
+    path::PathBuf,
+};
+use tokio::io::{AsyncWriteExt, stdout};
 use triomphe::Arc;
 
-#[derive(StructOpt, Debug)]
+#[derive(Args, Debug)]
 pub(crate) struct OneshotParams {
-    #[structopt(long = "base", help = "the base path of the recorder instance")]
+    /// the base path of the recorder instance
+    #[arg(long)]
     base: Path,
-    #[structopt(long = "start", help = "the time to start the recording at")]
+    /// the time to start the recording at
+    #[arg(long)]
     start: Option<String>,
-    #[structopt(long = "end", help = "the time to end the recording at")]
+    /// the time to end the recording at
+    #[arg(long)]
     end: Option<String>,
-    #[structopt(short = "f", long = "filter", help = "glob pattern(s) to include")]
+    /// glob pattern(s) to include
+    #[arg(short, long)]
     filter: Vec<String>,
 }
 
-#[derive(StructOpt, Debug)]
+#[derive(Args, Debug)]
 pub(crate) struct SessionParams {
-    #[structopt(long = "base", help = "the base path of the recorder instance")]
+    /// the base path of the recorder instance
+    #[arg(long)]
     base: Path,
-    #[structopt(long = "pos", help = "the position to start the replay at")]
+    /// the position to start the replay at
+    #[arg(long)]
     pos: Option<String>,
 }
 
-#[derive(StructOpt, Debug)]
+#[derive(Subcommand, Debug)]
 pub(crate) enum Cmd {
-    #[structopt(name = "oneshot", about = "get a oneshot recording")]
+    /// get a oneshot recording
     Oneshot {
-        #[structopt(flatten)]
+        #[command(flatten)]
         common: ClientParams,
-        #[structopt(flatten)]
+        #[command(flatten)]
         params: OneshotParams,
     },
-    #[structopt(name = "session", about = "run a recorder session")]
+    /// run a recorder session
     Session {
-        #[structopt(flatten)]
+        #[command(flatten)]
         common: ClientParams,
-        #[structopt(flatten)]
+        #[command(flatten)]
         params: SessionParams,
     },
-    #[structopt(name = "compress", about = "generate a compressed archive file")]
+    /// generate a compressed archive file
     Compress {
-        #[structopt(long = "keep", help = "don't delete the input file")]
+        /// don't delete the input file
+        #[arg(long)]
         keep: bool,
-        #[structopt(
-            long = "window",
-            help = "how many batches to compress in parallel",
-            default_value = "2"
-        )]
+        /// how many batches to compress in parallel
+        #[arg(long, default_value = "2")]
         window: usize,
         file: Vec<PathBuf>,
     },
-    #[structopt(name = "index", about = "index the archive file")]
+    /// index the archive file
     Index {
-        #[structopt(long = "keep", help = "don't delete the input file")]
+        /// don't delete the input file
+        #[arg(long)]
         keep: bool,
         file: PathBuf,
     },
-    #[structopt(name = "dump", about = "print the contents of an archive")]
+    /// print the contents of an archive
     Dump {
         file: PathBuf,
-        #[structopt(long = "metadata-only", about = "don't print the data")]
+        /// don't print the data
+        #[arg(long = "metadata-only")]
         metadata: bool,
-        #[structopt(
-            long = "check-index",
-            about = "don't dump data but check all the indexes"
-        )]
+        /// don't dump data but check all the indexes
+        #[arg(long)]
         check_index: bool,
     },
-    #[structopt(name = "verify", about = "verify that an archive can be read")]
+    /// verify that an archive can be read
     Verify { file: PathBuf },
-    #[structopt(name = "compressed", about = "if file compressed exit 0, 1 no")]
+    /// if file compressed exit 0, 1 no
     Compressed { file: PathBuf },
 }
 
@@ -180,16 +188,30 @@ async fn oneshot(subscriber: Subscriber, params: OneshotParams) -> Result<()> {
 
 async fn session(subscriber: Subscriber, params: SessionParams) -> Result<()> {
     let base = params.base;
-    let session = subscriber.subscribe(base.append("session"));
+    let session_path = base.append("session");
+    let session = subscriber.subscribe(session_path.clone());
+    // must precede the wait below, which never returns for a path that will
+    // not resolve
+    crate::log_errors::subscriber(
+        &subscriber,
+        HashMap::from([(session.id(), session_path)]),
+    );
     session.wait_subscribed().await?;
     let session_id = session.write_with_recipt(Value::Null).await?.cast_to::<String>()?;
     let session_base = base.append(&session_id);
-    let with_session_base = |path: &str| subscriber.subscribe(session_base.append(path));
+    let mut paths = HashMap::new();
+    let mut with_session_base = |p: &str| {
+        let path = session_base.append(p);
+        let dv = subscriber.subscribe(path.clone());
+        paths.insert(dv.id(), path);
+        dv
+    };
     let session_speed = with_session_base("control/speed/current");
     let session_start = with_session_base("control/start/current");
     let session_end = with_session_base("control/end/current");
     let session_pos = with_session_base("control/pos/current");
     let session_state = with_session_base("control/state/current");
+    crate::log_errors::subscriber(&subscriber, paths);
     session_speed.wait_subscribed().await?;
     session_start.wait_subscribed().await?;
     session_end.wait_subscribed().await?;
@@ -289,11 +311,7 @@ fn dump(file: PathBuf, metadata: bool, check_index: bool) -> Result<()> {
 
 fn compressed(file: PathBuf) -> Result<()> {
     let hdr = logfile::read_file_header(file)?;
-    if hdr.compressed {
-        std::process::exit(0)
-    } else {
-        std::process::exit(1)
-    }
+    if hdr.compressed { std::process::exit(0) } else { std::process::exit(1) }
 }
 
 #[tokio::main]

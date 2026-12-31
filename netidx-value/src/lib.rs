@@ -73,17 +73,17 @@ use anyhow::Result;
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use chrono::prelude::*;
-use compact_str::{format_compact, CompactString};
+use compact_str::{CompactString, format_compact};
 use immutable_chunkmap::map;
 use netidx_core::{
-    pack::{self, Pack, PackError},
+    pack::{self, MAX_VEC, Pack, PackError},
     utils,
 };
+use poolshark::local::LPooled;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 use std::{
-    any::Any, hint::unreachable_unchecked, iter, ptr, result, str::FromStr,
+    any::Any, hint::unreachable_unchecked, iter, mem, ptr, result, str::FromStr,
     time::Duration,
 };
 use triomphe::Arc;
@@ -91,19 +91,29 @@ use triomphe::Arc;
 pub mod abstract_type;
 pub mod array;
 mod convert;
+mod error;
 mod op;
 pub mod parser;
 pub mod pbuf;
 mod print;
+pub mod shape;
+mod stack;
 #[cfg(test)]
 mod test;
+pub mod trace;
 mod typ;
 
 pub use abstract_type::Abstract;
 pub use array::ValArray;
 pub use convert::FromValue;
+#[doc(hidden)]
+pub use convert::derive_struct_field;
+pub use error::ValError;
+pub use op::Num;
 pub use pbuf::PBytes;
-pub use print::{printf, NakedValue};
+pub use print::{NakedValue, printf};
+pub use shape::{NetidxShape, Shape};
+use stack::Stack;
 pub use typ::Typ;
 
 #[macro_export]
@@ -179,7 +189,7 @@ pub enum Value {
     /// byte array
     Bytes(PBytes) = 0x4000_0000,
     /// An explicit error
-    Error(Arc<Value>) = 0x2000_0000,
+    Error(ValError) = 0x2000_0000,
     /// An array of values
     Array(ValArray) = 0x1000_0000,
     /// A Map of values
@@ -263,54 +273,10 @@ impl Clone for Value {
     }
 
     fn clone_from(&mut self, source: &Self) {
-        if source.is_copy() {
+        if source.is_copy() && self.is_copy() {
             unsafe { ptr::copy_nonoverlapping(source, self, 1) };
         } else {
-            match source {
-                Self::String(c) => {
-                    *self = Self::String(c.clone());
-                }
-                Self::Bytes(b) => {
-                    *self = Self::Bytes(b.clone());
-                }
-                Self::Error(e) => {
-                    *self = Self::Error(e.clone());
-                }
-                Self::Array(a) => {
-                    *self = Self::Array(a.clone());
-                }
-                Self::Map(m) => {
-                    *self = Self::Map(m.clone());
-                }
-                Value::Decimal(d) => {
-                    *self = Self::Decimal(d.clone());
-                }
-                Value::DateTime(d) => {
-                    *self = Self::DateTime(d.clone());
-                }
-                Value::Duration(d) => {
-                    *self = Self::Duration(d.clone());
-                }
-                Value::Abstract(v) => {
-                    *self = Self::Abstract(v.clone());
-                }
-                Value::I8(_)
-                | Value::U8(_)
-                | Value::U16(_)
-                | Value::I16(_)
-                | Value::U32(_)
-                | Value::V32(_)
-                | Value::I32(_)
-                | Value::Z32(_)
-                | Value::U64(_)
-                | Value::V64(_)
-                | Value::I64(_)
-                | Value::Z64(_)
-                | Value::F32(_)
-                | Value::F64(_)
-                | Value::Bool(_)
-                | Value::Null => unsafe { unreachable_unchecked() },
-            }
+            *self = source.clone();
         }
     }
 }
@@ -323,8 +289,25 @@ impl FromStr for Value {
     }
 }
 
+/// Run `f`, one level of a walk into a nested value, where the stack has
+/// room for it: on a fresh segment when this one is nearly spent. A
+/// value's nesting depth is its length for a cons-style ADT, and
+/// `decode` takes it from the wire, so no walk may be bounded by the
+/// thread's stack.
+#[inline]
+pub(crate) fn deep<T>(f: impl FnOnce() -> T) -> T {
+    // the red zone exceeds what a level uses between two checks, which
+    // is a frame of a few hundred bytes for every walk here
+    stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, f)
+}
+
 impl Pack for Value {
+    // `encoded_len` and `encode` walk a container's children under
+    // `deep`; `decode` builds values from WIRE bytes and keeps its open
+    // containers in frames on the heap, so a malicious or buggy peer
+    // cannot crash a netidx process by sending a deeply nested value.
     fn encoded_len(&self) -> usize {
+        // the tag byte, then the payload
         1 + match self {
             Value::U8(v) => Pack::encoded_len(v),
             Value::I8(v) => Pack::encoded_len(v),
@@ -347,11 +330,18 @@ impl Pack for Value {
             Value::Bool(_) | Value::Null => 0,
             Value::Error(c) => match &**c {
                 Value::String(s) => Pack::encoded_len(s),
-                v => Pack::encoded_len(v),
+                v => deep(|| v.encoded_len()),
             },
-            Value::Array(elts) => Pack::encoded_len(elts),
+            Value::Array(elts) => {
+                pack::varint_len(elts.len() as u64)
+                    + deep(|| elts.iter().map(Pack::encoded_len).sum::<usize>())
+            }
             Value::Decimal(d) => Pack::encoded_len(d),
-            Value::Map(m) => Pack::encoded_len(m),
+            Value::Map(m) => {
+                let entry = |(k, v): (&Value, &Value)| k.encoded_len() + v.encoded_len();
+                pack::varint_len(m.len() as u64)
+                    + deep(|| m.into_iter().map(entry).sum::<usize>())
+            }
             Value::Abstract(v) => Pack::encoded_len(v),
         }
     }
@@ -362,146 +352,269 @@ impl Pack for Value {
         match self {
             Value::U32(i) => {
                 buf.put_u8(0);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::V32(i) => {
                 buf.put_u8(1);
-                Ok(pack::encode_varint(*i as u64, buf))
+                pack::encode_varint(*i as u64, buf)
             }
             Value::I32(i) => {
                 buf.put_u8(2);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::Z32(i) => {
                 buf.put_u8(3);
-                Ok(pack::encode_varint(pack::i32_zz(*i) as u64, buf))
+                pack::encode_varint(pack::i32_zz(*i) as u64, buf)
             }
             Value::U64(i) => {
                 buf.put_u8(4);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::V64(i) => {
                 buf.put_u8(5);
-                Ok(pack::encode_varint(*i, buf))
+                pack::encode_varint(*i, buf)
             }
             Value::I64(i) => {
                 buf.put_u8(6);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::Z64(i) => {
                 buf.put_u8(7);
-                Ok(pack::encode_varint(pack::i64_zz(*i), buf))
+                pack::encode_varint(pack::i64_zz(*i), buf)
             }
             Value::F32(i) => {
                 buf.put_u8(8);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::F64(i) => {
                 buf.put_u8(9);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::DateTime(dt) => {
                 buf.put_u8(10);
-                Pack::encode(dt, buf)
+                Pack::encode(dt, buf)?
             }
             Value::Duration(d) => {
                 buf.put_u8(11);
-                Pack::encode(d, buf)
+                Pack::encode(d, buf)?
             }
             Value::String(s) => {
                 buf.put_u8(12);
-                Pack::encode(s, buf)
+                Pack::encode(s, buf)?
             }
             Value::Bytes(b) => {
                 buf.put_u8(13);
-                Pack::encode(b, buf)
+                Pack::encode(b, buf)?
             }
-            Value::Bool(true) => Ok(buf.put_u8(14)),
-            Value::Bool(false) => Ok(buf.put_u8(15)),
-            Value::Null => Ok(buf.put_u8(16)),
+            Value::Bool(true) => buf.put_u8(14),
+            Value::Bool(false) => buf.put_u8(15),
+            Value::Null => buf.put_u8(16),
             //          OK is deprecated, but we reserve 17 for backwards compatibility
             //          Value::Ok => Ok(buf.put_u8(17))
             // string error is encoded as 18 for backwards compatibility
             Value::Array(elts) => {
                 buf.put_u8(19);
-                Pack::encode(elts, buf)
+                let len = elts.len();
+                if len * mem::size_of::<Value>() > MAX_VEC {
+                    return Err(PackError::TooBig);
+                }
+                pack::encode_varint(len as u64, buf);
+                deep(|| elts.iter().try_for_each(|v| v.encode(buf)))?
             }
             Value::Decimal(d) => {
                 buf.put_u8(20);
-                Pack::encode(d, buf)
+                Pack::encode(d, buf)?
             }
             Value::Map(m) => {
                 buf.put_u8(21);
-                Pack::encode(m, buf)
+                let len = m.len();
+                if len * (2 * mem::size_of::<Value>()) > MAX_VEC {
+                    return Err(PackError::TooBig);
+                }
+                pack::encode_varint(len as u64, buf);
+                deep(|| {
+                    m.into_iter().try_for_each(|(k, v)| {
+                        k.encode(buf)?;
+                        v.encode(buf)
+                    })
+                })?
             }
             Value::Error(e) => match &**e {
                 Value::String(s) => {
                     buf.put_u8(18);
-                    Pack::encode(s, buf)
+                    Pack::encode(s, buf)?
                 }
                 v => {
                     buf.put_u8(22);
-                    Pack::encode(v, buf)
+                    deep(|| v.encode(buf))?
                 }
             },
             Value::U8(i) => {
                 buf.put_u8(23);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::I8(i) => {
                 buf.put_u8(24);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::U16(i) => {
                 buf.put_u8(25);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::I16(i) => {
                 buf.put_u8(26);
-                Pack::encode(i, buf)
+                Pack::encode(i, buf)?
             }
             Value::Abstract(v) => {
                 buf.put_u8(27);
-                Pack::encode(v, buf)
+                Pack::encode(v, buf)?
             }
         }
+        Ok(())
     }
 
     fn decode(buf: &mut impl Buf) -> result::Result<Self, PackError> {
-        match <u8 as Pack>::decode(buf)? {
-            0 => Ok(Value::U32(Pack::decode(buf)?)),
-            1 => Ok(Value::V32(pack::decode_varint(buf)? as u32)),
-            2 => Ok(Value::I32(Pack::decode(buf)?)),
-            3 => Ok(Value::Z32(pack::i32_uzz(pack::decode_varint(buf)? as u32))),
-            4 => Ok(Value::U64(Pack::decode(buf)?)),
-            5 => Ok(Value::V64(pack::decode_varint(buf)?)),
-            6 => Ok(Value::I64(Pack::decode(buf)?)),
-            7 => Ok(Value::Z64(pack::i64_uzz(pack::decode_varint(buf)?))),
-            8 => Ok(Value::F32(Pack::decode(buf)?)),
-            9 => Ok(Value::F64(Pack::decode(buf)?)),
-            10 => Ok(Value::DateTime(Pack::decode(buf)?)),
-            11 => Ok(Value::Duration(Pack::decode(buf)?)),
-            12 => Ok(Value::String(Pack::decode(buf)?)),
-            13 => Ok(Value::Bytes(Pack::decode(buf)?)),
-            14 => Ok(Value::Bool(true)),
-            15 => Ok(Value::Bool(false)),
-            16 => Ok(Value::Null),
-            17 => Ok(Value::Null), // 17 used to be Ok now translated to Null
-            18 => {
-                // backwards compatible with previous encodings of error when it
-                // was only a string
-                Ok(Value::Error(Arc::new(Value::String(<ArcStr as Pack>::decode(buf)?))))
+        // Construction frames replace the recursion: a container tag
+        // opens a frame; completed values bubble into the innermost
+        // frame until it fills, then IT completes into its parent.
+        // Frame state lives on the heap, not the thread's stack. Every
+        // value takes at least a byte of input, so the values the open
+        // frames still expect (`owed`, a container's slot in its parent
+        // passing to its own elements when its frame opens) are held to
+        // what remains: a hostile input costs memory in proportion to its
+        // length.
+        enum Frame {
+            Array { len: usize, elts: LPooled<Vec<Value>> },
+            Map { len: usize, pairs: LPooled<Vec<(Value, Value)>>, key: Option<Value> },
+            Error,
+        }
+        let mut frames: Stack<Frame> = Stack::new();
+        let mut owed: usize = 0;
+        macro_rules! owe {
+            ($n:expr) => {{
+                if !frames.is_empty() {
+                    owed -= 1;
+                }
+                owed = owed.saturating_add($n);
+                if owed > buf.remaining() {
+                    return Err(PackError::TooBig);
+                }
+            }};
+        }
+        loop {
+            let done = match <u8 as Pack>::decode(buf)? {
+                0 => Value::U32(Pack::decode(buf)?),
+                1 => Value::V32(pack::decode_varint(buf)? as u32),
+                2 => Value::I32(Pack::decode(buf)?),
+                3 => Value::Z32(pack::i32_uzz(pack::decode_varint(buf)? as u32)),
+                4 => Value::U64(Pack::decode(buf)?),
+                5 => Value::V64(pack::decode_varint(buf)?),
+                6 => Value::I64(Pack::decode(buf)?),
+                7 => Value::Z64(pack::i64_uzz(pack::decode_varint(buf)?)),
+                8 => Value::F32(Pack::decode(buf)?),
+                9 => Value::F64(Pack::decode(buf)?),
+                10 => Value::DateTime(Pack::decode(buf)?),
+                11 => Value::Duration(Pack::decode(buf)?),
+                12 => Value::String(Pack::decode(buf)?),
+                13 => Value::Bytes(Pack::decode(buf)?),
+                14 => Value::Bool(true),
+                15 => Value::Bool(false),
+                16 => Value::Null,
+                17 => Value::Null, // 17 used to be Ok now translated to Null
+                18 => {
+                    // backwards compatible with previous encodings of error when it
+                    // was only a string
+                    Value::Error(Value::String(<ArcStr as Pack>::decode(buf)?).into())
+                }
+                19 => {
+                    let elts = pack::decode_varint(buf)? as usize;
+                    let sz = elts.saturating_mul(mem::size_of::<Value>());
+                    if sz > MAX_VEC || sz > buf.remaining() << 8 {
+                        return Err(PackError::TooBig);
+                    }
+                    if elts == 0 {
+                        Value::Array(ValArray::from([]))
+                    } else {
+                        owe!(elts);
+                        let mut values: LPooled<Vec<Value>> = LPooled::take();
+                        values.reserve(elts);
+                        frames.push(Frame::Array { len: elts, elts: values });
+                        continue;
+                    }
+                }
+                20 => Value::Decimal(Pack::decode(buf)?),
+                21 => {
+                    let elts = pack::decode_varint(buf)? as usize;
+                    let sz = elts.saturating_mul(2 * mem::size_of::<Value>());
+                    if sz > MAX_VEC || sz > buf.remaining() << 8 {
+                        return Err(PackError::TooBig);
+                    }
+                    if elts == 0 {
+                        Value::Map(Map::new())
+                    } else {
+                        owe!(elts.saturating_mul(2));
+                        let mut pairs: LPooled<Vec<(Value, Value)>> = LPooled::take();
+                        pairs.reserve(elts);
+                        frames.push(Frame::Map { len: elts, pairs, key: None });
+                        continue;
+                    }
+                }
+                22 => {
+                    owe!(1);
+                    frames.push(Frame::Error);
+                    continue;
+                }
+                23 => Value::U8(Pack::decode(buf)?),
+                24 => Value::I8(Pack::decode(buf)?),
+                25 => Value::U16(Pack::decode(buf)?),
+                26 => Value::I16(Pack::decode(buf)?),
+                27 => Value::Abstract(Pack::decode(buf)?),
+                _ => return Err(PackError::UnknownTag),
+            };
+            // Bubble the completed value into the innermost frame;
+            // each frame that fills completes into ITS parent.
+            let mut val = done;
+            // a value a frame built took its slot when the frame opened
+            let mut built = false;
+            loop {
+                if !frames.is_empty() && !built {
+                    owed -= 1;
+                }
+                built = true;
+                match frames.last_mut() {
+                    None => return Ok(val),
+                    Some(Frame::Error) => {
+                        frames.pop();
+                        val = Value::Error(val.into());
+                    }
+                    Some(Frame::Array { len, elts }) => {
+                        elts.push(val);
+                        if elts.len() == *len {
+                            let a = ValArray::from_iter_exact(elts.drain(..));
+                            frames.pop();
+                            val = Value::Array(a);
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(Frame::Map { len, pairs, key }) => match key.take() {
+                        None => {
+                            *key = Some(val);
+                            break;
+                        }
+                        Some(k) => {
+                            pairs.push((k, val));
+                            if pairs.len() == *len {
+                                let m = Map::from_iter(pairs.drain(..));
+                                frames.pop();
+                                val = Value::Map(m);
+                            } else {
+                                break;
+                            }
+                        }
+                    },
+                }
             }
-            19 => Ok(Value::Array(Pack::decode(buf)?)),
-            20 => Ok(Value::Decimal(Pack::decode(buf)?)),
-            21 => Ok(Value::Map(Pack::decode(buf)?)),
-            22 => Ok(Value::Error(Arc::new(Pack::decode(buf)?))),
-            23 => Ok(Value::U8(Pack::decode(buf)?)),
-            24 => Ok(Value::I8(Pack::decode(buf)?)),
-            25 => Ok(Value::U16(Pack::decode(buf)?)),
-            26 => Ok(Value::I16(Pack::decode(buf)?)),
-            27 => Ok(Value::Abstract(Pack::decode(buf)?)),
-            _ => Err(PackError::UnknownTag),
         }
     }
 }
@@ -569,6 +682,27 @@ impl Value {
         self.discriminant() <= COPY_MAX
     }
 
+    /// Bitwise copy this value without touching refcounts. Sound ONLY
+    /// when the caller has proven the value is a copy variant
+    /// ([`is_copy`](Value::is_copy) — every scalar plus `Null`); for a
+    /// refcounted variant (String/Bytes/Error/Array/Map/Decimal/
+    /// DateTime/Duration/Abstract) this produces a second owner that
+    /// shares the allocation without incrementing the count, so the
+    /// allocation is freed once while two `Value`s still reference it —
+    /// a use-after-free. Use where the shape is already statically
+    /// known to be scalar (the JIT/interp prims paths), as the
+    /// branch-free counterpart to `clone()`. Mirrors the existing
+    /// `get_as_unchecked` "shape already proven, skip the check"
+    /// precedent.
+    #[inline]
+    pub unsafe fn copy_unchecked(&self) -> Value {
+        debug_assert!(
+            self.is_copy(),
+            "copy_unchecked on a refcounted Value variant — would UAF"
+        );
+        unsafe { ptr::read(self) }
+    }
+
     /// Whatever value is attempt to turn it into the type specified
     pub fn cast(self, typ: Typ) -> Option<Value> {
         macro_rules! cast_number {
@@ -592,17 +726,35 @@ impl Value {
                         Ok(d) => Some(Value::Decimal(Arc::new(d))),
                         Err(_) => None,
                     },
-                    Typ::DateTime => Some(Value::DateTime(Arc::new(
-                        DateTime::from_timestamp($v as i64, 0)?,
-                    ))),
-                    Typ::Duration => Some(Value::Duration(Arc::new(
-                        Duration::from_secs_f64($v as f64),
-                    ))),
-                    Typ::Bool => Some(if $v as i64 > 0 {
-                        Value::Bool(true)
-                    } else {
-                        Value::Bool(false)
-                    }),
+                    // Seconds since the epoch, fraction included. Going
+                    // through f64 + floor makes this the exact inverse of the
+                    // DateTime -> float cast (round-trips sub-second values),
+                    // floors sub-epoch times correctly (vs `as i64`'s
+                    // truncate-toward-zero), and maps NaN / +-Inf / out-of-
+                    // range (incl. huge u64) to None instead of a bogus date.
+                    Typ::DateTime => {
+                        let s = $v as f64;
+                        if !s.is_finite() {
+                            None
+                        } else {
+                            let secs = s.floor();
+                            let nanos = ((s - secs) * 1_000_000_000.0).round() as u32;
+                            DateTime::from_timestamp(secs as i64, nanos.min(999_999_999))
+                                .map(|d| Value::DateTime(Arc::new(d)))
+                        }
+                    }
+                    // `from_secs_f64` PANICS on negative / NaN / +-Inf /
+                    // overflowing input; use the fallible form so an
+                    // out-of-range cast fails to None like every other arm
+                    // here (e.g. casting a negative number to a duration).
+                    Typ::Duration => Duration::try_from_secs_f64($v as f64)
+                        .ok()
+                        .map(|d| Value::Duration(Arc::new(d))),
+                    // Truthiness is "> 0"; compute it without narrowing
+                    // through i64, which made high-bit u64 values (e.g.
+                    // u64::MAX as i64 == -1) and sub-integer fractions (0.5
+                    // as i64 == 0) wrongly read as false.
+                    Typ::Bool => Some(Value::Bool($v as f64 > 0.0)),
                     Typ::String => {
                         Some(Value::String(format_compact!("{}", self).as_str().into()))
                     }
@@ -615,8 +767,13 @@ impl Value {
         match self {
             Value::String(s) => match typ {
                 Typ::String => Some(Value::String(s)),
-                Typ::Error => Some(Value::Error(Arc::new(Value::String(s)))),
+                Typ::Error => Some(Value::Error(Value::String(s).into())),
                 Typ::Array => Some(Value::Array([Value::String(s)].into())),
+                // a bare RFC3339 timestamp, as JSON and TOML carry one
+                Typ::DateTime => match DateTime::parse_from_rfc3339(&s) {
+                    Ok(d) => Some(Value::DateTime(Arc::new(d.with_timezone(&Utc)))),
+                    Err(_) => s.parse::<Value>().ok().and_then(|v| v.cast(typ)),
+                },
                 _ => s.parse::<Value>().ok().and_then(|v| v.cast(typ)),
             },
             v if typ == Typ::String => {
@@ -635,13 +792,29 @@ impl Value {
             },
             Value::Array(elts) => match typ {
                 Typ::Array => Some(Value::Array(elts)),
+                // an array of bytes, as JSON carries bytes
+                Typ::Bytes => {
+                    let bytes = elts
+                        .iter()
+                        .map(|v| v.clone().cast_to::<u8>().ok())
+                        .collect::<Option<Vec<u8>>>()?;
+                    Some(Value::Bytes(PBytes::new(bytes::Bytes::from(bytes))))
+                }
                 Typ::Map => {
-                    match Value::Array(elts).cast_to::<SmallVec<[(Value, Value); 8]>>() {
+                    match Value::Array(elts).cast_to::<LPooled<Vec<(Value, Value)>>>() {
                         Err(_) => None,
-                        Ok(vals) => Some(Value::Map(Map::from_iter(vals))),
+                        Ok(mut vals) => Some(Value::Map(Map::from_iter(vals.drain(..)))),
                     }
                 }
-                typ => elts.first().and_then(|v| v.clone().cast(typ)),
+                // the innermost first element, found by a loop: wire data
+                // may nest deeper than the stack
+                typ => {
+                    let mut cur = elts.first()?.clone();
+                    while let Value::Array(a) = cur {
+                        cur = a.first()?.clone();
+                    }
+                    cur.cast(typ)
+                }
             },
             Value::U8(v) => cast_number!(v, typ),
             Value::I8(v) => cast_number!(v, typ),
@@ -723,8 +896,8 @@ impl Value {
                 Typ::I64 => Some(Value::I64(v.timestamp())),
                 Typ::Z64 => Some(Value::Z64(v.timestamp())),
                 Typ::F32 | Typ::F64 => {
-                    let dur = v.timestamp() as f64;
-                    let dur = dur + (v.timestamp_nanos_opt()? / 1_000_000_000) as f64;
+                    let dur = v.timestamp() as f64
+                        + v.timestamp_subsec_nanos() as f64 / 1_000_000_000.0;
                     if typ == Typ::F32 {
                         Some(Value::F32(dur as f32))
                     } else {
@@ -745,14 +918,17 @@ impl Value {
             },
             Value::Duration(ref d) => match typ {
                 Typ::U8 | Typ::I8 | Typ::U16 | Typ::I16 => None,
-                Typ::U32 => Some(Value::U32(d.as_secs() as u32)),
-                Typ::V32 => Some(Value::V32(d.as_secs() as u32)),
-                Typ::I32 => Some(Value::I32(d.as_secs() as i32)),
-                Typ::Z32 => Some(Value::Z32(d.as_secs() as i32)),
-                Typ::U64 => Some(Value::U64(d.as_secs() as u64)),
-                Typ::V64 => Some(Value::V64(d.as_secs() as u64)),
-                Typ::I64 => Some(Value::I64(d.as_secs() as i64)),
-                Typ::Z64 => Some(Value::Z64(d.as_secs() as i64)),
+                // Range-check the seconds (like the DateTime arm) so an
+                // out-of-range duration is None, never a silently wrapped /
+                // sign-flipped integer. U64/V64 hold the full u64 directly.
+                Typ::U32 => u32::try_from(d.as_secs()).ok().map(Value::U32),
+                Typ::V32 => u32::try_from(d.as_secs()).ok().map(Value::V32),
+                Typ::I32 => i32::try_from(d.as_secs()).ok().map(Value::I32),
+                Typ::Z32 => i32::try_from(d.as_secs()).ok().map(Value::Z32),
+                Typ::U64 => Some(Value::U64(d.as_secs())),
+                Typ::V64 => Some(Value::V64(d.as_secs())),
+                Typ::I64 => i64::try_from(d.as_secs()).ok().map(Value::I64),
+                Typ::Z64 => i64::try_from(d.as_secs()).ok().map(Value::Z64),
                 Typ::F32 => Some(Value::F32(d.as_secs_f32())),
                 Typ::F64 => Some(Value::F64(d.as_secs_f64())),
                 Typ::Array => Some(Value::Array([self].into())),
@@ -796,6 +972,10 @@ impl Value {
             },
             Value::Bytes(_) if typ == Typ::Bytes => Some(self),
             Value::Bytes(_) => None,
+            // Casting to one's own type is identity for every other variant;
+            // Error must round-trip too (the Bool(false) fallthrough below
+            // otherwise dropped it to None for Typ::Error).
+            Value::Error(_) if typ == Typ::Error => Some(self),
             Value::Error(_) => Value::Bool(false).cast(typ),
             Value::Null if typ == Typ::Null => Some(self),
             Value::Null => None,
@@ -846,12 +1026,12 @@ impl Value {
         use std::fmt::Write;
         let mut tmp = CompactString::new("");
         write!(tmp, "{e}").unwrap();
-        Value::Error(Arc::new(Value::String(tmp.as_str().into())))
+        Value::Error(Value::String(tmp.as_str().into()).into())
     }
 
     /// construct a Value::Error from `e`
     pub fn error<S: Into<ArcStr>>(e: S) -> Value {
-        Value::Error(Arc::new(Value::String(e.into())))
+        Value::Error(Value::String(e.into()).into())
     }
 
     /// return true if the value is some kind of number, otherwise
@@ -925,24 +1105,26 @@ impl Value {
         use utils::Either;
         match self {
             Value::Array(elts) => {
-                let mut stack: SmallVec<[(ValArray, usize); 8]> = SmallVec::new();
+                let mut stack: LPooled<Vec<(ValArray, usize)>> = LPooled::take();
                 stack.push((elts, 0));
-                Either::Left(iter::from_fn(move || loop {
-                    match stack.last_mut() {
-                        None => break None,
-                        Some((elts, pos)) => {
-                            if *pos >= elts.len() {
-                                stack.pop();
-                            } else {
-                                match &elts[*pos] {
-                                    Value::Array(elts) => {
-                                        *pos += 1;
-                                        let elts = elts.clone();
-                                        stack.push((elts, 0));
-                                    }
-                                    val => {
-                                        *pos += 1;
-                                        break Some(val.clone());
+                Either::Left(iter::from_fn(move || {
+                    loop {
+                        match stack.last_mut() {
+                            None => break None,
+                            Some((elts, pos)) => {
+                                if *pos >= elts.len() {
+                                    stack.pop();
+                                } else {
+                                    match &elts[*pos] {
+                                        Value::Array(elts) => {
+                                            *pos += 1;
+                                            let elts = elts.clone();
+                                            stack.push((elts, 0));
+                                        }
+                                        val => {
+                                            *pos += 1;
+                                            break Some(val.clone());
+                                        }
                                     }
                                 }
                             }

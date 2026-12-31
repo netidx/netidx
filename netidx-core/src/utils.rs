@@ -9,6 +9,7 @@ use futures::{
     stream::FusedStream,
     task::{Context, Poll},
 };
+use pin_project_lite::pin_project;
 use sha3::{Digest, Sha3_512};
 use std::{
     borrow::Borrow,
@@ -16,9 +17,53 @@ use std::{
     cmp::{Ord, Ordering, PartialOrd},
     hash::Hash,
     iter::{IntoIterator, Iterator},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
+    time::Duration,
 };
+
+/// How long a writer must wait after replacing a file that something else
+/// follows by modification time.
+///
+/// Linux stamps inodes from a clock that only advances once per timer tick (a
+/// millisecond or four), so two writes closer together than that share a
+/// modification time — and the second is invisible to anything comparing
+/// times. Every config netidx follows is followed that way: the resolver
+/// watching its own config, a client watching its resolver addresses, the
+/// id-map daemon watching its map.
+///
+/// Rather than make every reader defend against it, the writer declines to
+/// produce it. Administrative writes are seconds apart in any case; the cost
+/// of being certain is this pause, in the one place they all go through. It
+/// must stay comfortably above one tick at any plausible `CONFIG_HZ`.
+///
+/// It lives here because the readers and the writer are in different crates
+/// and there is only one fact.
+pub const FS_TIMESTAMP_SETTLE: Duration = Duration::from_millis(50);
+
+/// Where the id-map daemon publishes cache invalidations, given the socket it
+/// answers queries on.
+///
+/// The resolver caches each identity's group membership, so a change to the
+/// map is not enforced until that entry expires. Rather than shorten the cache
+/// and hope, the daemon tells the resolver when its map has changed: it
+/// listens here as well, the resolver holds a connection open, and every
+/// reload is published to it.
+///
+/// Derived rather than configured, so an existing deployment gains it without
+/// anyone editing a file, and so neither end can be pointed at the wrong one.
+/// Both directions degrade to the plain cache timeout: an old daemon never
+/// creates this, and a new one publishes to nobody if no resolver connects.
+///
+/// It lives here because the two ends are in different crates and there is
+/// only one fact. (A path near the platform's `sun_path` limit may be too long
+/// with the suffix; the daemon logs and carries on, which is the same
+/// degradation as an old daemon.)
+pub fn id_map_control_socket(query_socket: &std::path::Path) -> std::path::PathBuf {
+    let mut p = query_socket.as_os_str().to_os_string();
+    p.push(".control");
+    std::path::PathBuf::from(p)
+}
 
 #[macro_export]
 macro_rules! try_cf {
@@ -139,6 +184,17 @@ macro_rules! atomic_id {
                 self.0
             }
 
+            /// Reconstruct from a raw inner value. The counter field is
+            /// otherwise private precisely so distinct ID domains can't be
+            /// mixed; this exists ONLY to round-trip an id that was already
+            /// minted by `new()` across a boundary that can't carry the
+            /// typed value (e.g. a JIT'd kernel emitting `inner()` as a
+            /// constant and reconstructing it on the other side). Do not
+            /// use it to forge ids.
+            pub fn from_inner(i: u64) -> Self {
+                $name(i)
+            }
+
             #[cfg(test)]
             #[allow(dead_code)]
             pub fn mk(i: u64) -> Self {
@@ -167,38 +223,6 @@ macro_rules! atomic_id {
     };
 }
 
-pub fn check_addr<A>(ip: IpAddr, resolvers: &[(SocketAddr, A)]) -> Result<()> {
-    match ip {
-        IpAddr::V4(ip) if ip.is_link_local() => {
-            bail!("addr is a link local address");
-        }
-        IpAddr::V4(ip) if ip.is_broadcast() => {
-            bail!("addr is a broadcast address");
-        }
-        IpAddr::V4(ip) if ip.is_private() => {
-            let ok = resolvers.iter().all(|(a, _)| match a.ip() {
-                IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() => true,
-                IpAddr::V6(_) => true,
-                _ => false,
-            });
-            if !ok {
-                bail!("addr is a private address, and the resolver is not")
-            }
-        }
-        _ => (),
-    }
-    if ip.is_unspecified() {
-        bail!("addr is an unspecified address");
-    }
-    if ip.is_multicast() {
-        bail!("addr is a multicast address");
-    }
-    if ip.is_loopback() && !resolvers.iter().all(|(a, _)| a.ip().is_loopback()) {
-        bail!("addr is a loopback address and the resolver is not");
-    }
-    Ok(())
-}
-
 thread_local! {
     static BUF: RefCell<BytesMut> = RefCell::new(BytesMut::with_capacity(512));
 }
@@ -219,8 +243,13 @@ pub fn make_sha3_token<'a>(data: impl IntoIterator<Item = &'a [u8]> + 'a) -> Byt
 pub fn pack<T: Pack>(t: &T) -> Result<BytesMut, PackError> {
     BUF.with(|buf| {
         let mut b = buf.borrow_mut();
-        t.encode(&mut *b)?;
-        Ok(b.split())
+        match t.encode(&mut *b) {
+            Ok(()) => Ok(b.split()),
+            Err(e) => {
+                b.clear();
+                Err(e)
+            }
+        }
     })
 }
 
@@ -272,25 +301,18 @@ pub enum BatchItem<T> {
     EndBatch,
 }
 
-#[must_use = "streams do nothing unless polled"]
-pub struct Batched<S: Stream> {
-    stream: S,
-    ended: bool,
-    max: usize,
-    current: usize,
+pin_project! {
+    #[must_use = "streams do nothing unless polled"]
+    pub struct Batched<S: Stream> {
+        #[pin]
+        stream: S,
+        ended: bool,
+        max: usize,
+        current: usize,
+    }
 }
 
 impl<S: Stream> Batched<S> {
-    // this is safe because,
-    // - Batched doesn't implement Drop
-    // - Batched doesn't implement Unpin
-    // - Batched isn't #[repr(packed)]
-    unsafe_pinned!(stream: S);
-
-    // these are safe because both types are copy
-    unsafe_unpinned!(ended: bool);
-    unsafe_unpinned!(current: usize);
-
     pub fn new(stream: S, max: usize) -> Batched<S> {
         Batched { stream, max, ended: false, current: 0 }
     }
@@ -311,32 +333,33 @@ impl<S: Stream> Batched<S> {
 impl<S: Stream> Stream for Batched<S> {
     type Item = BatchItem<<S as Stream>::Item>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
-        if self.ended {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
+        let this = self.project();
+        if *this.ended {
             Poll::Ready(None)
-        } else if self.current >= self.max {
-            *self.current() = 0;
+        } else if *this.current >= *this.max {
+            *this.current = 0;
             Poll::Ready(Some(BatchItem::EndBatch))
         } else {
-            match self.as_mut().stream().poll_next(cx) {
+            match this.stream.poll_next(cx) {
                 Poll::Ready(Some(v)) => {
-                    *self.as_mut().current() += 1;
+                    *this.current += 1;
                     Poll::Ready(Some(BatchItem::InBatch(v)))
                 }
                 Poll::Ready(None) => {
-                    *self.as_mut().ended() = true;
-                    if self.current == 0 {
+                    *this.ended = true;
+                    if *this.current == 0 {
                         Poll::Ready(None)
                     } else {
-                        *self.current() = 0;
+                        *this.current = 0;
                         Poll::Ready(Some(BatchItem::EndBatch))
                     }
                 }
                 Poll::Pending => {
-                    if self.current == 0 {
+                    if *this.current == 0 {
                         Poll::Pending
                     } else {
-                        *self.current() = 0;
+                        *this.current = 0;
                         Poll::Ready(Some(BatchItem::EndBatch))
                     }
                 }
@@ -362,25 +385,25 @@ impl<Item, S: Stream + Sink<Item>> Sink<Item> for Batched<S> {
         self: Pin<&mut Self>,
         cx: &mut Context,
     ) -> Poll<Result<(), Self::Error>> {
-        self.stream().poll_ready(cx)
+        self.project().stream.poll_ready(cx)
     }
 
     fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error> {
-        self.stream().start_send(item)
+        self.project().stream.start_send(item)
     }
 
     fn poll_flush(
         self: Pin<&mut Self>,
         cx: &mut Context,
     ) -> Poll<Result<(), Self::Error>> {
-        self.stream().poll_flush(cx)
+        self.project().stream.poll_flush(cx)
     }
 
     fn poll_close(
         self: Pin<&mut Self>,
         cx: &mut Context,
     ) -> Poll<Result<(), Self::Error>> {
-        self.stream().poll_close(cx)
+        self.project().stream.poll_close(cx)
     }
 }
 
@@ -473,5 +496,46 @@ impl<I, T: Iterator<Item = I>, U: Iterator<Item = I>> Iterator for Either<T, U> 
             Either::Left(t) => t.next(),
             Either::Right(t) => t.next(),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use bytes::{Buf, BufMut};
+
+    struct PartialFail;
+
+    impl Pack for PartialFail {
+        fn encoded_len(&self) -> usize {
+            8
+        }
+
+        fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+            buf.put_slice(b"junk");
+            Err(PackError::InvalidFormat)
+        }
+
+        fn decode(_buf: &mut impl Buf) -> Result<Self, PackError> {
+            Err(PackError::InvalidFormat)
+        }
+    }
+
+    #[test]
+    fn a_failed_pack_leaves_nothing_behind() {
+        let expected_u32 = pack(&42u32).unwrap();
+        let expected_tok = make_sha3_token([b"tok".as_slice()]);
+
+        assert!(matches!(pack(&PartialFail), Err(PackError::InvalidFormat)));
+        assert_eq!(pack(&42u32).unwrap(), expected_u32);
+
+        assert!(matches!(pack(&PartialFail), Err(PackError::InvalidFormat)));
+        assert_eq!(&bytes(b"hello")[..], b"hello");
+
+        assert!(matches!(pack(&PartialFail), Err(PackError::InvalidFormat)));
+        assert_eq!(&bytesmut(b"world")[..], b"world");
+
+        assert!(matches!(pack(&PartialFail), Err(PackError::InvalidFormat)));
+        assert_eq!(make_sha3_token([b"tok".as_slice()]), expected_tok);
     }
 }

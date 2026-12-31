@@ -1,0 +1,145 @@
+use ceremony::Ceremony;
+
+/// The error union every admin operation can fail with.
+/// `PasswordChangeRequired` is its own variant because frontends route
+/// on it (open the change-password flow); the payload is the admin name.
+/// `LoginRequired` is the CA no longer honouring the session's login
+/// (expired, or the admin server restarted): the cached login is gone
+/// and the frontend connects again. `InstallIncomplete` is a core
+/// install that is on disk and recorded whose post-install setup did
+/// not finish (it failed, or the operator cancelled it): the machine is
+/// installed, and a frontend never reports it as unchanged.
+/// `Unsupported` is a unix-only operation invoked on another platform.
+type AdminError = [
+  `Admin(string),
+  `Cancelled(string),
+  `InstallIncomplete(string),
+  `LoginRequired(string),
+  `PasswordChangeRequired(string),
+  `Unsupported(string)
+];
+
+/// A grouped-base32 SPKI fingerprint: the out-of-band code operators
+/// relay and match. `code` is the full grouped text an operator reads
+/// out; `short` is the abbreviated display form.
+type Fingerprint = { code: string, short: string };
+
+/// Which admin server an operation talks to: this host's own (over its
+/// local control socket) or an authenticated remote session.
+type Target;
+
+/// This host's own admin server as a target, over its local control
+/// socket (unix only). Discovers the admin-server config when
+/// `#cfg_path` is null. Fires per `trigger` delivery.
+val local: fn(?#cfg_path: [string, null], trigger: Any) -> Result<Target, AdminError>;
+
+/// Parse and normalize a fingerprint code an operator typed. The
+/// returned `code` is the canonical grouped form.
+val parse_fingerprint: fn(code: string) -> Result<Fingerprint, `Admin(string)>;
+
+/// The fingerprint's 8x8 identicon as data: which cells are set, and
+/// the (deterministic) color. Rendering is the frontend's job.
+val identicon: fn(fp: Fingerprint) -> Result<{cells: Array<Array<bool>>, color: {r: u8, g: u8, b: u8}}, `Admin(string)>;
+
+/// The confirmed identity of an admin server's CA: what the operator
+/// verifies out of band before anything is trusted.
+type CaIdentity = {
+  fingerprint: Fingerprint,
+  domain: string,
+  roles: Array<string>,
+  server_id: string,
+  ca: bool
+};
+
+/// A netidx admin domain discovered on the local network.
+type AdminDomain = { domain: string, identity: CaIdentity };
+
+/// What a target is: this host's own admin server (its config path),
+/// or a remote session — the server address, the admin it
+/// authenticates, and the CA identity the operator confirmed.
+/// Presentation data for a title or a status line.
+type TargetInfo = [
+  `Local({ cfg_path: string }),
+  `Remote({ server: string, admin: string, identity: CaIdentity })
+];
+
+/// Describe a target.
+val info: fn(t: Target) -> TargetInfo;
+
+/// The interactive-flow protocol: a `Ceremony` and the questions,
+/// answers and progress it exchanges with a frontend.
+mod ceremony;
+
+/// Open an authenticated remote-admin session: the security gesture
+/// (`ConfirmIdentity`), the admin name, and the password arrive as
+/// events unless provided. `#glyph` is a CA fingerprint the operator
+/// already confirmed out of band — an identity that matches it is
+/// accepted without the gesture, one that doesn't is refused. `Done`
+/// carries the session as a `Target`.
+val connect: fn(
+  ?#admin: [string, null],
+  ?#password: [string, null],
+  ?#ca_dir: [string, null],
+  ?#glyph: [Fingerprint, null],
+  server: string
+) -> Result<Ceremony<Target>, AdminError>;
+
+/// What became of the login `logout` acted on: revoked at the CA and
+/// forgotten here; forgotten here only, with why the CA could not be
+/// told; or nothing was cached for this CA.
+type LogoutOutcome = [`Revoked, `NotRevoked(string), `NotCached];
+
+/// End a remote session's login: revoke the cached login for its CA
+/// and forget it, so a later connect asks the password again.
+val logout: fn(t: Target) -> Result<LogoutOutcome, AdminError>;
+
+/// Change an admin's password from scratch — the route when `connect`
+/// fails with `PasswordChangeRequired`: the CA refuses every session
+/// but the one that replaces a reset password, so there is no `Target`
+/// to hand `change_password`. The identity gesture (unless `#glyph`
+/// matches), the admin name, the current password, and the new one
+/// twice arrive as events unless provided. Connect again afterwards.
+val change_password_at: fn(
+  ?#admin: [string, null],
+  ?#password: [string, null],
+  ?#ca_dir: [string, null],
+  ?#glyph: [Fingerprint, null],
+  ?#new_password: [string, null],
+  server: string
+) -> Result<Ceremony<null>, AdminError>;
+
+/// This host's activation units, through the local supervisor.
+mod units;
+
+/// The admin domain's registered servers: their state and drift,
+/// delegation between hierarchies, the read gate, and remote service
+/// control.
+mod servers;
+
+/// The CA's certificate lifecycle: the enrollment queue, approval and
+/// denial, the issued list, and revocation.
+mod certs;
+
+/// A resolver cluster's permissions.
+mod perms;
+
+/// The CA's identity map: groups, identities, and membership.
+mod id_map;
+
+/// The admin roster: role admins, their policies and passwords.
+mod admins;
+
+/// Finding admin servers and admin domains on the local network.
+mod discovery;
+
+/// This host's installs and their lifecycle: install, join, attach
+/// under a parent, restore, uninstall, service registration, renewal,
+/// update, and backup.
+mod install;
+
+/// A CA this host owns: its credentials, auto-approve, recovery
+/// rotation, and external-PKI signing.
+mod ca;
+
+/// The terminal frontend, as Graphix modules.
+mod tui;

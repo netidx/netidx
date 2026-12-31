@@ -1,0 +1,5 @@
+let credentials = 'netidx_admin_ca_credentials;
+let auto_approve = 'netidx_admin_auto_approve;
+let recovery_rotate = 'netidx_admin_recovery_rotate;
+let external_csr = 'netidx_admin_external_csr;
+let external_install = 'netidx_admin_external_install

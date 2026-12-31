@@ -1,5 +1,5 @@
 use super::{
-    auth::{Permissions, UserInfo},
+    auth::{PMap, Permissions, UserInfo},
     secctx::SecCtxDataReadGuard,
 };
 use crate::{
@@ -16,13 +16,16 @@ use bytes::Bytes;
 use immutable_chunkmap::set::Set as ISet;
 use log::debug;
 use nohash::IntMap;
-use poolshark::global::{GPooled, Pool};
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use std::{
     clone::Clone,
     collections::{
-        hash_map::Entry,
         BTreeMap,
-        Bound::{self, Excluded, Included, Unbounded},
+        Bound::{self, Excluded, Unbounded},
+        hash_map::Entry,
     },
     convert::AsRef,
     hash::Hash,
@@ -30,6 +33,7 @@ use std::{
     net::SocketAddr,
     sync::{Arc, LazyLock},
 };
+use triomphe::Arc as TArc;
 
 static SIGNED_PUBS_POOL: LazyLock<Pool<Vec<PublisherRef>>> =
     LazyLock::new(|| Pool::new(100, 100));
@@ -48,20 +52,13 @@ pub(super) const MAX_READ_BATCH: usize = 1_000_000;
 pub(super) const GC_THRESHOLD: usize = 100_000;
 
 fn with_trailing<R, F: FnOnce(&str) -> R>(p: &str, f: F) -> R {
-    use std::{cell::RefCell, fmt::Write};
-    const MAX: usize = 8 * 1024;
-    thread_local! {
-        static TMP: RefCell<String> = RefCell::new(String::new());
+    if p == "/" {
+        return f("/");
     }
-    TMP.with(|tmp| {
-        let mut tmp = tmp.borrow_mut();
-        tmp.clear();
-        if tmp.capacity() > MAX {
-            tmp.shrink_to(MAX)
-        }
-        write!(&mut *tmp, "{}/", p).unwrap();
-        f(&*tmp)
-    })
+    let mut tmp: LPooled<String> = LPooled::take();
+    tmp.push_str(p);
+    tmp.push('/');
+    f(&*tmp)
 }
 
 // We hashcons the address sets because on average a publisher should
@@ -95,20 +92,12 @@ impl<T: 'static + Ord + Clone + Hash> HCSet<T> {
 
     fn add(&mut self, current: &Set<T>, v: T) -> Set<T> {
         let (new, existed) = current.insert(v);
-        if existed {
-            new
-        } else {
-            self.hashcons(new)
-        }
+        if existed { new } else { self.hashcons(new) }
     }
 
     fn remove(&mut self, current: &Set<T>, v: &T) -> Option<Set<T>> {
         let (new, _) = current.remove(v);
-        if new.len() == 0 {
-            None
-        } else {
-            Some(self.hashcons(new))
-        }
+        if new.len() == 0 { None } else { Some(self.hashcons(new)) }
     }
 
     fn gc(&mut self) {
@@ -119,163 +108,37 @@ impl<T: 'static + Ord + Clone + Hash> HCSet<T> {
 
 fn column_path_parts<S: AsRef<str>>(path: &S) -> Option<(&str, &str)> {
     let name = Path::basename(path)?;
-    let root = Path::dirname(Path::dirname(path)?)?;
+    let row = Path::dirname(path)?;
+    let root = Path::dirname(row).unwrap_or("/");
     Some((root, name))
 }
 
-#[derive(Debug)]
-pub(super) struct Store {
-    publishers_by_id: IntMap<PublisherId, Arc<Publisher>>,
-    publishers_by_addr: AHashMap<SocketAddr, PublisherId>,
-    published_by_path: AHashMap<Path, Set<PublisherId>>,
-    flags_by_path: AHashMap<Path, u32>,
-    published_by_id: IntMap<PublisherId, AHashSet<Path>>,
-    published_by_level: IntMap<usize, BTreeMap<Path, Z64>>,
-    columns: AHashMap<Path, AHashMap<Path, Z64>>,
-    defaults: BTreeMap<Path, Set<PublisherId>>,
-    defaults_by_id: IntMap<PublisherId, AHashSet<Path>>,
-    parent: Option<Referral>,
-    children: BTreeMap<Path, Referral>,
-    sets: HCSet<PublisherId>,
+pub(crate) fn check_referral(
+    parent: Option<&Referral>,
+    children: &BTreeMap<Path, Referral>,
+    path: &Path,
+) -> Option<Referral> {
+    if let Some(r) = parent {
+        if !Path::is_parent(&r.path, path) {
+            return Some(Referral {
+                path: Path::from("/"),
+                ttl: r.ttl,
+                addrs: r.addrs.clone(),
+            });
+        }
+    }
+    Path::find_ancestor(children, path).map(|(_, r)| r.clone())
 }
 
-impl Store {
-    pub(super) fn new(
-        parent: Option<Referral>,
-        children: BTreeMap<Path, Referral>,
-    ) -> Self {
-        let mut t = Store {
-            publishers_by_id: IntMap::default(),
-            publishers_by_addr: AHashMap::default(),
-            published_by_path: AHashMap::default(),
-            flags_by_path: AHashMap::default(),
-            published_by_id: IntMap::default(),
-            published_by_level: IntMap::default(),
-            columns: AHashMap::new(),
-            defaults: BTreeMap::new(),
-            defaults_by_id: IntMap::default(),
-            parent,
-            children,
-            sets: HCSet::new(),
-        };
-        let children = t.children.keys().cloned().collect::<Vec<_>>();
-        for child in children {
-            // since we want child to be in levels as well as
-            // dirname(child) we add a fake level below child. This
-            // will never be seen, since all requests for any path
-            // under child result in a referral, and anyway it won't
-            // even be added anywhere.
-            t.add_parents(child.append("z").as_ref());
-        }
-        t
-    }
+#[derive(Debug, Clone)]
+pub(super) struct Referrals {
+    pub(super) parent: Option<Referral>,
+    pub(super) children: BTreeMap<Path, Referral>,
+}
 
-    pub(crate) fn shrink_to_fit(&mut self) {
-        self.publishers_by_id.shrink_to_fit();
-        self.publishers_by_addr.shrink_to_fit();
-        self.published_by_path.shrink_to_fit();
-        self.flags_by_path.shrink_to_fit();
-        self.published_by_id.shrink_to_fit();
-        for v in self.published_by_id.values_mut() {
-            v.shrink_to_fit()
-        }
-        self.published_by_level.shrink_to_fit();
-        self.columns.shrink_to_fit();
-        for v in self.columns.values_mut() {
-            v.shrink_to_fit()
-        }
-        self.defaults_by_id.shrink_to_fit();
-        for v in self.defaults_by_id.values_mut() {
-            v.shrink_to_fit();
-        }
-        self.sets.gc()
-    }
-
-    fn remove_parents(&mut self, mut p: &str) {
-        let mut save = false;
-        loop {
-            let n = Path::levels(p);
-            if !save {
-                save = p == "/"
-                    || self.published_by_path.contains_key(p)
-                    || self.defaults.contains_key(p)
-                    || self.children.contains_key(p)
-                    || with_trailing(p, |tmp| {
-                        self.published_by_level
-                            .get(&(n + 1))
-                            .map(|l| {
-                                let mut r = l.range::<str, (Bound<&str>, Bound<&str>)>((
-                                    Excluded(tmp),
-                                    Unbounded,
-                                ));
-                                r.next()
-                                    .map(|(o, _)| Path::is_parent(p, o))
-                                    .unwrap_or(false)
-                            })
-                            .unwrap_or(false)
-                    });
-            }
-            if save {
-                let m = self.published_by_level.entry(n).or_insert_with(BTreeMap::new);
-                if let Some(cn) = m.get_mut(p) {
-                    **cn += 1;
-                }
-            } else {
-                if let Some(l) = self.published_by_level.get_mut(&n) {
-                    l.remove(p);
-                    if l.is_empty() {
-                        self.published_by_level.remove(&n);
-                    }
-                }
-            }
-            if p == "/" {
-                break;
-            }
-            p = Path::dirname(p).unwrap_or("/");
-        }
-    }
-
-    fn add_parents(&mut self, mut p: &str) {
-        loop {
-            p = Path::dirname(p).unwrap_or("/");
-            let n = Path::levels(p);
-            let l = self.published_by_level.entry(n).or_insert_with(BTreeMap::new);
-            match l.get_mut(p) {
-                Some(cn) => {
-                    **cn += 1;
-                }
-                None => {
-                    l.insert(Path::from(String::from(p)), Z64(1));
-                }
-            }
-            if p == "/" {
-                break;
-            }
-        }
-    }
-
+impl Referrals {
     pub(super) fn check_referral(&self, path: &Path) -> Option<Referral> {
-        if let Some(r) = self.parent.as_ref() {
-            if !Path::is_parent(&r.path, path) {
-                return Some(Referral {
-                    path: Path::from("/"),
-                    ttl: r.ttl,
-                    addrs: r.addrs.clone(),
-                });
-            }
-        }
-        let r = self
-            .children
-            .range::<str, (Bound<&str>, Bound<&str>)>((
-                Unbounded,
-                Included(path.as_ref()),
-            ))
-            .next_back();
-        match r {
-            None => None,
-            Some((p, r)) if Path::is_parent(p, path) => Some(r.clone()),
-            Some(_) => None,
-        }
+        check_referral(self.parent.as_ref(), &self.children, path)
     }
 
     pub(super) fn referrals_in_scope<T: AsRef<str> + ?Sized>(
@@ -301,6 +164,175 @@ impl Store {
                 refs.push(r.clone())
             }
         }
+    }
+
+    /// Update referral addresses and TTLs in a fresh snapshot while keeping
+    /// the startup tree shape (parent path and set of child paths).
+    pub(super) fn updated(
+        &self,
+        parent: Option<Referral>,
+        children: &BTreeMap<Path, Referral>,
+    ) -> Self {
+        let mut next_parent = self.parent.clone();
+        if let (Some(current), Some(next)) = (next_parent.as_mut(), parent.as_ref())
+            && current.path == next.path
+        {
+            current.ttl = next.ttl;
+            current.addrs = next.addrs.clone();
+        }
+        let mut next_children = self.children.clone();
+        for (path, next) in children.iter() {
+            if let Some(current) = next_children.get_mut(path) {
+                current.ttl = next.ttl;
+                current.addrs = next.addrs.clone();
+            }
+        }
+        Referrals { parent: next_parent, children: next_children }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Store {
+    publishers_by_id: IntMap<PublisherId, Arc<Publisher>>,
+    publishers_by_addr: AHashMap<SocketAddr, PublisherId>,
+    published_by_path: AHashMap<Path, Set<PublisherId>>,
+    flags_by_path: AHashMap<Path, u32>,
+    published_by_id: IntMap<PublisherId, AHashSet<Path>>,
+    published_by_level: IntMap<usize, BTreeMap<Path, Z64>>,
+    columns: AHashMap<Path, AHashMap<Path, Z64>>,
+    defaults: BTreeMap<Path, Set<PublisherId>>,
+    defaults_by_id: IntMap<PublisherId, AHashSet<Path>>,
+    referrals: TArc<Referrals>,
+    sets: HCSet<PublisherId>,
+    next_change_nr: u64,
+}
+
+impl Store {
+    #[cfg(test)]
+    pub(super) fn new(
+        parent: Option<Referral>,
+        children: BTreeMap<Path, Referral>,
+    ) -> Self {
+        Self::with_referrals(TArc::new(Referrals { parent, children }))
+    }
+
+    pub(super) fn with_referrals(referrals: TArc<Referrals>) -> Self {
+        let mut t = Store {
+            publishers_by_id: IntMap::default(),
+            publishers_by_addr: AHashMap::default(),
+            published_by_path: AHashMap::default(),
+            flags_by_path: AHashMap::default(),
+            published_by_id: IntMap::default(),
+            published_by_level: IntMap::default(),
+            columns: AHashMap::new(),
+            defaults: BTreeMap::new(),
+            defaults_by_id: IntMap::default(),
+            referrals,
+            sets: HCSet::new(),
+            next_change_nr: 0,
+        };
+        let children = t.referrals.children.keys().cloned().collect::<Vec<_>>();
+        for child in children {
+            // since we want child to be in levels as well as
+            // dirname(child) we add a fake level below child. This
+            // will never be seen, since all requests for any path
+            // under child result in a referral, and anyway it won't
+            // even be added anywhere.
+            let cn = t.next_cn();
+            t.add_parents(child.append("z").as_ref(), cn);
+        }
+        t
+    }
+
+    fn next_cn(&mut self) -> Z64 {
+        self.next_change_nr += 1;
+        Z64(self.next_change_nr)
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.publishers_by_id.shrink_to_fit();
+        self.publishers_by_addr.shrink_to_fit();
+        self.published_by_path.shrink_to_fit();
+        self.flags_by_path.shrink_to_fit();
+        self.published_by_id.shrink_to_fit();
+        for v in self.published_by_id.values_mut() {
+            v.shrink_to_fit()
+        }
+        self.published_by_level.shrink_to_fit();
+        self.columns.shrink_to_fit();
+        for v in self.columns.values_mut() {
+            v.shrink_to_fit()
+        }
+        self.defaults_by_id.shrink_to_fit();
+        for v in self.defaults_by_id.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.sets.gc()
+    }
+
+    fn remove_parents(&mut self, mut p: &str, cn: Z64) {
+        let mut save = false;
+        loop {
+            let n = Path::levels(p);
+            if !save {
+                save = p == "/"
+                    || self.published_by_path.contains_key(p)
+                    || self.defaults.contains_key(p)
+                    || self.referrals.children.contains_key(p)
+                    || with_trailing(p, |tmp| {
+                        self.published_by_level
+                            .get(&(n + 1))
+                            .map(|l| {
+                                let mut r = l.range::<str, (Bound<&str>, Bound<&str>)>((
+                                    Excluded(tmp),
+                                    Unbounded,
+                                ));
+                                r.next()
+                                    .map(|(o, _)| Path::is_parent(p, o))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    });
+            }
+            if save {
+                let m = self.published_by_level.entry(n).or_insert_with(BTreeMap::new);
+                if let Some(cur) = m.get_mut(p) {
+                    *cur = cn;
+                }
+            } else {
+                if let Some(l) = self.published_by_level.get_mut(&n) {
+                    l.remove(p);
+                    if l.is_empty() {
+                        self.published_by_level.remove(&n);
+                    }
+                }
+            }
+            if p == "/" {
+                break;
+            }
+            p = Path::dirname(p).unwrap_or("/");
+        }
+    }
+
+    fn add_parents(&mut self, mut p: &str, cn: Z64) {
+        while p != "/" {
+            p = Path::dirname(p).unwrap_or("/");
+            let n = Path::levels(p);
+            let l = self.published_by_level.entry(n).or_insert_with(BTreeMap::new);
+            match l.get_mut(p) {
+                Some(cur) => {
+                    *cur = cn;
+                }
+                None => {
+                    l.insert(Path::from_str(p), cn);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_referral(&self, path: &Path) -> Option<Referral> {
+        self.referrals.check_referral(path)
     }
 
     fn add_column<S: AsRef<str>>(&mut self, path: &S) {
@@ -391,15 +423,13 @@ impl Store {
             self.flags_by_path.insert(path.clone(), flags);
         }
         if up {
-            self.add_parents(path.as_ref());
+            let cn = self.next_cn();
+            self.add_parents(path.as_ref(), cn);
             let n = Path::levels(path.as_ref());
-            let cn = self
-                .published_by_level
+            self.published_by_level
                 .entry(n)
                 .or_insert_with(BTreeMap::new)
-                .entry(path.clone())
-                .or_insert(Z64(0));
-            **cn += 1;
+                .insert(path, cn);
         }
     }
 
@@ -472,22 +502,12 @@ impl Store {
             }
         };
         if up {
-            self.remove_parents(path.as_ref());
-            let n = Path::levels(path.as_ref());
-            let cn = self
-                .published_by_level
-                .entry(n)
-                .or_insert_with(BTreeMap::new)
-                .entry(path.clone())
-                .or_insert(Z64(0));
-            **cn += 1;
+            let cn = self.next_cn();
+            self.remove_parents(path.as_ref(), cn);
             if !self.published_by_path.contains_key(&path)
                 && !self.defaults.contains_key(&path)
             {
                 self.flags_by_path.remove(&path);
-                if let Some(s) = self.published_by_level.get_mut(&n) {
-                    s.remove(&path);
-                };
             }
             if !self.defaults_by_id.contains_key(&publisher.id)
                 && !self.published_by_id.contains_key(&publisher.id)
@@ -519,63 +539,43 @@ impl Store {
         self.flags_by_path.get(path).copied().unwrap_or(0)
     }
 
-    fn record_publisher(
+    /// The publishers of `path`, with those of the nearest default publisher's base at or
+    /// above it. `publisher` is given what each published and the right that takes, and
+    /// one it answers `None` for is as good as absent.
+    fn find_publishers(
         &self,
-        sec: Option<(&SecCtxDataReadGuard, &UserInfo)>,
-        publishers: &mut IntMap<PublisherId, Publisher>,
-        id: &PublisherId,
-    ) {
-        publishers.entry(*id).or_insert_with(|| {
-            let mut pb = (*self.publishers_by_id[id]).clone();
-            if let Some((sec, uifo)) = sec {
-                let secret = match sec {
-                    SecCtxDataReadGuard::Anonymous => None,
-                    SecCtxDataReadGuard::Local(sec) => sec.secret(id),
-                    SecCtxDataReadGuard::Krb5(sec) => sec.secret(id),
-                    SecCtxDataReadGuard::Tls(sec) => sec.secret(id),
-                };
-                let user_info = uifo.user_info.clone();
-                if let (Some(secret), Some(mut user_info)) = (secret, user_info) {
-                    let token = utils::make_sha3_token(
-                        iter::once(&secret.to_be_bytes()[..])
-                            .chain(iter::once(user_info.name.as_bytes()))
-                            .chain(iter::once(user_info.primary_group.as_bytes()))
-                            .chain(user_info.groups.iter().map(|s| s.as_bytes())),
-                    );
-                    user_info.token = token;
-                    pb.user_info = Some(user_info);
+        path: &Path,
+        mut publisher: impl FnMut(PublisherId, &str, Permissions) -> Option<PublisherRef>,
+    ) -> (u32, GPooled<Vec<PublisherRef>>) {
+        let mut pubs = SIGNED_PUBS_POOL.take();
+        let mut flags = 0;
+        for (base, ids) in Path::ancestors(&self.defaults, path) {
+            pubs.extend(
+                ids.into_iter()
+                    .filter_map(|id| publisher(*id, base, Permissions::PUBLISH_DEFAULT)),
+            );
+            if !pubs.is_empty() {
+                flags = self.get_flags(base);
+                break;
+            }
+        }
+        if let Some(ids) = self.published_by_path.get(path) {
+            let mut here = ids
+                .into_iter()
+                .filter_map(|id| publisher(*id, path, Permissions::PUBLISH))
+                .peekable();
+            if here.peek().is_some() {
+                flags = self.get_flags(path);
+                if pubs.is_empty() {
+                    pubs.extend(here)
+                } else {
+                    let mut by_id = BY_ID_POOL.take();
+                    by_id.extend(pubs.drain(..).chain(here).map(|r| (r.id, r)));
+                    pubs.extend(by_id.drain().map(|(_, r)| r));
                 }
             }
-            pb
-        });
-    }
-
-    fn resolve_default(
-        &self,
-        sec: Option<(&SecCtxDataReadGuard, &UserInfo)>,
-        publishers: &mut IntMap<PublisherId, Publisher>,
-        path: &Path,
-    ) -> (u32, GPooled<Vec<PublisherRef>>) {
-        let default = self
-            .defaults
-            .range::<str, (Bound<&str>, Bound<&str>)>((
-                Unbounded,
-                Included(path.as_ref()),
-            ))
-            .next_back();
-        match default {
-            None => (0, SIGNED_PUBS_POOL.take()),
-            Some((p, ids)) if Path::is_parent(p, path) => {
-                let mut pubs = SIGNED_PUBS_POOL.take();
-                let refs = ids.into_iter().map(|id| {
-                    self.record_publisher(sec, publishers, id);
-                    PublisherRef { id: *id, token: Bytes::new() }
-                });
-                pubs.extend(refs);
-                (self.get_flags(p.as_ref()), pubs)
-            }
-            Some(_) => (0, SIGNED_PUBS_POOL.take()),
         }
+        (flags, pubs)
     }
 
     pub(super) fn resolve(
@@ -583,86 +583,50 @@ impl Store {
         publishers: &mut IntMap<PublisherId, Publisher>,
         path: &Path,
     ) -> (u32, GPooled<Vec<PublisherRef>>) {
-        let (flags, mut pubs) = self.resolve_default(None, publishers, path);
-        let flags = match self.published_by_path.get(path.as_ref()) {
-            None => flags,
-            Some(ids) => {
-                if pubs.len() == 0 {
-                    pubs.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(None, publishers, id);
-                        PublisherRef { id: *id, token: Bytes::new() }
-                    }));
-                    self.get_flags(path.as_ref())
-                } else {
-                    let mut by_id = BY_ID_POOL.take();
-                    by_id.extend(pubs.drain(..).map(|r| (r.id, r)));
-                    by_id.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(None, publishers, id);
-                        (*id, PublisherRef { id: *id, token: Bytes::new() })
-                    }));
-                    pubs.extend(by_id.drain().map(|(_, r)| r));
-                    self.get_flags(path.as_ref())
-                }
-            }
-        };
-        (flags, pubs)
+        self.find_publishers(path, |id, _, _| {
+            publishers.entry(id).or_insert_with(|| (*self.publishers_by_id[&id]).clone());
+            Some(PublisherRef { id, token: Bytes::new() })
+        })
     }
 
+    /// Leaves out a publisher that may no longer publish what it has here. The right may
+    /// come back, so what it published stays in the store.
     pub(super) fn resolve_and_sign(
         &self,
         publishers: &mut IntMap<PublisherId, Publisher>,
         sec: &SecCtxDataReadGuard,
+        pmap: &PMap,
         uifo: &UserInfo,
         now: u64,
         perm: Permissions,
         path: &Path,
     ) -> (u32, GPooled<Vec<PublisherRef>>) {
-        let sign = |id: PublisherId| {
-            let secret = match sec {
-                SecCtxDataReadGuard::Anonymous => None,
-                SecCtxDataReadGuard::Local(sec) => sec.secret(&id),
-                SecCtxDataReadGuard::Krb5(sec) => sec.secret(&id),
-                SecCtxDataReadGuard::Tls(sec) => sec.secret(&id),
-            };
-            match secret {
-                None => PublisherRef { id, token: Bytes::new() },
-                Some(secret) => PublisherRef {
-                    id,
-                    token: utils::make_sha3_token([
-                        &secret.to_be_bytes(),
-                        &now.to_be_bytes()[..],
-                        &perm.bits().to_be_bytes(),
-                        path.as_bytes(),
-                    ]),
-                },
+        self.find_publishers(path, |id, at, right| {
+            let (secret, user) = sec.publisher(&id);
+            if !pmap.allowed(at, right, user) {
+                return None;
             }
-        };
-        let (flags, mut pubs) = self.resolve_default(Some((sec, uifo)), publishers, path);
-        for i in 0..pubs.len() {
-            pubs[i] = sign(pubs[i].id);
-        }
-        let flags = match self.published_by_path.get(&*path) {
-            None => flags,
-            Some(ids) => {
-                if pubs.len() == 0 {
-                    pubs.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(Some((sec, uifo)), publishers, id);
-                        sign(*id)
-                    }));
-                    self.get_flags(&*path)
-                } else {
-                    let mut by_id = BY_ID_POOL.take();
-                    by_id.extend(pubs.drain(..).map(|r| (r.id, r)));
-                    by_id.extend(ids.into_iter().map(|id| {
-                        self.record_publisher(Some((sec, uifo)), publishers, id);
-                        (*id, sign(*id))
-                    }));
-                    pubs.extend(by_id.drain().map(|(_, r)| r));
-                    self.get_flags(&*path)
+            publishers.entry(id).or_insert_with(|| {
+                let mut pb = (*self.publishers_by_id[&id]).clone();
+                if let (Some(secret), Some(mut user_info)) =
+                    (secret, uifo.user_info.clone())
+                {
+                    user_info.sign(secret, now);
+                    pb.user_info = Some(user_info);
                 }
-            }
-        };
-        (flags, pubs)
+                pb
+            });
+            let token = match secret {
+                None => Bytes::new(),
+                Some(secret) => utils::make_sha3_token([
+                    &secret.to_be_bytes(),
+                    &now.to_be_bytes()[..],
+                    &perm.bits().to_be_bytes(),
+                    path.as_bytes(),
+                ]),
+            };
+            Some(PublisherRef { id, token })
+        })
     }
 
     pub(super) fn list(&self, parent: &Path) -> GPooled<Vec<Path>> {
@@ -685,41 +649,82 @@ impl Store {
     }
 
     pub(super) fn list_matching(&self, pat: &GlobSet) -> GPooled<Vec<Path>> {
+        // `GlobSet` sorts globs by `base()` ascending. A base `prev_base` can
+        // still be a parent of `base` or a later base while `base` starts with
+        // `prev_base` and the following byte is `<= '/'` (e.g. `'-'` < `'/'`,
+        // so `/a-b` sorts between `/a` and `/a/c`).
+        fn may_match_later(prev_base: &str, base: &str) -> bool {
+            prev_base == "/"
+                || (base.starts_with(prev_base)
+                    && (base.len() == prev_base.len()
+                        || base.as_bytes()[prev_base.len()] <= b'/'))
+        }
+        fn max_scope(a: Scope, b: Scope) -> Scope {
+            match (a, b) {
+                (Scope::Subtree, _) | (_, Scope::Subtree) => Scope::Subtree,
+                (Scope::Finite(x), Scope::Finite(y)) => Scope::Finite(x.max(y)),
+            }
+        }
         let mut paths = PATH_POOL.take();
-        let mut cur: Option<&str> = None;
-        for glob in pat.iter() {
-            if !cur.map(|p| Path::is_parent(p, glob.base())).unwrap_or(false) {
-                let base = glob.base();
-                let mut n = Path::levels(base) + 1;
-                with_trailing(&*base, |tmp| {
-                    while glob.scope().contains(n) {
-                        match self.published_by_level.get(&n) {
-                            None => break,
-                            Some(l) => {
-                                let iter = l
-                                    .range::<str, (Bound<&str>, Bound<&str>)>((
-                                        Excluded(tmp),
-                                        Unbounded,
-                                    ))
-                                    .map(|(p, _)| p)
-                                    .take_while(move |p| Path::is_parent(base, p));
-                                for path in iter {
-                                    let dn = Path::dirname(path).unwrap_or("/");
-                                    if pat.is_match(path)
-                                        && !self.children.contains_key(dn)
-                                        && (!pat.published_only()
-                                            || self.published_by_path.contains_key(path))
-                                    {
-                                        paths.push(path.clone());
-                                    }
+        let mut scanned: LPooled<Vec<(usize, Scope)>> = LPooled::take();
+        for (idx, glob) in pat.iter().enumerate() {
+            let base = glob.base();
+            let mut covered = Scope::Finite(Path::levels(base));
+            let mut same_base = None;
+            scanned.retain(|&(i, _)| may_match_later(pat[i].base(), base));
+            for (pos, &(i, scope)) in scanned.iter().enumerate() {
+                let prev = pat[i].base();
+                if Path::is_parent(prev, base) {
+                    covered = max_scope(covered, scope);
+                    if prev == base {
+                        same_base = Some(pos);
+                    }
+                }
+            }
+            let Some(mut n) = (match covered {
+                Scope::Subtree => None,
+                Scope::Finite(done) => done.checked_add(1),
+            }) else {
+                continue;
+            };
+            if !glob.scope().contains(n) {
+                continue;
+            }
+            with_trailing(base, |tmp| {
+                while glob.scope().contains(n) {
+                    match self.published_by_level.get(&n) {
+                        None => break,
+                        Some(l) => {
+                            let iter = l
+                                .range::<str, (Bound<&str>, Bound<&str>)>((
+                                    Excluded(tmp),
+                                    Unbounded,
+                                ))
+                                .map(|(p, _)| p)
+                                .take_while(move |p| Path::is_parent(base, p));
+                            for path in iter {
+                                let dn = Path::dirname(path).unwrap_or("/");
+                                if pat.is_match(path)
+                                    && !self.referrals.children.contains_key(dn)
+                                    && (!pat.published_only()
+                                        || self.published_by_path.contains_key(path))
+                                {
+                                    paths.push(path.clone());
                                 }
                             }
                         }
-                        n += 1;
                     }
-                })
+                    n += 1;
+                }
+            });
+            if idx + 1 < pat.len() {
+                match same_base {
+                    Some(pos) => {
+                        scanned[pos].1 = max_scope(scanned[pos].1, *glob.scope())
+                    }
+                    None => scanned.push((idx, *glob.scope())),
+                }
             }
-            cur = Some(glob.base());
         }
         paths
     }

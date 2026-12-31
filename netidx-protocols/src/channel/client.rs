@@ -1,4 +1,5 @@
-use anyhow::{anyhow, Result};
+use super::HANDSHAKE_TIMEOUT;
+use anyhow::{Result, anyhow};
 use futures::{channel::mpsc, prelude::*};
 use netidx::{
     path::Path,
@@ -25,14 +26,14 @@ impl Receiver {
     ) -> Result<()> {
         match r {
             None => {
-                dead.store(true, Ordering::Relaxed);
+                dead.store(true, Ordering::Release);
                 bail!("connection is dead")
             }
             Some(mut batch) => {
                 for (_, ev) in batch.drain(..) {
                     match ev {
                         Event::Update(v) => self.queued.push_back(v),
-                        Event::Unsubscribed => dead.store(true, Ordering::Relaxed),
+                        Event::Unsubscribed => dead.store(true, Ordering::Release),
                     }
                 }
             }
@@ -41,15 +42,22 @@ impl Receiver {
     }
 
     async fn fill_queue(&mut self, dead: &AtomicBool) -> Result<()> {
-        self.try_fill_queue(dead)?;
-        if self.queued.len() == 0 {
-            if dead.load(Ordering::Relaxed) {
+        loop {
+            // dead before the drain, so the drain saw everything the
+            // connection put in the channel before it died
+            let gone = dead.load(Ordering::Acquire);
+            self.try_fill_queue(dead)?;
+            if self.queued.len() > 0 {
+                break Ok(());
+            }
+            if gone {
                 bail!("connection is dead")
             }
-            let r = self.updates.next().await;
-            self.fill_from_channel(dead, r)?
+            if !dead.load(Ordering::Acquire) {
+                let r = self.updates.next().await;
+                self.fill_from_channel(dead, r)?
+            }
         }
-        Ok(())
     }
 
     fn try_fill_queue(&mut self, dead: &AtomicBool) -> Result<()> {
@@ -82,7 +90,7 @@ pub struct Connection {
 
 impl Connection {
     async fn connect_singleton(subscriber: &Subscriber, path: Path) -> Result<Self> {
-        let to = Duration::from_secs(15);
+        let to = HANDSHAKE_TIMEOUT;
         let (tx, rx) = mpsc::channel(5);
         let mut n = 0;
         let f = UpdatesFlags::empty();
@@ -114,7 +122,7 @@ impl Connection {
             receiver: Mutex::new(Receiver { updates: rx, queued: VecDeque::new() }),
         };
         con.send(Value::from("ready"))?;
-        match time::timeout(Duration::from_secs(15), con.recv_one()).await {
+        match time::timeout(to, con.recv_one()).await {
             Err(_) => bail!("timeout waiting for channel handshake"),
             Ok(Err(e)) => return Err(e),
             Ok(Ok(Value::String(s))) if &*s == "connection" => (),
@@ -124,7 +132,7 @@ impl Connection {
             }
             Ok(Ok(v)) => bail!("channel handshake, expected \"connection\" got {}", v),
         }
-        match time::timeout(Duration::from_secs(15), con.recv_one()).await {
+        match time::timeout(to, con.recv_one()).await {
             Err(_) => bail!("timeout waiting for channel handshake"),
             Ok(Err(e)) => return Err(e),
             Ok(Ok(Value::String(s))) if &*s == "ready" => con.send(Value::from("go"))?,
@@ -136,7 +144,7 @@ impl Connection {
     /// Connect to the endpoint at the specified path. The endpoint
     /// may be either a listener or a singleton.
     pub async fn connect(subscriber: &Subscriber, path: Path) -> Result<Self> {
-        let to = Duration::from_secs(15);
+        let to = HANDSHAKE_TIMEOUT;
         let acceptor = subscriber.subscribe(path.clone());
         time::timeout(to, acceptor.wait_subscribed()).await??;
         match acceptor.last() {
@@ -189,7 +197,7 @@ impl Connection {
     pub async fn flush(&self) -> Result<()> {
         self.check_dead()?;
         let r = self.con.flush().await.map_err(|_| {
-            self.dead.store(true, Ordering::Relaxed);
+            self.dead.store(true, Ordering::Release);
             anyhow!("connection is dead")
         });
         self.dirty.store(false, Ordering::Relaxed);
@@ -203,10 +211,7 @@ impl Connection {
         loop {
             match recv.queued.pop_front() {
                 Some(v) => break Ok(v),
-                None => {
-                    self.check_dead()?;
-                    recv.fill_queue(&self.dead).await?
-                }
+                None => recv.fill_queue(&self.dead).await?,
             }
         }
     }
@@ -226,15 +231,8 @@ impl Connection {
     /// put them in the specified data structure.
     pub async fn recv(&self, dst: &mut impl Extend<Value>) -> Result<()> {
         let mut recv = self.receiver.lock().await;
-        recv.try_fill_queue(&self.dead)?;
-        loop {
-            if recv.queued.len() > 0 {
-                break Ok(dst.extend(recv.queued.drain(..)));
-            } else {
-                self.check_dead()?;
-                recv.fill_queue(&self.dead).await?
-            }
-        }
+        recv.fill_queue(&self.dead).await?;
+        Ok(dst.extend(recv.queued.drain(..)))
     }
 
     /// Receive all messages that are available now, but don't wait

@@ -1,12 +1,15 @@
 use anyhow::Result;
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
-use globset;
+use globset::{self, GlobBuilder};
 use netidx_core::{
     pack::{Pack, PackError},
     path::Path,
 };
-use poolshark::global::{GPooled, Pool};
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use smallvec::SmallVec;
 use std::{
     cmp::{Eq, PartialEq},
@@ -32,6 +35,32 @@ impl Scope {
     }
 }
 
+/// What stands for a `\` or a `/` that is part of a name when a pattern is matched with a
+/// path. globset takes every `/` for a separator, and on Windows every `\` too.
+const BACKSLASH: char = '\u{1}';
+const SLASH: char = '\u{2}';
+/// What stands for either of those two where it is itself part of a name. So a glob can't
+/// tell the three apart, but it never takes one for a `\` or a `/`.
+const CONTROL: char = '\u{3}';
+
+/// Append `s`, which is a pattern or a path, to `buf` as globset has to see it. `lone` is
+/// what becomes of a `\` that is before neither a `/` nor a `\`.
+fn encode_names(s: &str, lone: char, buf: &mut String) {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        let next = chars.as_str();
+        buf.push(match c {
+            BACKSLASH | SLASH => CONTROL,
+            '\\' if next.starts_with(['/', '\\']) => match chars.next() {
+                Some('/') => SLASH,
+                _ => BACKSLASH,
+            },
+            '\\' => lone,
+            c => c,
+        })
+    }
+}
+
 /// Unix style globs for matching paths in the resolver.
 ///
 /// All common unix globing features are supported.
@@ -43,8 +72,9 @@ impl Scope {
 /// bar, and any path starting with /foo/bar.
 /// * {a, b}, matches a or b where a and b are glob patterns, {} can't be nested however.
 /// * \[ab\], \[!ab\], matches respectively the char a or b, and any char but a or b.
-/// * any of the above metacharacters can be escaped with a \, a
-/// literal \ may be produced with \\.
+/// * any of the above metacharacters can be escaped with a \\
+/// * a / or a \ that is part of a name is written as it is in the path,
+/// \\/ or \\\\. Neither is a path separator, so ? and \* match them.
 ///
 /// e.g.
 /// `/solar/{stats,settings}/*` -> all leaf paths under /solar/stats or /solar/settings.
@@ -122,7 +152,12 @@ impl Glob {
             } else {
                 Scope::Finite(Path::levels(&raw))
             };
-        let glob = globset::Glob::new(&*raw)?;
+        let mut pat: LPooled<String> = LPooled::take();
+        encode_names(&raw, '\\', &mut pat);
+        let glob = GlobBuilder::new(&pat)
+            .literal_separator(true)
+            .backslash_escape(true)
+            .build()?;
         Ok(Glob { raw, base, scope, glob })
     }
 
@@ -134,10 +169,13 @@ impl Glob {
         &self.scope
     }
 
+    /// The pattern as [`GlobSet::is_match`] uses it. By itself it does not match a path
+    /// that contains a `\`.
     pub fn glob(&self) -> &globset::Glob {
         &self.glob
     }
 
+    /// See [`Glob::glob`]
     pub fn into_glob(self) -> globset::Glob {
         self.glob
     }
@@ -280,7 +318,13 @@ impl GlobSet {
     }
 
     pub fn is_match(&self, path: &Path) -> bool {
-        self.0.glob.is_match(path.as_ref())
+        const ENCODED: [u8; 3] = [b'\\', BACKSLASH as u8, SLASH as u8];
+        if !path.bytes().any(|b| ENCODED.contains(&b)) {
+            return self.0.glob.is_match(&**path);
+        }
+        let mut encoded: LPooled<String> = LPooled::take();
+        encode_names(path, BACKSLASH, &mut encoded);
+        self.0.glob.is_match(&**encoded)
     }
 
     pub fn published_only(&self) -> bool {
@@ -346,5 +390,106 @@ impl Pack for GlobSet {
         raw.sort_unstable_by(|g0, g1| g0.base().cmp(g1.base()));
         let glob = builder.build().map_err(|_| PackError::InvalidFormat)?;
         Ok(GlobSet(Arc::new(GlobSetInner { raw, published_only, glob })))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use proptest::{collection::vec, prelude::*};
+
+    fn matches(pat: &str, path: &str) -> bool {
+        let set = GlobSet::new(true, [Glob::new(pat.into()).unwrap()]).unwrap();
+        set.is_match(&Path::from(ArcStr::from(path)))
+    }
+
+    #[test]
+    fn what_a_glob_matches() {
+        for (pat, path, expected) in [
+            ("/a/*", "/a/b", true),
+            ("/a/*", "/a/b/c", false),
+            ("/a/*/c", "/a/b/c", true),
+            ("/a/*/c", "/a/b/x/c", false),
+            ("/a/b*", "/a/bcd", true),
+            ("/a/b*", "/a/b/c", false),
+            ("/a/**", "/a/b/c", true),
+            ("/a/**/d", "/a/d", true),
+            ("/a/**/d", "/a/b/c/d", true),
+            ("/a/*/x/**", "/a/b/x/1/2", true),
+            ("/a/*/x/**", "/a/b/c/x/1", false),
+            ("/a/{b,c*}/d", "/a/cc/d", true),
+            ("/a/{b,c*}/d", "/a/c/c/d", false),
+            ("/a?b", "/axb", true),
+            ("/a?b", "/a/b", false),
+            ("/a[!x]b", "/a/b", false),
+            ("/a[!x]b", "/ayb", true),
+            (r"/a/b\*c", "/a/b*c", true),
+            (r"/a/b\*c", "/a/bxc", false),
+            // a name with a separator in it is one name
+            ("/users/*", r"/users/root\/srv", true),
+            ("/users/*/x", r"/users/root\/srv/x", true),
+            ("/users/*", r"/users/root\/srv/x", false),
+            ("/users/root*", r"/users/root\/srv", true),
+            ("/users/root?srv", r"/users/root\/srv", true),
+            ("/users/root/*", r"/users/root\/srv", false),
+            (r"/users/root\/srv/*", r"/users/root\/srv/x", true),
+            (r"/users/root\/*", r"/users/root\/srv", true),
+            (r"/users/root\/srv", "/users/root/srv", false),
+            // a name with a \ in it, that may be the last of the name
+            ("/users/*", r"/users/AD\\eric", true),
+            (r"/users/AD\\eric/*", r"/users/AD\\eric/x", true),
+            (r"/users/AD\\*", r"/users/AD\\eric", true),
+            (r"/users/AD\\*", "/users/ADeric", false),
+            ("/users/*", r"/users/AD\\/x", false),
+            ("/users/*/x", r"/users/AD\\/x", true),
+            // one that nobody escaped
+            ("/users/*", r"/users/AD\eric", true),
+            (r"/users/AD\\eric", r"/users/AD\eric", true),
+            // a control character is not an escaped separator
+            ("/a/\u{1}", "/a/\u{1}", true),
+            ("/a/\u{1}", r"/a/\\", false),
+            (r"/a/\\", "/a/\u{1}", false),
+            ("/a/x\u{2}", r"/a/x\/", false),
+            (r"/a/x\/", "/a/x\u{2}", false),
+            ("/a/x?", "/a/x\u{2}", true),
+            ("/a/*/y", "/a/\u{1}\u{2}/y", true),
+        ] {
+            assert_eq!(matches(pat, path), expected, "{pat} with {path}");
+        }
+    }
+
+    /// globset does not match a last name that is `..`
+    fn name() -> impl Strategy<Value = String> {
+        "[ab/\\\\*?.é\u{2}-]{1,4}".prop_filter("is ..", |n| n != "..")
+    }
+
+    fn path(names: &[String]) -> String {
+        names.iter().map(|n| format!("/{}", Path::escape(n))).collect()
+    }
+
+    /// the pattern for exactly `path`
+    fn literal(path: &str) -> String {
+        path.replace('*', r"\*").replace('?', r"\?")
+    }
+
+    proptest! {
+        #[test]
+        fn a_star_is_any_one_name(names in vec(name(), 1..5), at: prop::sample::Index) {
+            let at = at.index(names.len());
+            let (path, before) = (path(&names), literal(&path(&names[..at])));
+            let after = literal(&self::path(&names[at + 1..]));
+            prop_assert!(matches(&literal(&path), &path), "itself");
+            prop_assert!(matches(&format!("{before}/*{after}"), &path), "for a name");
+            let above = matches(&format!("{before}/*"), &path);
+            prop_assert_eq!(above, at + 1 == names.len(), "only the last name");
+            let below = format!("{before}/**");
+            prop_assert!(matches(&below, &path), "{below}");
+        }
+
+        #[test]
+        fn a_path_is_a_pattern_for_itself_only(a in vec(name(), 1..4), b in vec(name(), 1..4)) {
+            let (a, b) = (path(&a), path(&b));
+            prop_assert_eq!(matches(&literal(&a), &b), a == b);
+        }
     }
 }

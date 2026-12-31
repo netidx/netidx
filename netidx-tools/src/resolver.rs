@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
+use clap::Subcommand;
 use netidx::{
     config::Config,
     path::Path,
@@ -10,49 +11,29 @@ use netidx::{
     resolver_client::{ChangeTracker, DesiredAuth, ResolverRead, ResolverWrite},
 };
 use std::{collections::HashSet, iter, net::SocketAddr, time::Duration};
-use structopt::StructOpt;
 use tokio::time;
 
-#[derive(StructOpt, Debug)]
+#[derive(Subcommand, Debug)]
 pub(super) enum ResolverCmd {
-    #[structopt(name = "resolve", about = "resolve an in the resolver server")]
+    /// resolve an in the resolver server
     Resolve { path: Vec<Path> },
-    #[structopt(name = "list", about = "list entries in the resolver server")]
+    /// list entries in the resolver server
     List {
-        #[structopt(
-            long = "no-structure",
-            short = "n",
-            help = "don't list structural items, only published paths"
-        )]
+        /// don't list structural items, only published paths
+        #[arg(short, long)]
         no_structure: bool,
-        #[structopt(
-            long = "watch",
-            short = "w",
-            help = "poll the resolver for new paths matching the specified pattern"
-        )]
+        /// poll the resolver for new paths matching the specified pattern
+        #[arg(short, long)]
         watch: bool,
-        #[structopt(name = "pattern")]
+        #[arg(value_name = "pattern")]
         path: Option<String>,
     },
-    #[structopt(name = "table", about = "table descriptor for path")]
-    Table {
-        #[structopt(name = "path")]
-        path: Option<Path>,
-    },
-    #[structopt(name = "add", about = "add a new entry")]
-    Add {
-        #[structopt(name = "path")]
-        path: Path,
-        #[structopt(name = "socketaddr")]
-        socketaddr: SocketAddr,
-    },
-    #[structopt(name = "remove", about = "remove an entry")]
-    Remove {
-        #[structopt(name = "path")]
-        path: Path,
-        #[structopt(name = "socketaddr")]
-        socketaddr: SocketAddr,
-    },
+    /// table descriptor for path
+    Table { path: Option<Path> },
+    /// add a new entry
+    Add { path: Path, socketaddr: SocketAddr },
+    /// remove an entry
+    Remove { path: Path, socketaddr: SocketAddr },
 }
 
 #[tokio::main]
@@ -66,20 +47,23 @@ pub(super) async fn run(
         ResolverCmd::Resolve { path } => {
             let resolver = ResolverRead::new(config, auth);
             let (publishers, resolved) =
-                resolver.resolve(path).await.context("resolve")?;
-            if publishers.len() > 0 {
-                for pb in publishers.values() {
-                    println!("publisher: {:?}", pb);
-                }
-                for res in resolved.iter() {
-                    for i in 0..res.publishers.len() {
-                        if i < res.publishers.len() - 1 {
-                            print!("{:?}, ", res.publishers[i].id);
-                        } else {
-                            print!("{:?}", res.publishers[i].id);
+                resolver.resolve(path.clone()).await.context("resolve")?;
+            for pb in publishers.values() {
+                println!("publisher: {:?}", pb);
+            }
+            for (p, res) in path.iter().zip(resolved.iter()) {
+                match res {
+                    Err(e) => println!("{p}: {e}"),
+                    Ok(res) => {
+                        for i in 0..res.publishers.len() {
+                            if i < res.publishers.len() - 1 {
+                                print!("{:?}, ", res.publishers[i].id);
+                            } else {
+                                print!("{:?}", res.publishers[i].id);
+                            }
                         }
+                        println!("");
                     }
-                    println!("");
                 }
             }
         }
@@ -88,11 +72,7 @@ pub(super) async fn run(
             let pat = {
                 let path =
                     path.map(|p| Path::from(ArcStr::from(p))).unwrap_or(Path::root());
-                if !Glob::is_glob(&*path) {
-                    path.append("*")
-                } else {
-                    path
-                }
+                if !Glob::is_glob(&*path) { path.append("*") } else { path }
             };
             let glob = Glob::new(pat.into()).unwrap();
             let mut ct = ChangeTracker::new(Path::from(ArcStr::from(glob.base())));

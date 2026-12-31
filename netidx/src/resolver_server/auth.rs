@@ -5,21 +5,34 @@ use crate::{
     protocol::{glob::Scope, resolver::Referral},
 };
 use ahash::AHashMap;
-use anyhow::{anyhow, Error, Result};
+use anyhow::{Context, Error, Result, anyhow};
 use arcstr::ArcStr;
-use chrono::prelude::*;
+use compact_str::format_compact;
 use netidx_netproto::resolver;
 use nohash::IntMap;
+use parking_lot::Mutex;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, Bound, HashMap},
     convert::TryFrom,
     iter,
     net::SocketAddr,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Semaphore},
+    time,
 };
 
 bitflags! {
+    /// A set of resolver permission bits. Parse from the on-disk
+    /// `!swlpd` string form via `Permissions::try_from(&str)`: `s`
+    /// subscribe, `w` write, `l` list, `p` publish, `d`
+    /// publish-default, and a leading `!` marks the entry as a deny
+    /// mask. This is the single canonical parser for permission
+    /// strings — config tooling validates by attempting this parse.
     #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
     pub struct Permissions: u32 {
         const DENY             = 0x01;
@@ -64,7 +77,7 @@ impl TryFrom<&str> for Permissions {
                     return Err(anyhow!(
                         "unrecognized permission bit {}, valid bits are !swlpd",
                         c
-                    ))
+                    ));
                 }
             }
         }
@@ -73,13 +86,14 @@ impl TryFrom<&str> for Permissions {
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Entity(u32);
+pub(crate) struct Entity(u32);
 
 impl nohash::IsEnabled for Entity {}
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct UserInfo {
-    pub(crate) timestamp: DateTime<Utc>,
+    /// when the id map gave this answer
+    pub(crate) asked: Instant,
     pub(crate) id: Entity,
     pub(crate) primary_group: Entity,
     pub(crate) groups: Vec<Entity>,
@@ -96,7 +110,7 @@ impl UserInfo {
 
 pub(crate) static ANONYMOUS: LazyLock<Arc<UserInfo>> = LazyLock::new(|| {
     Arc::new(UserInfo {
-        timestamp: Utc::now(),
+        asked: Instant::now(),
         id: Entity(0),
         primary_group: Entity(0),
         groups: vec![Entity(0)],
@@ -104,27 +118,19 @@ pub(crate) static ANONYMOUS: LazyLock<Arc<UserInfo>> = LazyLock::new(|| {
     })
 });
 
-pub(crate) struct UserDb {
+/// How many users the mapper is asked about at once.
+pub(super) const MAX_ASKING: usize = 32;
+
+struct Cache {
     next: u32,
-    timeout: chrono::Duration,
-    mapper: Mapper,
     names: IntMap<Entity, ArcStr>,
     entities: AHashMap<ArcStr, Entity>,
     users: AHashMap<ArcStr, Arc<UserInfo>>,
+    flushes: u64,
+    asking: AHashMap<ArcStr, Weak<AsyncMutex<()>>>,
 }
 
-impl UserDb {
-    pub(crate) fn new(timeout: chrono::Duration, mapper: Mapper) -> UserDb {
-        UserDb {
-            next: 1,
-            timeout,
-            mapper,
-            names: HashMap::default(),
-            entities: AHashMap::default(),
-            users: AHashMap::default(),
-        }
-    }
-
+impl Cache {
     fn entity(&mut self, name: &str) -> Entity {
         match self.entities.get(name) {
             Some(e) => *e,
@@ -139,79 +145,272 @@ impl UserDb {
         }
     }
 
-    pub(crate) async fn ifo(
+    fn user(&self, user: &str, timeout: Duration) -> Option<Arc<UserInfo>> {
+        let ifo = self.users.get(user)?;
+        (ifo.asked.elapsed() < timeout).then(|| ifo.clone())
+    }
+
+    fn insert_user(
         &mut self,
+        resolver: SocketAddr,
+        user: &str,
+        primary_group_s: ArcStr,
+        groups_s: Vec<ArcStr>,
+    ) -> Arc<UserInfo> {
+        let primary_group = self.entity(&primary_group_s);
+        let groups = groups_s.iter().map(|b| self.entity(b)).collect::<Vec<_>>();
+        let id = self.entity(user);
+        let ifo = Arc::new(UserInfo {
+            asked: Instant::now(),
+            id,
+            primary_group,
+            groups,
+            user_info: Some(resolver::UserInfo {
+                name: ArcStr::from(user),
+                primary_group: primary_group_s,
+                groups: groups_s.into(),
+                resolver,
+                token: bytes::Bytes::new(),
+            }),
+        });
+        self.users.insert(self.names[&id].clone(), ifo.clone());
+        ifo
+    }
+
+    /// Held by whoever is asking the mapper about `user`.
+    fn asking(&mut self, user: &str) -> Arc<AsyncMutex<()>> {
+        self.asking.retain(|_, a| a.strong_count() > 0);
+        if let Some(a) = self.asking.get(user).and_then(Weak::upgrade) {
+            return a;
+        }
+        let a = Arc::new(AsyncMutex::new(()));
+        self.asking.insert(ArcStr::from(user), Arc::downgrade(&a));
+        a
+    }
+}
+
+pub(crate) struct UserDb {
+    timeout: Duration,
+    ask_timeout: Duration,
+    mapper: Mapper,
+    slots: Semaphore,
+    cache: Mutex<Cache>,
+}
+
+impl UserDb {
+    /// An answer from `mapper` is used for `timeout`, and a user it takes longer than
+    /// `ask_timeout` to answer for is refused.
+    pub(crate) fn new(
+        timeout: Duration,
+        ask_timeout: Duration,
+        mapper: Mapper,
+    ) -> UserDb {
+        UserDb {
+            timeout,
+            ask_timeout,
+            mapper,
+            slots: Semaphore::new(MAX_ASKING),
+            cache: Mutex::new(Cache {
+                next: 1,
+                names: HashMap::default(),
+                entities: AHashMap::default(),
+                users: AHashMap::default(),
+                flushes: 0,
+                asking: AHashMap::default(),
+            }),
+        }
+    }
+
+    /// Forget every cached group lookup, so the next query for each identity
+    /// asks the mapper again.
+    ///
+    /// Only the lookups. `names`/`entities` are the interning tables, and the
+    /// compiled [`PMap`] refers to entities by the `Entity` handed out from
+    /// them — clearing those would not expire a cache, it would silently
+    /// repoint every permission entry in the running server.
+    // Portable; it is the *caller* that is unix-only, because the id-map
+    // daemon that asks for a flush speaks over a unix socket.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn flush(&self) {
+        let mut cache = self.cache.lock();
+        cache.users.clear();
+        cache.flushes += 1;
+    }
+
+    fn entity(&self, name: &str) -> Entity {
+        self.cache.lock().entity(name)
+    }
+
+    /// Who `user` is and which groups they are in. It is an error if the mapper can't
+    /// say: an old answer is never used in its place.
+    pub(crate) async fn ifo(
+        &self,
         resolver: SocketAddr,
         user: Option<&str>,
     ) -> Result<Arc<UserInfo>> {
-        let now = Utc::now();
-        match user {
-            None => Ok(ANONYMOUS.clone()),
-            Some(user) => match self.users.get(user) {
-                Some(user) if now - user.timestamp < self.timeout => Ok(user.clone()),
-                Some(_) | None => {
-                    let (primary_group_s, groups_s) = self.mapper.groups(user).await?;
-                    let primary_group = self.entity(&primary_group_s);
-                    let groups =
-                        groups_s.iter().map(|b| self.entity(b)).collect::<Vec<_>>();
-                    let id = self.entity(user);
-                    let ifo = Arc::new(UserInfo {
-                        timestamp: Utc::now(),
-                        id,
-                        primary_group,
-                        groups,
-                        user_info: Some(resolver::UserInfo {
-                            name: ArcStr::from(user),
-                            primary_group: primary_group_s,
-                            groups: groups_s.into(),
-                            resolver,
-                            token: bytes::Bytes::new(),
-                        }),
-                    });
-                    self.users.insert(self.names[&id].clone(), ifo.clone());
-                    Ok(ifo)
-                }
-            },
+        let Some(user) = user else { return Ok(ANONYMOUS.clone()) };
+        if let Some(ifo) = self.cache.lock().user(user, self.timeout) {
+            return Ok(ifo);
         }
+        time::timeout(self.ask_timeout, self.ask(resolver, user)).await.with_context(
+            || format_compact!("the id map took too long to answer for {user:?}"),
+        )?
     }
-}
 
-fn subst(expr: &str, dst: &mut String, sub: &str) {
-    dst.clear();
-    for c in expr.chars() {
-        if c == ']' {
-            if dst.ends_with("$[group") {
-                dst.replace_range(dst.len() - 7.., sub);
-            } else {
-                dst.push(c)
+    async fn ask(&self, resolver: SocketAddr, user: &str) -> Result<Arc<UserInfo>> {
+        let asking = self.cache.lock().asking(user);
+        let _asking = asking.lock().await;
+        if let Some(ifo) = self.cache.lock().user(user, self.timeout) {
+            return Ok(ifo);
+        }
+        let _slot = self.slots.acquire().await?;
+        loop {
+            let flushes = self.cache.lock().flushes;
+            let (primary_group, groups) = self.mapper.groups(user).await?;
+            let mut cache = self.cache.lock();
+            // an answer from before a flush may be what the flush was for
+            if cache.flushes == flushes {
+                return Ok(cache.insert_user(resolver, user, primary_group, groups));
             }
-        } else {
-            dst.push(c);
         }
     }
 }
 
-thread_local! {
-    static BUF: RefCell<String> = RefCell::new(String::new());
+/// Every group `user` is in. An id map need not list the primary one with the others.
+fn groups(user: &resolver::UserInfo) -> impl Iterator<Item = &ArcStr> {
+    iter::once(&user.primary_group).chain(&user.groups)
+}
+
+const USER: &str = "$[user]";
+const GROUP: &str = "$[group]";
+
+/// The name that gives `group` when it stands between every two of `texts`.
+fn name_in<'a>(texts: &[ArcStr], group: &'a str) -> Option<&'a str> {
+    let (first, texts) = texts.split_first()?;
+    let rest = group.strip_prefix(first.as_str())?;
+    let names = rest.len().checked_sub(texts.iter().map(|t| t.len()).sum())?;
+    let name = rest.get(..names.checked_div(texts.len())?)?;
+    let left = texts
+        .iter()
+        .try_fold(rest, |s, t| s.strip_prefix(name)?.strip_prefix(t.as_str()))?;
+    left.is_empty().then_some(name)
 }
 
 #[derive(Debug)]
+enum Piece {
+    Text(ArcStr),
+    User,
+    Group,
+}
+
+impl Piece {
+    fn split(path: &str) -> Vec<Piece> {
+        let mut pieces = vec![];
+        for (i, s) in path.split(USER).enumerate() {
+            if i > 0 {
+                pieces.push(Piece::User)
+            }
+            for (i, s) in s.split(GROUP).enumerate() {
+                if i > 0 {
+                    pieces.push(Piece::Group)
+                }
+                pieces.push(Piece::Text(s.into()))
+            }
+        }
+        pieces
+    }
+}
+
+/// True if a `\` that is not itself escaped comes before `variable` somewhere in `path`. It
+/// would escape the start of the name.
+fn after_escape(path: &str, variable: &str) -> bool {
+    path.match_indices(variable).any(|(i, _)| {
+        let text = &path[..i];
+        (text.len() - text.trim_end_matches('\\').len()) % 2 == 1
+    })
+}
+
+/// An entry for every path that `path` gives with names in place of its variables. The
+/// names are escaped, so each stays within its part of the path.
+#[derive(Debug)]
+struct Template {
+    path: Vec<Piece>,
+    levels: usize,
+    /// What is around each `$[group]` in the name of the groups it is for, or None if
+    /// `path` has no `$[group]` and it is for the user
+    group: Option<Vec<ArcStr>>,
+    permissions: Permissions,
+}
+
+impl Template {
+    /// Whether `f` holds for the escaped name of `user` and that of one of the groups this
+    /// is for, which is empty if it is for the user.
+    fn any(&self, user: &resolver::UserInfo, f: impl Fn(&str, &str) -> bool) -> bool {
+        let name = Path::escape(&user.name);
+        let needs_name = || self.path.iter().any(|p| matches!(p, Piece::User));
+        (!name.is_empty() || !needs_name())
+            && match &self.group {
+                None => f(&name, ""),
+                Some(texts) => groups(user)
+                    .filter_map(|g| name_in(texts, g))
+                    .any(|g| !g.is_empty() && f(&name, &Path::escape(g))),
+            }
+    }
+
+    fn pieces<'a>(
+        &'a self,
+        user: &'a str,
+        group: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        self.path.iter().map(move |piece| match piece {
+            Piece::Text(s) => s,
+            Piece::User => user,
+            Piece::Group => group,
+        })
+    }
+
+    fn applies_at(&self, path: &str, user: &resolver::UserInfo) -> bool {
+        self.any(user, |user, group| {
+            let mut pieces = self.pieces(user, group);
+            pieces.try_fold(path, |rest, s| rest.strip_prefix(s)) == Some("")
+        })
+    }
+
+    fn applies_under(&self, base: &str, user: &resolver::UserInfo) -> bool {
+        self.any(user, |user, group| {
+            let mut path: LPooled<String> = LPooled::take();
+            path.extend(self.pieces(user, group));
+            Path::is_parent(base, path.as_str())
+        })
+    }
+}
+
+/// The entries of `map` at `base` and under it.
+fn under<'a, T>(
+    map: &'a BTreeMap<Path, T>,
+    base: &'a str,
+) -> impl Iterator<Item = (&'a Path, &'a T)> {
+    map.range::<str, _>((Bound::Included(base), Bound::Unbounded))
+        .take_while(move |(path, _)| path.starts_with(base))
+        .filter(move |(path, _)| Path::is_parent(base, path))
+}
+
+#[derive(Debug, Default)]
 pub(super) struct PMap {
     normal: BTreeMap<Path, IntMap<Entity, Permissions>>,
-    user_dynamic: BTreeMap<Path, Permissions>,
-    group_dynamic: BTreeMap<Path, Vec<(ArcStr, Permissions)>>,
+    /// By the last parent of their paths that has no variable in it
+    templates: BTreeMap<Path, Vec<Template>>,
 }
 
 impl PMap {
     pub(super) fn from_file(
         file: &config::PMap,
-        db: &mut UserDb,
+        db: &UserDb,
         root: &str,
         children: &BTreeMap<Path, Referral>,
     ) -> Result<Self> {
         let mut normal = BTreeMap::new();
-        let mut user_dynamic = BTreeMap::new();
-        let mut group_dynamic = BTreeMap::new();
+        let mut templates: BTreeMap<Path, Vec<Template>> = BTreeMap::new();
         for (path, tbl) in file.0.iter() {
             let path = Path::from(path);
             if !Path::is_parent(root, &path) {
@@ -222,43 +421,32 @@ impl PMap {
                     bail!("permission entry for child: {}, entry: {}", child, path)
                 }
             }
-            if path.contains("$[user]") && !path.ends_with("$[user]") {
-                bail!("user dynamic permissions must end in $[user]")
-            }
-            if path.contains("$[group]") {
-                match Path::basename(&path) {
-                    None => bail!("$[group] with no parent"),
-                    Some(ent) => {
-                        if !ent.contains("$[group]") {
-                            bail!("group dynamic permissions basename must contain $[group]")
+            let variable = [USER, GROUP].into_iter().filter_map(|v| path.find(v)).min();
+            if let Some(i) = variable {
+                if [USER, GROUP].into_iter().any(|v| after_escape(&path, v)) {
+                    bail!("{path} has a \\ before a variable, write it as \\\\")
+                }
+                let parent = Path::from_str(Path::dirname(&path[..i]).unwrap_or("/"));
+                let templates = templates.entry(parent).or_default();
+                for (ent, perm) in tbl.iter() {
+                    let group = if path.contains(GROUP) {
+                        if !ent.contains(GROUP) || ent.contains(USER) {
+                            bail!("{path} is for groups with {GROUP} in them, not {ent}")
                         }
-                    }
-                }
-            }
-            if path.ends_with("$[user]") {
-                let path = Path::from(ArcStr::from(Path::dirname(&path).unwrap()));
-                let mut dynamic = Permissions::empty();
-                for (ent, perm) in tbl.iter() {
-                    let p = Permissions::try_from(perm.as_str())?;
-                    if ent == "$[user]" {
-                        dynamic = p;
+                        Some(ent.split(GROUP).map(ArcStr::from).collect())
                     } else {
-                        bail!("user dynamic permissions may only include the $[user] permission set")
-                    }
+                        if ent != USER {
+                            bail!("{path} is only for {USER}, not {ent}")
+                        }
+                        None
+                    };
+                    templates.push(Template {
+                        path: Piece::split(&path),
+                        levels: Path::dirnames(&path).skip(1).count(),
+                        group,
+                        permissions: Permissions::try_from(perm.as_str())?,
+                    })
                 }
-                user_dynamic.insert(path, dynamic);
-            } else if path.ends_with("$[group]") {
-                let path = Path::from(ArcStr::from(Path::dirname(&path).unwrap()));
-                let mut dynamic = Vec::new();
-                for (ent, perm) in tbl.iter() {
-                    let p = Permissions::try_from(perm.as_str())?;
-                    if ent.contains("$[group]") {
-                        dynamic.push((ent.clone(), p));
-                    } else {
-                        bail!("group dynamic permissions may only contain .*$[group].*")
-                    }
-                }
-                group_dynamic.insert(path, dynamic);
             } else {
                 let mut entry = HashMap::default();
                 for (ent, perm) in tbl.iter() {
@@ -268,7 +456,7 @@ impl PMap {
                 normal.insert(path, entry);
             }
         }
-        Ok(PMap { normal, user_dynamic, group_dynamic })
+        Ok(PMap { normal, templates })
     }
 
     pub(crate) fn allowed(
@@ -281,7 +469,8 @@ impl PMap {
         actual_rights & desired_rights == desired_rights
     }
 
-    // should only be used by list_matching
+    /// True if `user` has `desired_rights` to `base_path` and to every path under it in
+    /// `scope`.
     pub(crate) fn allowed_in_scope(
         &self,
         base_path: &str,
@@ -289,98 +478,86 @@ impl PMap {
         desired_rights: Permissions,
         user: &UserInfo,
     ) -> bool {
-        let rights_at_base = self.permissions(base_path, user);
-        let mut rights = rights_at_base;
-        let mut iter = self.normal.range::<str, (Bound<&str>, Bound<&str>)>((
-            Bound::Excluded(base_path),
-            Bound::Unbounded,
-        ));
-        while let Some((path, set)) = iter.next() {
-            if !Path::is_parent(base_path, path) || !scope.contains(Path::levels(&*path))
-            {
-                break;
-            }
-            let deny =
-                user.entities().fold(Permissions::empty(), |dp, e| match set.get(e) {
-                    None => dp,
-                    Some(p) => {
-                        if p.contains(Permissions::DENY) {
-                            dp | *p
-                        } else {
-                            dp
-                        }
-                    }
-                });
-            rights &= !deny;
-        }
-        rights & desired_rights == desired_rights
+        let denies = |p: &Permissions| {
+            p.contains(Permissions::DENY) && p.intersects(desired_rights)
+        };
+        let fixed = || {
+            under(&self.normal, base_path).any(|(path, set)| {
+                scope.contains(Path::levels(path))
+                    && user.entities().filter_map(|e| set.get(e)).any(denies)
+            })
+        };
+        let by_template = |uifo: &resolver::UserInfo| {
+            let above = Path::dirnames(base_path)
+                .filter(|p| *p != base_path)
+                .filter_map(|p| self.templates.get(p));
+            let below = under(&self.templates, base_path).map(|(_, templates)| templates);
+            above.chain(below).flatten().any(|t| {
+                denies(&t.permissions)
+                    && scope.contains(t.levels)
+                    && t.applies_under(base_path, uifo)
+            })
+        };
+        self.allowed(base_path, desired_rights, user)
+            && !fixed()
+            && !user.user_info.as_ref().is_some_and(by_template)
     }
 
     pub(crate) fn permissions(&self, path: &str, user: &UserInfo) -> Permissions {
-        Path::dirnames(path).fold(Permissions::empty(), |p, s| {
-            let (basename, dirname) = (Path::basename(s), Path::dirname(s));
-            let uifo = user.user_info.as_ref();
-            let p = {
-                match (basename, dirname, uifo) {
-                    (_, _, None) | (_, None, _) | (None, _, _) => p,
-                    (Some(sub), Some(parent), Some(uifo)) => {
-                        let p = match self.user_dynamic.get(parent) {
-                            None => p,
-                            Some(ud) if sub == uifo.name => {
-                                if ud.contains(Permissions::DENY) {
-                                    p & !*ud
-                                } else {
-                                    p | *ud
-                                }
-                            }
-                            Some(_) => p,
-                        };
-                        let p = match self.group_dynamic.get(parent) {
-                            None => p,
-                            Some(gd) => gd.iter().fold(p, |p, (expr, gd)| {
-                                BUF.with(|buf| {
-                                    let mut buf = buf.borrow_mut();
-                                    subst(&expr, &mut *buf, sub);
-                                    if uifo
-                                        .groups
-                                        .iter()
-                                        .find(|g| &**buf == &**g)
-                                        .is_some()
-                                    {
-                                        if gd.contains(Permissions::DENY) {
-                                            p & !*gd
-                                        } else {
-                                            p | *gd
-                                        }
-                                    } else {
-                                        p
-                                    }
-                                })
-                            }),
-                        };
-                        p
-                    }
-                }
+        let mut rights = Permissions::empty();
+        // those kept under a parent of the path being looked at
+        let mut templates: SmallVec<[&[Template]; 8]> = SmallVec::new();
+        for (level, path) in Path::dirnames(path).enumerate() {
+            let mut granted = Permissions::empty();
+            let mut denied = Permissions::empty();
+            let mut add = |p: Permissions| {
+                if p.contains(Permissions::DENY) { denied |= p } else { granted |= p }
             };
-            let p = match self.normal.get(s) {
-                None => p,
-                Some(set) => {
-                    let init = (p, Permissions::empty());
-                    let (ap, dp) =
-                        user.entities().fold(init, |(ap, dp), e| match set.get(e) {
-                            None => (ap, dp),
-                            Some(p_) => {
-                                if p_.contains(Permissions::DENY) {
-                                    (ap, dp | *p_)
-                                } else {
-                                    (ap | *p_, dp)
-                                }
-                            }
-                        });
-                    ap & !dp
-                }
-            };
-            p
-        })
+            if let Some(set) = self.normal.get(path) {
+                user.entities().filter_map(|e| set.get(e)).for_each(|p| add(*p))
+            }
+            if let Some(uifo) = &user.user_info {
+                let templates = templates.iter().copied().flatten();
+                templates
+                    .filter(|t| t.levels == level && t.applies_at(path, uifo))
+                    .for_each(|t| add(t.permissions))
+            }
+            rights = (rights | granted) & !denied;
+            templates.extend(self.templates.get(path).map(|t| t.as_slice()))
+        }
+        rights
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Permissions;
+
+    #[test]
+    fn parses_canonical_alphabet() {
+        for s in ["s", "w", "l", "p", "d", "swlpd", "!swlpd", "sw", "lpd"] {
+            assert!(Permissions::try_from(s).is_ok(), "should accept {s}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_bits() {
+        for s in ["x", "swx", "S", "1"] {
+            assert!(Permissions::try_from(s).is_err(), "should reject {s}");
+        }
+    }
+
+    #[test]
+    fn rejects_misplaced_bang() {
+        assert!(Permissions::try_from("s!w").is_err());
+        assert!(Permissions::try_from("sw!").is_err());
+    }
+
+    #[test]
+    fn leading_bang_sets_deny() {
+        let p = Permissions::try_from("!swlpd").unwrap();
+        assert!(p.contains(Permissions::DENY));
+        let p = Permissions::try_from("swlpd").unwrap();
+        assert!(!p.contains(Permissions::DENY));
     }
 }

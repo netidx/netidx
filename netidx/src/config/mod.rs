@@ -1,20 +1,80 @@
 //! Configuration file loading and management.
 use crate::{
     path::Path,
-    protocol::resolver::{Auth, Referral},
+    protocol::resolver::{Auth, Referral, check_addr},
     publisher,
     subscriber::DesiredAuth,
-    tls, utils,
+    tls,
 };
 use anyhow::Result;
-use poolshark::global::GPooled;
+use poolshark::{global::GPooled, local::LPooled};
 use serde_json::from_str;
 use std::{
-    cmp::min, collections::BTreeMap, convert::AsRef, convert::Into, fs::read_to_string,
-    net::SocketAddr, path::Path as FsPath, str,
+    cmp::min, collections::BTreeMap, convert::AsRef, convert::Into, net::SocketAddr,
+    path::Path as FsPath, str, sync::Arc,
 };
 
 mod local_only;
+pub(crate) mod watch;
+
+/// Where a config came from.
+///
+/// A config loaded from a file keeps a pointer back to it, and that is what
+/// makes the file authoritative for the process using it: the resolver
+/// addresses are re-read when the file changes, so a resolver added to or
+/// removed from the cluster reaches running publishers and subscribers
+/// without a restart.
+///
+/// If you change `addrs` after loading, set this back to `Internal` (see
+/// `PublisherBuilder::follow_config` / `SubscriberBuilder::follow_config`),
+/// or the file will win the next time it is read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// Built in memory, or deliberately detached from its file. Nothing is
+    /// re-read; the config is exactly what the caller supplied.
+    #[default]
+    Internal,
+    File {
+        path: Arc<FsPath>,
+        /// The modification time of the descriptor this config was read from,
+        /// or `None` if the filesystem wouldn't say.
+        ///
+        /// It travels with the config so that whatever follows the file
+        /// compares against the configuration that is *running*, rather than
+        /// against a fresh look at the path — which is a different thing, and
+        /// wrong in the dangerous direction. See `crate::config_file`.
+        mtime: Option<std::time::SystemTime>,
+    },
+}
+
+impl Origin {
+    /// Make absolute without resolving symlinks so the origin survives a
+    /// `chdir` while still following symlink switches, falling back to the
+    /// path as given when it can't be resolved.
+    fn from_file(path: &FsPath, mtime: Option<std::time::SystemTime>) -> Origin {
+        let path = match std::path::absolute(path) {
+            Ok(path) => Arc::from(path.as_path()),
+            Err(_) => Arc::from(path),
+        };
+        Origin::File { path, mtime }
+    }
+
+    /// When the file this was read from was last modified, as reported by the
+    /// descriptor it was read from. `None` for an internal config.
+    pub fn mtime(&self) -> Option<std::time::SystemTime> {
+        match self {
+            Origin::Internal => None,
+            Origin::File { mtime, .. } => *mtime,
+        }
+    }
+
+    pub fn path(&self) -> Option<&FsPath> {
+        match self {
+            Origin::Internal => None,
+            Origin::File { path, .. } => Some(path),
+        }
+    }
+}
 
 /// The on disk format, encoded as JSON
 pub mod file {
@@ -119,6 +179,11 @@ pub mod file {
         #[serde(default)]
         #[builder(setter(into, strip_option), default)]
         pub default_bind_config: Option<String>,
+        /// The file this was loaded from, if any. Not part of the on disk
+        /// format; set by `load`. See [`super::Origin`].
+        #[serde(skip)]
+        #[builder(default)]
+        pub origin: super::Origin,
     }
 
     impl Config {
@@ -172,7 +237,11 @@ pub mod file {
 
         /// Load from `file`
         pub fn load<P: AsRef<Path>>(file: P) -> Result<Config> {
-            Ok(serde_json::from_reader(std::fs::File::open(file)?)?)
+            let file = file.as_ref();
+            let (contents, mtime) = crate::config_file::read(file)?;
+            let mut cfg: Config = serde_json::from_str(&contents)?;
+            cfg.origin = super::Origin::from_file(file, mtime);
+            Ok(cfg)
         }
 
         /// Load from the default platform specific location
@@ -227,6 +296,24 @@ impl Tls {
 
     pub fn default_identity(&self) -> &TlsIdentity {
         &self.identities[&self.default_identity]
+    }
+
+    /// Look up an identity and its stored reversed key by its forward config
+    /// key as written in `client.json` (e.g. `"example.com"`).
+    pub(crate) fn get_identity_entry(
+        &self,
+        key: &str,
+    ) -> Option<(&String, &TlsIdentity)> {
+        let mut rev: LPooled<String> = LPooled::take();
+        rev.push_str(key);
+        Self::reverse_domain_name(&mut rev);
+        self.identities.get_key_value(rev.as_str())
+    }
+
+    /// Look up an identity by its forward config key as written in
+    /// `client.json` (e.g. `"example.com"`).
+    pub(crate) fn get_identity(&self, key: &str) -> Option<&TlsIdentity> {
+        self.get_identity_entry(key).map(|(_, id)| id)
     }
 
     fn load(t: file::Tls) -> Result<Self> {
@@ -313,6 +400,9 @@ pub struct Config {
     pub tls: Option<Tls>,
     pub default_auth: DefaultAuthMech,
     pub default_bind_config: publisher::BindCfg,
+    /// See [`Origin`]. Loading from a file sets this, and a publisher or
+    /// subscriber built from such a config follows the file's address list.
+    pub origin: Origin,
 }
 
 impl Config {
@@ -339,7 +429,7 @@ impl Config {
         };
         for (addr, auth) in &cfg.addrs {
             use file::Auth as FAuth;
-            utils::check_addr::<()>(addr.ip(), &[])?;
+            check_addr::<()>(addr.ip(), &[])?;
             match auth {
                 FAuth::Anonymous | FAuth::Krb5(_) => (),
                 FAuth::Tls(name) => match &tls {
@@ -376,12 +466,21 @@ impl Config {
                 None => publisher::BindCfg::default(),
                 Some(s) => s.parse()?,
             },
+            origin: cfg.origin,
         })
     }
 
     /// Parse and transform a file::Config into a validated netidx Config
     pub fn parse(s: &str) -> Result<Config> {
         Self::from_file(from_str(s)?)
+    }
+
+    /// Stop following the file this config was loaded from, if any.
+    ///
+    /// A detached config is exactly what you hold and nothing is re-read.
+    /// Do this if you modify `addrs` yourself, otherwise the file wins.
+    pub fn detach(&mut self) {
+        self.origin = Origin::Internal
     }
 
     /// Return the default DesiredAuth as specified by the config.
@@ -395,8 +494,16 @@ impl Config {
     }
 
     /// Load the config from the specified file.
+    ///
+    /// The resulting config remembers where it came from, and a publisher or
+    /// subscriber built from it will follow the file's resolver addresses as
+    /// they change. See [`Origin`].
     pub fn load<P: AsRef<FsPath>>(file: P) -> Result<Config> {
-        Config::parse(&read_to_string(file)?)
+        let file = file.as_ref();
+        let (contents, mtime) = crate::config_file::read(file)?;
+        let mut cfg = Config::parse(&contents)?;
+        cfg.origin = Origin::from_file(file, mtime);
+        Ok(cfg)
     }
 
     /// Transform the config into a resolver Referral with a ttl that
@@ -428,10 +535,12 @@ impl Config {
     /// resolver.
     ///
     /// You must call `maybe_run_machine_local_resolver` before argument parsing if
-    /// you use this function.
+    /// you use this function. Because falling back to `local_only` may fork a
+    /// local resolver daemon on Unix, call this before starting a multi-threaded
+    /// runtime.
     pub fn load_default_or_local_only() -> Result<Config> {
-        match Self::load_default() {
-            Ok(cfg) => Ok(cfg),
+        match file::Config::default_path() {
+            Ok(path) => Self::load(path),
             Err(_) => Config::local_only(),
         }
     }
@@ -442,16 +551,15 @@ impl Config {
     /// to load the default config.
     ///
     /// You must call `maybe_run_machine_local_resolver` before argument parsing if
-    /// you use this function.
+    /// you use this function. On Unix, starting the local resolver forks via
+    /// `daemonize`, so this function must be called before starting a
+    /// multi-threaded runtime.
     ///
     /// The local only resolver server will run on port 59200 by default. If you
     /// want to change the port you can set the environment variable
     /// NETIDX_LOCAL_ONLY_RESOLVER_PORT.
     pub fn local_only() -> Result<Config> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(local_only::find_or_start_resolver())
+        local_only::find_or_start_resolver()
     }
 
     /// If no resolver is running become the resolver
@@ -462,5 +570,71 @@ impl Config {
     /// command line argument parsing.
     pub fn maybe_run_machine_local_resolver() -> Result<()> {
         local_only::maybe_run_local_resolver()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn tls_get_identity_matches_exact_forward_key() {
+        let id = |name: &str| TlsIdentity {
+            trusted: "t".into(),
+            name: name.into(),
+            certificate: name.into(),
+            private_key: "k".into(),
+        };
+        let tls = Tls {
+            default_identity: "com.example.".into(),
+            identities: [
+                ("com.example.".into(), id("a.example.com")),
+                ("com.example.eu.".into(), id("b.eu.example.com")),
+            ]
+            .into_iter()
+            .collect(),
+            askpass: None,
+        };
+        assert_eq!(tls.get_identity("example.com").unwrap().name, "a.example.com");
+        assert_eq!(tls.get_identity("eu.example.com").unwrap().name, "b.eu.example.com");
+        assert!(tls.get_identity("com.example.").is_none());
+        assert!(tls.get_identity("sub.example.com").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_default_config_is_not_replaced_with_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("client.json");
+        std::fs::write(&cfg, b"{not valid json").unwrap();
+        let before = format!(
+            "export NETIDX_CFG='{}';",
+            cfg.to_str().unwrap().replace('\'', "'\\''")
+        );
+        if !crate::test::alone(
+            "config::test::a_broken_default_config_is_not_replaced_with_local_only",
+            &before,
+        ) {
+            return;
+        }
+        assert!(Config::load_default_or_local_only().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_only_does_not_panic_inside_a_tokio_runtime() {
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = _listener.local_addr().unwrap().port();
+        let before = format!("export NETIDX_LOCAL_ONLY_RESOLVER_PORT={port};");
+        if !crate::test::alone(
+            "config::test::local_only_does_not_panic_inside_a_tokio_runtime",
+            &before,
+        ) {
+            return;
+        }
+        let expected_port: u16 =
+            std::env::var("NETIDX_LOCAL_ONLY_RESOLVER_PORT").unwrap().parse().unwrap();
+        let cfg = Config::local_only().unwrap();
+        assert_eq!(cfg.addrs[0].0.port(), expected_port);
     }
 }

@@ -1,11 +1,43 @@
+use super::{IdOutput, ask_command};
 use crate::resolver_server::config::{Config, IdMap, MemberServer};
-use anyhow::{anyhow, Result};
+use anyhow::{Context, Result, anyhow};
 use arcstr::ArcStr;
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     process::Command,
+    time::sleep,
 };
+
+/// How many times to retry a connect to the id-map socket before
+/// giving up. The activation supervisor can start the resolver and
+/// the id-map daemon in parallel; the resolver's first TLS handshake
+/// may arrive before the daemon's `bind()` returns. A short retry
+/// window papers over the boot race without pessimising the steady
+/// state — once the daemon is up, every subsequent connect succeeds
+/// on the first try.
+const SOCKET_CONNECT_TRIES: u32 = 25;
+const SOCKET_CONNECT_BACKOFF: Duration = Duration::from_millis(200);
+
+async fn connect_with_retry(path: &str) -> Result<UnixStream> {
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..SOCKET_CONNECT_TRIES {
+        match UnixStream::connect(path).await {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < SOCKET_CONNECT_TRIES {
+                    sleep(SOCKET_CONNECT_BACKOFF).await;
+                }
+            }
+        }
+    }
+    Err(last_err
+        .map(|e| anyhow!(e))
+        .unwrap_or_else(|| anyhow!("connect failed"))
+        .context(format!("connecting to id-map socket {path:?}")))
+}
 
 // Unix group membership is a little complex, it can come from a
 // lot of places, and it's not entirely standardized at the api
@@ -37,79 +69,39 @@ impl Mapper {
         }
     }
 
-    pub(crate) async fn groups(&self, user: &str) -> Result<(ArcStr, Vec<ArcStr>)> {
-        let parse = |s: &str| {
-            let mut primary = Mapper::parse_output(&s, "gid=")?;
-            let groups = Mapper::parse_output(&s, "groups=")?;
-            let primary = if primary.is_empty() {
-                bail!("missing primary group")
-            } else {
-                primary.swap_remove(0)
-            };
-            Ok((primary, groups))
-        };
+    /// What the mapper says about `who`, a name or a uid, or `None` if there is no mapper.
+    async fn ask(&self, who: &str) -> Result<Option<IdOutput>> {
         match &self {
-            Mapper::DoNotMap => Ok((user.into(), vec![])),
-            Mapper::Command(cmd) => {
-                let out = Command::new(&**cmd).arg(user).output().await?;
-                parse(String::from_utf8_lossy(&out.stdout).as_ref())
-            }
+            Mapper::DoNotMap => Ok(None),
+            Mapper::Command(cmd) => ask_command(cmd, who).await.map(Some),
             Mapper::Socket(path) => {
-                let mut sock = UnixStream::connect(&**path).await?;
-                sock.write_all(format!("{}\n", user).as_bytes()).await?;
+                let mut sock = connect_with_retry(&**path).await?;
+                sock.write_all(format!("{who}\n").as_bytes()).await?;
                 let mut reply = vec![];
                 sock.read_to_end(&mut reply).await?;
-                parse(String::from_utf8_lossy(&reply).as_ref())
+                IdOutput::parse(&String::from_utf8_lossy(&reply)).map(Some)
             }
         }
+    }
+
+    pub(crate) async fn groups(&self, user: &str) -> Result<(ArcStr, Vec<ArcStr>)> {
+        let Some(id) = self.ask(user).await? else { return Ok((user.into(), vec![])) };
+        let primary = id.primary_group.with_context(|| {
+            format!(
+                "no unix primary group for {user:?} — the authenticated \
+                 identity does not map to a local user. Install the netidx \
+                 id-mapper and register this identity, or configure your \
+                 system IdM (sssd/FreeIPA/AD) so `id {user:?}` resolves it."
+            )
+        })?;
+        Ok((primary, id.groups))
     }
 
     pub(crate) async fn user(&self, user: u32) -> Result<ArcStr> {
-        let parse = |s: &str| {
-            let mut user = Mapper::parse_output(s, "uid=")?;
-            if user.is_empty() {
-                bail!("user not found")
-            } else {
-                Ok(user.swap_remove(0))
-            }
-        };
-        match &self {
-            Mapper::DoNotMap => Ok(ArcStr::from(format!("{}", user))),
-            Mapper::Command(cmd) => {
-                let out = Command::new(&**cmd).arg(user.to_string()).output().await?;
-                parse(String::from_utf8_lossy(&out.stdout).as_ref())
-            }
-            Mapper::Socket(path) => {
-                let mut sock = UnixStream::connect(&**path).await?;
-                sock.write_all(format!("{}\n", user).as_bytes()).await?;
-                let mut reply = vec![];
-                sock.read_to_end(&mut reply).await?;
-                parse(String::from_utf8_lossy(&reply).as_ref())
-            }
-        }
-    }
-
-    fn parse_output(out: &str, key: &str) -> Result<Vec<ArcStr>> {
-        let mut groups = Vec::new();
-        match out.find(key) {
-            None => Ok(Vec::new()),
-            Some(i) => {
-                let mut s = &out[i..];
-                while let Some(i_op) = s.find('(') {
-                    match s.find(')') {
-                        None => {
-                            return Err(anyhow!(
-                                "invalid id command output, expected ')'"
-                            ))
-                        }
-                        Some(i_cp) => {
-                            groups.push(ArcStr::from(&s[i_op + 1..i_cp]));
-                            s = &s[i_cp + 1..];
-                        }
-                    }
-                }
-                Ok(groups)
-            }
+        let user = user.to_string();
+        match self.ask(&user).await? {
+            None => Ok(ArcStr::from(user)),
+            Some(id) => id.user.context("user not found"),
         }
     }
 }
@@ -128,24 +120,24 @@ pub(crate) mod local_auth {
     use netidx_core::utils::{make_sha3_token, pack};
     use netidx_netproto::resolver::HashMethod;
     use parking_lot::Mutex;
-    use rand::{rng, RngExt};
+    use rand::{RngExt, rng};
     use std::{
         collections::hash_map::Entry,
         fs::Permissions,
         os::unix::fs::PermissionsExt,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
+        sync::Arc,
         time::{Duration, Instant},
     };
     use tokio::{
         fs,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{UnixListener, UnixStream},
+        sync::Semaphore,
         task::spawn,
-        time::{interval, sleep, timeout},
+        time::{sleep, timeout},
     };
+
+    const MAX_OPEN: usize = 32;
 
     pub(crate) struct AuthServer {
         secret: u128,
@@ -191,9 +183,9 @@ pub(crate) mod local_auth {
             issued: Arc<Mutex<AHashMap<u128, Instant>>>,
             stop: oneshot::Receiver<()>,
         ) {
-            let open = Arc::new(AtomicUsize::new(0));
+            let open = Arc::new(Semaphore::new(MAX_OPEN));
             let mut stop = stop.fuse();
-            let mut gc = interval(Duration::from_secs(60));
+            let mut gc = timer_grid::interval(Duration::from_secs(60));
             loop {
                 select_biased! {
                     _ = stop => break,
@@ -207,27 +199,24 @@ pub(crate) mod local_auth {
                         }
                         Ok((client, _addr)) => {
                             debug!("accepted client");
-                            if open.load(Ordering::Relaxed) >= 32 {
+                            let Ok(slot) = Arc::clone(&open).try_acquire_owned() else {
                                 continue;
-                            } else {
-                                open.fetch_add(1, Ordering::Relaxed);
-                                let mapper = mapper.clone();
-                                let issued = issued.clone();
-                                let open = Arc::clone(&open);
-                                spawn(async move {
-                                    match timeout(
-                                        Duration::from_secs(10),
-                                        Self::process_request(mapper, client, secret, issued),
-                                    )
-                                        .await
-                                    {
-                                        Ok(Ok(())) => (),
-                                        Err(_) => warn!("auth request timed out"),
-                                        Ok(Err(e)) => warn!("process request: {}", e),
-                                    }
-                                    open.fetch_sub(1, Ordering::Relaxed);
-                                });
-                            }
+                            };
+                            let mapper = mapper.clone();
+                            let issued = issued.clone();
+                            spawn(async move {
+                                let _slot = slot;
+                                match timeout(
+                                    Duration::from_secs(10),
+                                    Self::process_request(mapper, client, secret, issued),
+                                )
+                                    .await
+                                {
+                                    Ok(Ok(())) => (),
+                                    Err(_) => warn!("auth request timed out"),
+                                    Ok(Err(e)) => warn!("process request: {}", e),
+                                }
+                            });
                         }
                     },
                 }
@@ -282,11 +271,7 @@ pub(crate) mod local_auth {
                     break;
                 }
             }
-            if buf.len() == 0 {
-                bail!("empty token")
-            } else {
-                Ok(buf.freeze())
-            }
+            if buf.len() == 0 { bail!("empty token") } else { Ok(buf.freeze()) }
         }
 
         pub(crate) async fn token(path: &str) -> Result<Bytes> {
@@ -306,5 +291,98 @@ pub(crate) mod local_auth {
                 tries += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod review {
+    use super::{Mapper, local_auth::AuthServer};
+    use crate::{
+        os::local_auth::AuthClient,
+        resolver_server::config::{Config, file},
+    };
+    use arcstr::ArcStr;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+    use tokio::{task, time};
+
+    fn script(path: &Path, prints: &str) -> ArcStr {
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, format!("#! /bin/sh\necho '{prints}'\n")).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&tmp, path).unwrap();
+        ArcStr::from(path.to_str().unwrap())
+    }
+
+    /// What sssd gives for a user in the AD group "sales (emea)".
+    const AD: &str = "uid=1000(eric) gid=100(domain users) \
+        groups=100(domain users),101(sales (emea)),102(admins)";
+    const PLAIN: &str = "uid=1000(eric) gid=100(users) groups=100(users)";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_name_may_have_parentheses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mapper = Mapper::Command(script(&dir.path().join("id"), AD));
+        let r = task::spawn(async move { mapper.groups("eric").await }).await;
+        let (primary, groups) = r.expect("looking up the user panicked").unwrap();
+        assert_eq!(&primary, "domain users");
+        assert_eq!(groups, ["domain users", "sales (emea)", "admins"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_auth_survives_a_user_it_cannot_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("auth.sock");
+        let socket = socket.to_str().unwrap();
+        let id = dir.path().join("id");
+        let member = file::MemberServerBuilder::default()
+            .addr("127.0.0.1:4564".parse().unwrap())
+            .bind_addr("127.0.0.1".parse().unwrap())
+            .auth(file::Auth::Local(ArcStr::from(socket)))
+            .id_map_command(script(&id, AD))
+            .build()
+            .unwrap();
+        let cfg =
+            file::ConfigBuilder::default().member_servers(vec![member]).build().unwrap();
+        let cfg = Config::from_file(cfg).unwrap();
+        let _server =
+            AuthServer::start(socket, &cfg, &cfg.member_servers[0]).await.unwrap();
+        for _ in 0..12 {
+            // three connections each
+            let _ =
+                time::timeout(Duration::from_secs(20), AuthClient::token(socket)).await;
+        }
+        script(&id, PLAIN);
+        time::sleep(Duration::from_secs(1)).await;
+        let r = time::timeout(Duration::from_secs(20), AuthClient::token(socket)).await;
+        r.unwrap().expect("an ordinary user can't get a token any more");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_fails_is_not_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = script(
+            &dir.path().join("id"),
+            &format!("{PLAIN}'; echo 'no luck' >&2; false '"),
+        );
+        let id = Mapper::Command(id);
+        for e in [id.user(1000).await.map(|_| ()), id.groups("eric").await.map(|_| ())] {
+            let e = e.expect_err("the output was used").to_string();
+            assert!(e.contains("no luck"), "{e}");
+        }
+    }
+
+    /// `id` translates its labels unless it is told not to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn groups_are_found_whatever_the_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let german = "uid=1000(eric) gid=100(users) Gruppen=100(users),102(admins)";
+        let english = german.replace("Gruppen", "groups");
+        let id = script(
+            &dir.path().join("id"),
+            &format!("'; [ \"$LC_ALL\" = C ] && echo '{english}' || echo '{german}"),
+        );
+        let (primary, groups) = Mapper::Command(id).groups("eric").await.unwrap();
+        assert_eq!(primary, "users");
+        assert_eq!(groups, ["users", "admins"]);
     }
 }

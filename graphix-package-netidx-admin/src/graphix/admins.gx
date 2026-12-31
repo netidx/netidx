@@ -1,0 +1,6 @@
+let list = 'netidx_admin_list_admins;
+let add = 'netidx_admin_add_role_admin;
+let reset_password = 'netidx_admin_reset_password;
+let set_policy = 'netidx_admin_set_admin_policy;
+let remove = 'netidx_admin_remove_admin;
+let change_password = |#new_password = null, t| 'netidx_admin_change_password

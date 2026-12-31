@@ -1,0 +1,118 @@
+use package::ceremony::Question;
+use super::{local, pump, remote, theme};
+use tui::{
+  line,
+  block::block,
+  input_handler::{Event, input_handler, on_press},
+  layout::{child, layout},
+  overlay::overlay,
+  tabs::tabs,
+  text::text
+};
+
+let app = |#server = ""| {
+  let mut q = never<Question>();
+  let p = pump(q);
+  let mut domain_refresh: Any = never();
+  let loc = local::local(#q: &mut q, #on_refresh: |e| { domain_refresh <- e; null });
+  let book_dir = opt::map(sys::dirs::config_dir(), |d| sys::join_path(d, "netidx-admin-tui"));
+  let rem = remote::remote(#q: &mut q, #book_dir: book_dir, #server: server, #refresh: domain_refresh);
+  // which tab the operator asked for: a tag, never the tab itself,
+  // which re-fires with every change inside it
+  let mut front: [`Local, `Remote] = select server {
+    "" => `Local,
+    _ => `Remote
+  };
+  // which tab is in front: the Local tab is the only one until
+  // something is installed here
+  let shown = select loc.installed {
+    false => `Local,
+    true => front
+  };
+  domain_refresh <- select uniq(shown) {
+    `Remote => `Remote,
+    `Local => never()
+  };
+  // inside a tool (an admin panel, the services list, the connect
+  // screen) the tab bar is gone and Tab stays put: Esc backs out first
+  let in_tool = select shown {
+    `Local => loc.in_tool,
+    `Remote => rem.in_tool
+  };
+  // the tab's own keys come first; what it leaves alone reaches the
+  // global ones. While a ceremony is running between dialogs, swallow
+  // keys so they cannot hit the hidden menu behind the backdrop.
+  let tab_handle = |e: Event| select e ~ p.running {
+    true => e ~ `Stop,
+    false => select e ~ shown {
+      `Local => loc.handle(e),
+      `Remote => rem.handle(e)
+    }
+  };
+  let global = |e: Event| on_press(e, |k| on k {
+    select k.code {
+      `Tab => {
+        front <- select (loc.installed, in_tool, front) {
+          (_, true, _) => never(),
+          (true, false, `Local) => `Remote,
+          _ => `Local
+        };
+        `Stop
+      },
+      `Char("q") => { tui::exit(null); `Stop },
+      _ => `Continue
+    }
+  });
+  let selected = select shown {
+    `Local => 0,
+    `Remote => 1
+  };
+  let view = select shown {
+    `Local => loc.view,
+    `Remote => rem.view
+  };
+  let body = select (loc.installed, in_tool) {
+    (true, false) => {
+      // the bar alone: each tab's view is laid out below it
+      let bar = tabs(
+        #selected: &selected,
+        #highlight_style: &theme::selected,
+        &[(line("Local"), text(&[])), (line("Admin Domain"), text(&[]))]
+      );
+      layout(#direction: &`Vertical, &[
+        child(#constraint: `Length(3), theme::panel(#title: "netidx admin", bar)),
+        child(#constraint: `Min(1), view)
+      ])
+    },
+    _ => view
+  };
+  let tab_layers = select shown {
+    `Local => loc.layers,
+    `Remote => rem.layers
+  };
+  // the keys of what is in front: the tab's, a dialog's (every dialog
+  // closes on Esc), or none while a ceremony works between dialogs
+  let status = select (p.running, p.busy, array::len(p.layers), array::len(tab_layers)) {
+    (false, false, 0, 0) => select shown {
+      `Local => loc.status,
+      `Remote => rem.status
+    },
+    (_, false, 0, n) if n > 0 => line(" answer above · Esc cancel "),
+    (_, true, _, _) => line(" answer above · Esc cancel "),
+    _ => line(" working… · Ctrl-C quit ")
+  };
+  let layers = array::concat(tab_layers, p.layers);
+  // a dialog (or an in-flight ceremony between dialogs) stands alone on
+  // the backdrop, nothing behind it
+  let screen = select (p.running, array::len(layers)) {
+    (false, 0) => body,
+    _ => text(&[])
+  };
+  block(#style: &theme::backdrop, &overlay(#layers: &layers,
+    input_handler(#handle: &tab_handle,
+      &input_handler(#handle: &global,
+        &layout(#direction: &`Vertical, &[
+          child(#constraint: `Min(1), screen),
+          child(#constraint: `Length(1), text(&[status]))
+        ])))))
+}

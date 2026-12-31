@@ -1,59 +1,108 @@
 use crate::Value;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{
-    decode_varint, encode_varint, varint_len, Pack, PackError, MAX_VEC,
+    MAX_VEC, Pack, PackError, decode_varint, encode_varint, varint_len,
 };
-use poolshark::{
-    global::{arc::TArc as PArc, RawPool, WeakPool},
-    local::LPooled,
-    Poolable, RawPoolable,
-};
-use seq_macro::seq;
-use serde::{de::Visitor, ser::SerializeSeq, Deserialize, Serialize};
-use smallvec::{smallvec, SmallVec};
+use poolshark::local::LPooled;
+use serde::{Deserialize, Serialize, de::Visitor, ser::SerializeSeq};
+use smallvec::{SmallVec, smallvec};
 use std::{
     borrow::Borrow,
+    cell::RefCell,
+    collections::BTreeMap,
     fmt::Debug,
     hash::{Hash, Hasher},
     mem::{self, ManuallyDrop},
     ops::{Bound, Deref, RangeBounds},
     ptr,
     slice::Iter,
-    sync::LazyLock,
+    sync::{
+        LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use triomphe::{Arc, ThinArc};
 
 const MAX_LEN: usize = 128;
+const MAX_FREE_ARCS: usize = 1024;
 
-static POOLS: [LazyLock<RawPool<ValArrayBase>>; 129] = seq!(N in 0..=128 {
-    [
-        #(LazyLock::new(|| RawPool::new(32 * (MAX_LEN + 1 - N), 1)),)*
-    ]
-});
+type Base = ThinArc<(), Value>;
 
-static APOOL: LazyLock<RawPool<PArc<ValArrayInner>>> =
-    LazyLock::new(|| RawPool::new(1024, 64));
+/// The bytes of free arrays a thread keeps. A thread that drops more
+/// arrays of a length than it builds (a parallel evaluator's) keeps the
+/// rest on that length's list, so each thread is held to this much.
+const MAX_FREE_BYTES: usize = 256 * 1024;
+
+/// The free arrays of each length (every element `Null`) and the free
+/// outer arcs (each holding `empty`), per thread: a worker that builds
+/// and drops arrays never touches another thread's lists or counts.
+struct Free {
+    bases: [Vec<Base>; MAX_LEN + 1],
+    /// The bytes `bases` hold, at most `MAX_FREE_BYTES`.
+    bytes: usize,
+    arcs: Vec<Arc<ValArrayInner>>,
+    empty: ValArrayBase,
+}
+
+thread_local! {
+    static FREE: RefCell<Free> = RefCell::new(Free {
+        bases: std::array::from_fn(|_| Vec::new()),
+        bytes: 0,
+        arcs: Vec::new(),
+        empty: ValArrayBase(ManuallyDrop::new(new_base(0))),
+    });
+}
+
+/// The bytes a free array of `len` elements holds.
+fn base_bytes(len: usize) -> usize {
+    2 * mem::size_of::<usize>() + len * mem::size_of::<Value>()
+}
 
 static EMPTY: LazyLock<ValArrayBase> =
-    LazyLock::new(|| ValArrayBase::new_with_len(POOLS[0].downgrade(), 0));
+    LazyLock::new(|| ValArrayBase(ManuallyDrop::new(new_base(0))));
+
+static EMPTY_ARRAY: LazyLock<ValArray> = LazyLock::new(|| {
+    ValArray(ManuallyDrop::new(Arc::new(ValArrayInner::Base(EMPTY.clone()))))
+});
+
+fn new_base(len: usize) -> Base {
+    ThinArc::from_header_and_iter((), (0..len).map(|_| Value::Null))
+}
 
 fn get_by_size(len: usize) -> ValArrayBase {
     if len == 0 {
-        EMPTY.clone()
-    } else if len <= MAX_LEN {
-        let pool = &POOLS[len];
-        match pool.try_take() {
-            Some(t) => t,
-            None => ValArrayBase::new_with_len(pool.downgrade(), len),
-        }
-    } else {
-        ValArrayBase::new_with_len(WeakPool::new(), len)
+        return EMPTY.clone();
     }
+    let free = (len <= MAX_LEN)
+        .then(|| {
+            FREE.try_with(|f| {
+                let mut f = f.try_borrow_mut().ok()?;
+                let base = f.bases[len].pop()?;
+                f.bytes -= base_bytes(len);
+                Some(base)
+            })
+            .ok()
+            .flatten()
+        })
+        .flatten();
+    ValArrayBase(ManuallyDrop::new(free.unwrap_or_else(|| new_base(len))))
+}
+
+fn new_arc(inner: ValArrayInner) -> ValArray {
+    let free = FREE.try_with(|f| f.try_borrow_mut().ok()?.arcs.pop()).ok().flatten();
+    let a = match free {
+        None => Arc::new(inner),
+        Some(mut a) => {
+            *Arc::get_mut(&mut a).unwrap() = inner;
+            a
+        }
+    };
+    ValArray(ManuallyDrop::new(a))
 }
 
 #[derive(Debug, Clone)]
-pub struct ValArrayBase(ManuallyDrop<ThinArc<WeakPool<Self>, Value>>);
+pub struct ValArrayBase(ManuallyDrop<Base>);
 
 impl Default for ValArrayBase {
     fn default() -> Self {
@@ -61,16 +110,188 @@ impl Default for ValArrayBase {
     }
 }
 
-impl Drop for ValArrayBase {
+/// Bound on the RE-ENTRANT depth of array destruction. A value whose
+/// elements themselves contain arrays (or a cons-style recursive ADT,
+/// whose nesting depth is its LENGTH) drops re-entrantly — each
+/// nesting level's element drop calls back into this Drop — so the
+/// Rust stack consumed is proportional to the value nesting depth:
+/// ~100k levels overflow a 2MiB thread stack in drop glue, killing
+/// the whole runtime (SIGABRT). Past this many re-entrant frames the
+/// array is moved to a global deferred queue instead, and the
+/// OUTERMOST drop frame destroys the queue iteratively, bounding
+/// stack use for arbitrary nesting. The twin of immutable_chunkmap's
+/// `Node::drop` guard (nested maps).
+const MAX_DROP_DEPTH: usize = 256;
+
+thread_local! {
+    // const-init with no drop glue: std registers NO TLS destructor
+    // for this cell, so on native-TLS platforms it stays accessible
+    // even while other TLS destructors run during thread teardown —
+    // the guard keeps working for values dropped by TLS destructors.
+    static DROP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The deferred-drop queue, bucketed by owner tag (the address of the
+/// owning thread's DROP_DEPTH cell). Global rather than thread-local:
+/// pushes only happen past MAX_DROP_DEPTH re-entrant frames — a
+/// degenerate case, so the mutex is not on any hot path (the per-drop
+/// probe is the relaxed load of DROP_DEFERRED_LEN) — and a global
+/// queue keeps working during thread teardown, when a TLS queue's own
+/// destructor may already have run (dropping a deep value from another
+/// TLS destructor then recursed unbounded). Only the owning thread
+/// takes its bucket — the same discipline as immutable_chunkmap's twin
+/// (there it is load-bearing for erased lifetimes; here it keeps the
+/// drain ordering local and stays correct if pooling ever goes
+/// thread-local). Bucketing lets the drain take its ENTIRE bucket in
+/// one mutex op and destroy the entries outside the lock, in push
+/// order.
+static DROP_DEFERRED: Mutex<BTreeMap<usize, Vec<ValArrayBase>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Cheap emptiness probe so an outermost drop with nothing deferred
+/// never touches the mutex. Relaxed suffices: only the pushing thread
+/// drains its own entries, and it sees its own increments in program
+/// order.
+static DROP_DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn deferred_lock() -> MutexGuard<'static, BTreeMap<usize, Vec<ValArrayBase>>> {
+    // a poisoned queue is structurally intact and must still drain
+    match DROP_DEFERRED.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    }
+}
+
+/// Restores DROP_DEPTH and, at the outermost frame, drains the
+/// deferred queue. An RAII guard rather than straight-line code in
+/// the Drop below so it also runs when unwinding: leaving the depth
+/// inflated would permanently disable the outermost drain on this
+/// thread, leaking every array deferred afterwards.
+struct DepthGuard {
+    depth: usize,
+    tag: usize,
+}
+
+impl Drop for DepthGuard {
     fn drop(&mut self) {
-        if ThinArc::strong_count(&self.0) > 1 {
-            unsafe { ManuallyDrop::drop(&mut self.0) }
-        } else {
-            match self.0.header.header.upgrade() {
-                Some(pool) => pool.insert(unsafe { ptr::read(self) }),
-                None => unsafe { ManuallyDrop::drop(&mut self.0) },
+        let _ = DROP_DEPTH.try_with(|d| d.set(self.depth));
+        if self.depth == 0 && DROP_DEFERRED_LEN.load(Ordering::Relaxed) > 0 {
+            drain_deferred(self.tag)
+        }
+    }
+}
+
+/// Destroy every deferred array pushed by this thread. Runs only at
+/// the outermost drop frame — including while it is unwinding.
+///
+/// The depth is HELD AT 1 for the duration so a drained array's own
+/// drop (entering at depth 1) never sees 0 and never drains NESTED
+/// inside this loop: every deferred array is destroyed by this
+/// frame's loop and the stack stays flat. A nested drain grows the
+/// stack by a few frames per deferred entry — linear in the total
+/// nesting depth, which is exactly the overflow this machinery
+/// exists to prevent.
+///
+/// Each round takes the tag's ENTIRE bucket in one mutex op and
+/// destroys the entries outside the lock, in push order (a stable,
+/// deterministic drop order); destruction can re-enter and defer
+/// deeper arrays, opening a fresh bucket, so the loop runs until the
+/// bucket stays absent.
+///
+/// Each entry is destroyed under `catch_unwind` so a panicking
+/// destructor can neither strand later entries in the queue nor
+/// double-panic the process when several entries panic. The first
+/// panic resumes once the queue is empty; later ones are dropped, and
+/// if a panic is already unwinding through this frame the resume is
+/// suppressed entirely — resuming would double-panic and abort.
+fn drain_deferred(tag: usize) {
+    let _ = DROP_DEPTH.try_with(|d| d.set(1));
+    let mut panic = None;
+    loop {
+        // NOT `while let`: a match scrutinee's temporaries live through
+        // the body, so the guard would be held while entries are
+        // destroyed — and a drained entry's drop that defers a deeper
+        // array re-locks the queue → same-thread deadlock. The `let`
+        // ends the guard's life before the destroy loop.
+        let Some(batch) = deferred_lock().remove(&tag) else { break };
+        DROP_DEFERRED_LEN.fetch_sub(batch.len(), Ordering::Relaxed);
+        for a in batch {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(a)));
+            if let Err(e) = r {
+                if panic.is_none() {
+                    panic = Some(e)
+                }
             }
         }
+    }
+    let _ = DROP_DEPTH.try_with(|d| d.set(0));
+    if let Some(e) = panic {
+        if !std::thread::panicking() {
+            std::panic::resume_unwind(e)
+        }
+    }
+}
+
+impl Drop for ValArrayBase {
+    fn drop(&mut self) {
+        // Re-entrancy guard: see MAX_DROP_DEPTH. Past the limit, move
+        // this array to the deferred queue and return — the field is
+        // ManuallyDrop, so no glue runs and ownership transfers to
+        // the queue; the outermost frame below destroys it
+        // iteratively (via its DepthGuard, so the drain also runs
+        // when unwinding). DROP_DEPTH is const-init with no drop glue
+        // and normally survives thread teardown; only if it is
+        // inaccessible (platforms without native TLS) degrade to the
+        // plain recursive drop.
+        let cell = DROP_DEPTH
+            .try_with(|d| (d.get(), d as *const std::cell::Cell<usize> as usize))
+            .ok();
+        let Some((depth, tag)) = cell else {
+            return self.really_drop();
+        };
+        if depth >= MAX_DROP_DEPTH {
+            deferred_lock().entry(tag).or_default().push(unsafe { ptr::read(self) });
+            DROP_DEFERRED_LEN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let _guard = DepthGuard { depth, tag };
+        let _ = DROP_DEPTH.try_with(|d| d.set(depth + 1));
+        self.really_drop()
+    }
+}
+
+impl ValArrayBase {
+    /// The unguarded destructor body; only called from `drop`, under
+    /// the DepthGuard whenever the TLS is accessible.
+    fn really_drop(&mut self) {
+        let mut t = unsafe { ManuallyDrop::take(&mut self.0) };
+        let len = t.slice.len();
+        if len == 0 || len > MAX_LEN || ThinArc::strong_count(&t) > 1 {
+            return;
+        }
+        t.with_arc_mut(|t| {
+            for v in Arc::get_mut(t).unwrap().slice_mut() {
+                *v = Value::Null;
+            }
+        });
+        let _ = FREE.try_with(|f| {
+            if let Ok(mut f) = f.try_borrow_mut()
+                && f.bytes + base_bytes(len) <= MAX_FREE_BYTES
+            {
+                f.bytes += base_bytes(len);
+                f.bases[len].push(t)
+            }
+        });
+    }
+}
+
+impl ValArrayBase {
+    pub(crate) fn identity(&self) -> usize {
+        self.0.ptr() as usize
+    }
+
+    pub(crate) fn strong_count(&self) -> usize {
+        ThinArc::strong_count(&self.0)
     }
 }
 
@@ -79,40 +300,6 @@ impl Deref for ValArrayBase {
 
     fn deref(&self) -> &Self::Target {
         &self.0.slice
-    }
-}
-
-unsafe impl RawPoolable for ValArrayBase {
-    fn capacity(&self) -> usize {
-        1
-    }
-
-    fn empty(pool: WeakPool<Self>) -> Self {
-        let t = ThinArc::from_header_and_iter(pool, [].into_iter());
-        ValArrayBase(ManuallyDrop::new(t))
-    }
-
-    fn reset(&mut self) {
-        self.0.with_arc_mut(|t| {
-            // reset can only be called if the arc is unique
-            for v in Arc::get_mut(t).unwrap().slice_mut().iter_mut() {
-                // ensure we drop any allocated values
-                *v = Value::Null;
-            }
-        })
-    }
-
-    fn really_drop(self) {
-        let mut t = ManuallyDrop::new(self);
-        unsafe { ManuallyDrop::drop(&mut t.0) }
-    }
-}
-
-impl ValArrayBase {
-    fn new_with_len(pool: WeakPool<Self>, len: usize) -> Self {
-        let iter = (0..len).map(|_| Value::Null);
-        let t = ThinArc::from_header_and_iter(pool, iter);
-        Self(ManuallyDrop::new(t))
     }
 }
 
@@ -149,6 +336,12 @@ pub struct ValArraySlice {
     end: Bound<usize>,
 }
 
+impl ValArraySlice {
+    pub(crate) fn base(&self) -> &ValArrayBase {
+        &self.base
+    }
+}
+
 impl Deref for ValArraySlice {
     type Target = [Value];
 
@@ -163,26 +356,39 @@ pub enum ValArrayInner {
     Slice(ValArraySlice),
 }
 
-impl Poolable for ValArrayInner {
-    fn capacity(&self) -> usize {
-        1
-    }
-
-    fn empty() -> Self {
-        Self::Base(EMPTY.clone())
-    }
-
-    fn reset(&mut self) {
-        *self = Self::Base(EMPTY.clone())
-    }
-}
-
 #[derive(Debug, Clone)]
-pub struct ValArray(PArc<ValArrayInner>);
+#[repr(transparent)]
+pub struct ValArray(ManuallyDrop<Arc<ValArrayInner>>);
 
 impl Default for ValArray {
     fn default() -> Self {
-        Self(APOOL.take())
+        EMPTY_ARRAY.clone()
+    }
+}
+
+impl Drop for ValArray {
+    fn drop(&mut self) {
+        let mut a = unsafe { ManuallyDrop::take(&mut self.0) };
+        let Some(inner) = Arc::get_mut(&mut a) else { return };
+        let empty = FREE.try_with(|f| {
+            let f = f.try_borrow().ok()?;
+            (f.arcs.len() < MAX_FREE_ARCS).then(|| f.empty.clone())
+        });
+        let Ok(Some(empty)) = empty else { return };
+        drop(mem::replace(inner, ValArrayInner::Base(empty)));
+        let _ = FREE.try_with(|f| {
+            if let Ok(mut f) = f.try_borrow_mut()
+                && f.arcs.len() < MAX_FREE_ARCS
+            {
+                f.arcs.push(a)
+            }
+        });
+    }
+}
+
+impl ValArray {
+    pub(crate) fn inner(&self) -> &Arc<ValArrayInner> {
+        &self.0
     }
 }
 
@@ -190,7 +396,7 @@ impl Deref for ValArray {
     type Target = [Value];
 
     fn deref(&self) -> &Self::Target {
-        match &*self.0 {
+        match &**self.0 {
             ValArrayInner::Base(a) => &*a,
             ValArrayInner::Slice(s) => &**s,
         }
@@ -317,20 +523,68 @@ impl<'a> IntoIterator for &'a ValArray {
 }
 
 impl ValArray {
+    /// Read element `i`'s payload as `T`, skipping the bounds check
+    /// and the per-element variant tag check that
+    /// `Value::get_as_unchecked` already skips.
+    ///
+    /// Intended for fused kernels: the typechecker has already proven
+    /// every element of `self` carries the matching primitive variant
+    /// (e.g. all `Value::F64(_)`), so the per-element work shrinks to
+    /// one indexed load at offset 8 inside the 16-byte slot. Lets a
+    /// hot loop iterate `&ValArray` without ever allocating an
+    /// unboxed `Vec<T>`.
+    ///
+    /// # Safety
+    ///
+    /// 1. `i < self.len()` — there is no bounds check.
+    /// 2. The element at index `i` must actually carry a `T` payload.
+    ///    `T` must be one of the `Copy` primitives that `Value`'s
+    ///    `#[repr(u64)]` layout stores inline at offset 8 (`i8` …
+    ///    `i64`, `u8` … `u64`, `f32`, `f64`, `bool`). Heap-backed
+    ///    payloads (`String`, `Bytes`, `Array`, …) are not safe to
+    ///    extract this way — read the slot via `&self[i]` and clone.
+    ///
+    /// Both invariants are statically guaranteed when this is called
+    /// from a kernel built by `graphix_compiler::fusion`.
+    #[inline]
+    pub unsafe fn get_unchecked<T: Copy>(&self, i: usize) -> T {
+        debug_assert!(i < self.len(), "ValArray::get_unchecked OOB");
+        let slice: &[Value] = self;
+        unsafe { *<[Value]>::get_unchecked(slice, i).get_as_unchecked::<T>() }
+    }
+
+    /// Borrow element `i`'s payload as `&T` without bounds-check or
+    /// variant-tag check. Companion to [`Self::get_unchecked`] for
+    /// non-`Copy` payloads like `ArcStr` (strings) where moving out
+    /// would invalidate the array's slot.
+    ///
+    /// # Safety
+    ///
+    /// Same invariants as `get_unchecked`: `i < self.len()` and the
+    /// slot must actually carry a `T` payload. The returned reference
+    /// borrows the `ValArray` for as long as needed.
+    #[inline]
+    pub unsafe fn get_ref_unchecked<T>(&self, i: usize) -> &T {
+        debug_assert!(i < self.len(), "ValArray::get_ref_unchecked OOB");
+        let slice: &[Value] = self;
+        unsafe { <[Value]>::get_unchecked(slice, i).get_as_unchecked::<T>() }
+    }
+
     pub fn from_iter_exact<I: Iterator<Item = Value> + ExactSizeIterator>(
         iter: I,
     ) -> Self {
         let len = iter.len();
-        let mut res = get_by_size(iter.len());
-        if len > 0 {
-            res.0.with_arc_mut(|res| {
-                let res = Arc::get_mut(res).unwrap();
-                for (i, v) in iter.enumerate() {
-                    res.slice_mut()[i] = v;
-                }
-            })
+        if len == 0 {
+            return EMPTY_ARRAY.clone();
         }
-        Self(PArc::new(&APOOL, ValArrayInner::Base(res)))
+        let mut res = get_by_size(len);
+        res.0.with_arc_mut(|res| {
+            let res = Arc::get_mut(res).unwrap();
+            for (i, v) in iter.enumerate() {
+                res.slice_mut()[i] = v;
+            }
+        });
+        new_arc(ValArrayInner::Base(res))
     }
 
     /// create a zero copy owned subslice of the array. Returns an
@@ -389,13 +643,13 @@ impl ValArray {
             }
             Ok(())
         }
-        match &*self.0 {
+        match &**self.0 {
             ValArrayInner::Base(a) => {
                 let (start, end) =
                     (r.start_bound().map(|i| *i), r.end_bound().map(|i| *i));
                 let t = ValArraySlice { base: a.clone(), start, end };
                 check_bounds(&a, start, end)?;
-                Ok(Self(PArc::new(&APOOL, ValArrayInner::Slice(t))))
+                Ok(new_arc(ValArrayInner::Slice(t)))
             }
             ValArrayInner::Slice(s) => {
                 let max_i = match s.end {
@@ -525,7 +779,7 @@ impl ValArray {
                     }
                 };
                 let t = ValArraySlice { base: s.base.clone(), start, end };
-                Ok(Self(PArc::new(&APOOL, ValArrayInner::Slice(t))))
+                Ok(new_arc(ValArrayInner::Slice(t)))
             }
         }
     }
@@ -557,11 +811,11 @@ impl<'de> Visitor<'de> for ValArrayVisitor {
     where
         A: serde::de::SeqAccess<'de>,
     {
-        let mut tmp: SmallVec<[Value; 64]> = smallvec![];
+        let mut tmp: LPooled<Vec<Value>> = LPooled::take();
         while let Some(v) = seq.next_element()? {
             tmp.push(v);
         }
-        Ok(ValArray::from(tmp))
+        Ok(ValArray::from_iter_exact(tmp.drain(..)))
     }
 }
 
@@ -608,6 +862,47 @@ impl Pack for ValArray {
                 Ok(())
             })?
         }
-        Ok(Self(PArc::new(&APOOL, ValArrayInner::Base(data))))
+        Ok(new_arc(ValArrayInner::Base(data)))
+    }
+}
+
+#[cfg(test)]
+mod free_test {
+    use super::*;
+    use std::thread;
+
+    fn free_bytes() -> usize {
+        FREE.with(|f| f.borrow().bytes)
+    }
+
+    fn arrays(len: usize, n: usize) -> Vec<ValArray> {
+        (0..n)
+            .map(|i| {
+                ValArray::from_iter_exact((0..len).map(|j| Value::I64((i + j) as i64)))
+            })
+            .collect()
+    }
+
+    /// A thread that drops arrays another thread built keeps at most
+    /// `MAX_FREE_BYTES` of them, however many arrive, and builds from
+    /// what it kept.
+    #[test]
+    fn a_thread_keeps_a_bounded_share_of_foreign_arrays() {
+        for len in [1, 2, 8, 63, 128] {
+            let n = 4 * MAX_FREE_BYTES / base_bytes(len);
+            let built = thread::spawn(move || arrays(len, n)).join().unwrap();
+            thread::spawn(move || {
+                drop(built);
+                let kept = free_bytes();
+                assert!(kept <= MAX_FREE_BYTES, "{kept} bytes of arrays of {len} kept");
+                assert!(kept + base_bytes(len) > MAX_FREE_BYTES, "{kept} bytes of {len}");
+                let reused = arrays(len, kept / base_bytes(len));
+                assert_eq!(free_bytes(), 0, "arrays of {len}");
+                drop(reused);
+                assert_eq!(free_bytes(), kept, "arrays of {len}");
+            })
+            .join()
+            .unwrap()
+        }
     }
 }

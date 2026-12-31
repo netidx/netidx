@@ -1,0 +1,6 @@
+let dir = 'netidx_admin_units_dir;
+let list = 'netidx_admin_list_units;
+let control = 'netidx_admin_control_units;
+let install = 'netidx_admin_install_unit;
+let remove = 'netidx_admin_remove_unit;
+let template = 'netidx_admin_unit_template

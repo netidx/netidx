@@ -8,32 +8,43 @@ pub use crate::resolver_client::DesiredAuth;
 use crate::{
     config::Config,
     path::Path,
-    protocol::{publisher, resolver::UserInfo},
-    resolver_client::ResolverWrite,
+    protocol::{
+        publisher,
+        resolver::{UserInfo, WriteRefusal, check_addr},
+    },
+    resolver_client::{ResolverWrite, WriteEvent},
     resolver_server::auth::Permissions,
     tls,
-    utils::{self, ChanId, ChanWrap},
+    utils::{ChanId, ChanWrap},
 };
 use ahash::{AHashMap, AHashSet};
-use anyhow::{anyhow, Error, Result};
+use anyhow::{Error, Result, anyhow};
+use compact_str::format_compact;
+use enumflags2::{BitFlags, bitflags};
 use futures::{
     channel::{
-        mpsc::{unbounded, Sender, UnboundedReceiver, UnboundedSender},
+        mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender, unbounded},
         oneshot,
     },
+    future::Shared,
     prelude::*,
     stream::FusedStream,
+    task::noop_waker_ref,
 };
 use if_addrs::get_if_addrs;
 use log::{info, warn};
 use netidx_netproto::resolver::PublisherPriority;
 use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
-use poolshark::global::{GPooled, Pool};
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use rand::{self, RngExt};
+use server::Deadlines;
 use std::{
     boxed::Box,
-    collections::{hash_map::Entry, BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, hash_map::Entry},
     convert::{From, Into, TryInto},
     default::Default,
     fmt, iter, mem,
@@ -42,9 +53,11 @@ use std::{
     result,
     str::FromStr,
     sync::{Arc, LazyLock, Weak},
+    task::Context,
     time::Duration,
 };
-use tokio::{net::TcpListener, task};
+use tokio::{net::TcpListener, task, time::Instant};
+use triomphe::Arc as TArc;
 
 /// Control how the publisher picks a bind address.
 ///
@@ -240,22 +253,14 @@ impl BindCfg {
                     let masked = Ipv4Addr::from(
                         u32::from_be_bytes(ip.octets()) & u32::from_be_bytes(nm.octets()),
                     );
-                    if &masked == addr {
-                        Some(IpAddr::V4(ip))
-                    } else {
-                        None
-                    }
+                    if &masked == addr { Some(IpAddr::V4(ip)) } else { None }
                 }
                 (IpAddr::V6(ip), IpAddr::V6(addr), IpAddr::V6(nm)) => {
                     let masked = Ipv6Addr::from(
                         u128::from_be_bytes(ip.octets())
                             & u128::from_be_bytes(nm.octets()),
                     );
-                    if &masked == addr {
-                        Some(IpAddr::V6(ip))
-                    } else {
-                        None
-                    }
+                    if &masked == addr { Some(IpAddr::V6(ip)) } else { None }
                 }
                 (_, _, _) => None,
             })
@@ -311,6 +316,163 @@ static RAWUNSUBS: LazyLock<Pool<Vec<(ClId, Id)>>> =
 static UNSUBS: LazyLock<Pool<Vec<Id>>> = LazyLock::new(|| Pool::new(100, 10_000));
 static BATCH: LazyLock<Pool<IntMap<ClId, Update>>> =
     LazyLock::new(|| Pool::new(100, 1000));
+static PUB_ERRORS: LazyLock<Pool<Vec<(Path, PublishErrors)>>> =
+    LazyLock::new(|| Pool::new(64, 10_000));
+
+/// Why the resolver would not publish a path.
+///
+/// A classification, not a diagnosis. Which resolver refused and exactly what
+/// it said is in the log; this tells you what kind of thing went wrong, and
+/// `NotPublished` tells you whether the path is in netidx at all.
+#[bitflags]
+#[repr(u64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishError {
+    /// No resolver accepted this path, or the publisher can no longer assert
+    /// it — it is not in netidx, or will cease to be when its ttl expires.
+    ///
+    /// A batch succeeds if any one member of a cluster accepts it, so reasons
+    /// without this bit mean published but degraded.
+    NotPublished,
+    /// The resolver refused the path.
+    Denied,
+    /// The path is not absolute.
+    InvalidPath,
+    /// The resolver answered with an error, or with something that did not
+    /// answer the request.
+    ResolverError,
+    /// The resolver could not be reached.
+    ResolverUnreachable,
+    /// The kerberos exchange with the resolver failed. The gssapi error is in
+    /// the log.
+    KrbError,
+    /// The tls session with the resolver failed. The rustls error is in the
+    /// log.
+    TlsError,
+    /// The resolver authenticated the publisher and then could not decide
+    /// what it is allowed to do. The name it presented did not map to a user,
+    /// or the map that would have said so did not answer — the resolver's log
+    /// says which. Nothing the publisher can do about either, but it is not
+    /// the network, and retrying will not help.
+    Unauthorized,
+    /// The resolver refused the publisher for a reason this version has no
+    /// name for. Retrying will not help.
+    Refused,
+    // the resolver refused the publisher's address at hello time
+    LinkLocalAddr,
+    BroadcastAddr,
+    PrivateAddr,
+    UnspecifiedAddr,
+    MulticastAddr,
+    LoopbackAddr,
+}
+
+// `From` in this module is the publisher's wire message
+impl std::convert::From<WriteRefusal> for PublishError {
+    fn from(r: WriteRefusal) -> Self {
+        match r {
+            WriteRefusal::LinkLocalAddr => Self::LinkLocalAddr,
+            WriteRefusal::BroadcastAddr => Self::BroadcastAddr,
+            WriteRefusal::PrivateAddr => Self::PrivateAddr,
+            WriteRefusal::UnspecifiedAddr => Self::UnspecifiedAddr,
+            WriteRefusal::MulticastAddr => Self::MulticastAddr,
+            WriteRefusal::LoopbackAddr => Self::LoopbackAddr,
+            WriteRefusal::Unauthorized => Self::Unauthorized,
+            WriteRefusal::Unknown => Self::Refused,
+        }
+    }
+}
+
+impl fmt::Display for PublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+impl std::error::Error for PublishError {}
+
+impl PublishError {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::NotPublished => "not published",
+            Self::Denied => "permission denied",
+            Self::InvalidPath => "invalid path",
+            Self::ResolverError => "resolver error",
+            Self::ResolverUnreachable => "resolver unreachable",
+            Self::KrbError => "kerberos error",
+            Self::TlsError => "tls error",
+            Self::Unauthorized => "the resolver could not authorize this publisher",
+            Self::Refused => "the resolver refused this publisher, see its log",
+            Self::LinkLocalAddr => "the publisher address is link local",
+            Self::BroadcastAddr => "the publisher address is a broadcast address",
+            Self::PrivateAddr => {
+                "the publisher address is private and the resolver is not"
+            }
+            Self::UnspecifiedAddr => "the publisher address is unspecified",
+            Self::MulticastAddr => "the publisher address is multicast",
+            Self::LoopbackAddr => {
+                "the publisher address is loopback and the resolver is not"
+            }
+        }
+    }
+
+    /// An `anyhow::Error` carrying this classification, which
+    /// `handle_failed_connect` can recover, and `d` as its message.
+    pub(crate) fn err(self, d: impl fmt::Display) -> Error {
+        Error::from(self).context(format_compact!("{d}"))
+    }
+}
+
+/// The set of reasons a path is not published, or is published but degraded.
+///
+/// Empty means published with no errors. `NotPublished` is the outcome, and
+/// the rest are why: a three member cluster where one denies and two are
+/// unreachable publishes nothing and reads `not published, permission denied,
+/// resolver unreachable`, which is exactly what happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublishErrors(pub BitFlags<PublishError>);
+
+impl PublishErrors {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, e: PublishError) -> bool {
+        self.0.contains(e)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = PublishError> {
+        self.0.iter()
+    }
+
+    pub fn insert(&mut self, e: impl Into<BitFlags<PublishError>>) {
+        self.0 |= e.into();
+    }
+}
+
+// `From` in this module is the publisher's wire message
+impl std::convert::From<PublishError> for PublishErrors {
+    fn from(e: PublishError) -> Self {
+        Self(e.into())
+    }
+}
+
+impl fmt::Display for PublishErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return write!(f, "no errors");
+        }
+        for (i, e) in self.0.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?
+            }
+            write!(f, "{}", e.name())?
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PublishErrors {}
 
 // estokes 2021: This is reasonable because there will never be
 // that many publishers in a process. Since a publisher wraps
@@ -458,9 +620,13 @@ impl Update {
     fn new() -> Self {
         Self { updates: UPDATES.take(), unsubscribes: None }
     }
+
+    fn unsubscribe(&mut self, id: Id) {
+        self.unsubscribes.get_or_insert_with(|| UNSUBS.take()).push(id)
+    }
 }
 
-type MsgQ = Sender<(Option<Duration>, Update)>;
+type MsgQ = Sender<(u64, Update)>;
 
 // The set of clients subscribed to a given value is hashconsed.
 // Instead of having a seperate hash table for each published value,
@@ -486,7 +652,9 @@ impl fmt::Debug for ExtendedAuthWrap {
 
 /// A published value.
 ///
-/// When dropped, the value will be unpublished.
+/// When dropped, the value will be unpublished, and updates to it in batches
+/// that are not yet committed are discarded. Commit first if subscribers should
+/// see the last one.
 #[derive(Debug)]
 pub struct Val(Id);
 
@@ -513,8 +681,19 @@ impl Val {
     /// subscribers will receive the queued values in the order the
     /// batches are committed.
     ///
+    /// Unless the encoded batch exceeds the wire frame limit (1 GiB),
+    /// it is never split on the way to a subscriber: a subscriber may
+    /// receive a larger batch (if consecutive batches coalesce), but
+    /// never a smaller one. Updating two values in the same batch on
+    /// a single publisher therefore guarantees they update together
+    /// in the same update batch on every subscriber watching both on
+    /// the same channel.
+    ///
     /// Clients that subscribe after an update is queued, but before
     /// the batch is committed will still receive the update.
+    ///
+    /// If the `Val` is dropped before the batch is committed the
+    /// update is discarded.
     pub fn update<T: Into<Value>>(&self, batch: &mut UpdateBatch, v: T) {
         batch.updates.push(BatchMsg::Update(None, self.0, v.into()))
     }
@@ -650,6 +829,9 @@ impl DefaultHandle {
         }
         if let Some(pb) = self.publisher.upgrade() {
             let mut pbl = pb.0.lock();
+            if pbl.stop.is_none() {
+                return Ok(());
+            }
             let inserted = match pbl.advertised.get_mut(&self.path) {
                 Some(set) => set.insert(path.clone()),
                 None => {
@@ -686,6 +868,9 @@ impl DefaultHandle {
     pub fn remove_advertisement(&self, path: &Path) {
         if let Some(pb) = self.publisher.upgrade() {
             let mut pbl = pb.0.lock();
+            if pbl.stop.is_none() {
+                return;
+            }
             let removed = match pbl.advertised.get_mut(&self.path) {
                 None => false,
                 Some(set) => {
@@ -696,7 +881,10 @@ impl DefaultHandle {
                     res
                 }
             };
-            if removed && !pbl.by_path.contains_key(path) {
+            if removed && !pbl.by_path.contains_key(path) && !pbl.is_advertised(path) {
+                if !pbl.holds_path(path) {
+                    pbl.record_error(path.clone(), PublishErrors::default());
+                }
                 pbl.to_unpublish.insert(path.clone());
                 pbl.to_publish.remove(path);
                 pbl.trigger_publish()
@@ -709,11 +897,21 @@ impl Drop for DefaultHandle {
     fn drop(&mut self) {
         if let Some(t) = self.publisher.upgrade() {
             let mut pb = t.0.lock();
+            if pb.stop.is_none() {
+                return;
+            }
             pb.default.remove(self.path.as_ref());
+            if !pb.holds_path(&self.path) {
+                pb.record_error(self.path.clone(), PublishErrors::default());
+            }
+            pb.to_publish_default.remove(&self.path);
             pb.to_unpublish_default.insert(self.path.clone());
             if let Some(paths) = pb.advertised.remove(&self.path) {
                 for path in paths {
-                    if !pb.by_path.contains_key(&path) {
+                    if !pb.by_path.contains_key(&path) && !pb.is_advertised(&path) {
+                        if !pb.holds_path(&path) {
+                            pb.record_error(path.clone(), PublishErrors::default());
+                        }
                         pb.to_publish.remove(&path);
                         pb.to_unpublish.insert(path);
                     }
@@ -771,22 +969,35 @@ impl UpdateBatch {
         }
     }
 
-    /// Commit this batch, triggering all queued values to be
-    /// sent. Any subscriber that can't accept all the updates within
-    /// `timeout` will be disconnected.
-    pub async fn commit(mut self, timeout: Option<Duration>) {
+    fn commit_inner(
+        &mut self,
+        timeout: Option<Duration>,
+        mut blocked: Option<&mut LPooled<Vec<MsgQ>>>,
+    ) {
         let empty = self.updates.is_empty()
             && self.unsubscribes.as_ref().map(|v| v.len()).unwrap_or(0) == 0;
         if empty {
             return;
         }
-        let fut = {
-            let mut batch = BATCH.take();
-            let mut pb = self.origin.0.lock();
-            for m in self.updates.drain(..) {
-                match m {
-                    BatchMsg::Update(None, id, v) => {
-                        if let Some(pbl) = pb.by_id.get_mut(&id) {
+        let mut batch = BATCH.take();
+        let mut pb = self.origin.0.lock();
+        for m in self.updates.drain(..) {
+            match m {
+                BatchMsg::Update(None, id, v) => {
+                    if let Some(pbl) = pb.by_id.get_mut(&id) {
+                        for cl in pbl.subscribed.iter() {
+                            batch
+                                .entry(*cl)
+                                .or_insert_with(Update::new)
+                                .updates
+                                .push(publisher::From::Update(id, v.clone()));
+                        }
+                        pbl.current = v;
+                    }
+                }
+                BatchMsg::UpdateChanged(id, v) => {
+                    if let Some(pbl) = pb.by_id.get_mut(&id) {
+                        if pbl.current != v {
                             for cl in pbl.subscribed.iter() {
                                 batch
                                     .entry(*cl)
@@ -797,60 +1008,132 @@ impl UpdateBatch {
                             pbl.current = v;
                         }
                     }
-                    BatchMsg::UpdateChanged(id, v) => {
-                        if let Some(pbl) = pb.by_id.get_mut(&id) {
-                            if pbl.current != v {
-                                for cl in pbl.subscribed.iter() {
-                                    batch
-                                        .entry(*cl)
-                                        .or_insert_with(Update::new)
-                                        .updates
-                                        .push(publisher::From::Update(id, v.clone()));
-                                }
-                                pbl.current = v;
-                            }
-                        }
-                    }
-                    BatchMsg::Update(Some(cl), id, v) => batch
-                        .entry(cl)
-                        .or_insert_with(Update::new)
-                        .updates
-                        .push(publisher::From::Update(id, v)),
                 }
+                BatchMsg::Update(Some(cl), id, v) => batch
+                    .entry(cl)
+                    .or_insert_with(Update::new)
+                    .updates
+                    .push(publisher::From::Update(id, v)),
             }
-            if let Some(usubs) = &mut self.unsubscribes {
-                for (cl, id) in usubs.drain(..) {
-                    let update = batch.entry(cl).or_insert_with(Update::new);
-                    match &mut update.unsubscribes {
-                        Some(u) => u.push(id),
-                        None => {
-                            let mut u = UNSUBS.take();
-                            u.push(id);
-                            update.unsubscribes = Some(u);
-                        }
-                    }
-                }
+        }
+        if let Some(usubs) = &mut self.unsubscribes {
+            for (cl, id) in usubs.drain(..) {
+                batch.entry(cl).or_insert_with(Update::new).unsubscribe(id)
             }
-            future::join_all(
-                batch
-                    .drain()
-                    .filter_map(|(cl, batch)| {
-                        pb.clients.get(&cl).map(move |cl| (cl.msg_queue.clone(), batch))
-                    })
-                    .map(|(mut q, batch)| async move {
-                        let _: Result<_, _> = q.send((timeout, batch)).await;
-                    }),
-            )
-        };
-        fut.await;
+        }
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        for (cl, batch) in batch.drain() {
+            if let Some(cl) = pb.clients.get_mut(&cl)
+                && let Some(mut q) = cl.queue_update(deadline, batch)
+                && let Some(blocked) = blocked.as_deref_mut()
+                && q.poll_ready(cx).is_pending()
+            {
+                blocked.push(q);
+            }
+        }
+    }
+
+    /// Commit this batch, triggering all queued values to be
+    /// sent. Unless the encoded batch exceeds 1 GiB, it is delivered
+    /// without being split (see [`Val::update`]). Any subscriber that
+    /// falls behind and cannot accept queued updates within `timeout`
+    /// once its send pipeline fills will be disconnected, even if it
+    /// is still reading.
+    ///
+    /// Once the batch is queued for every subscriber, the returned
+    /// future waits for any subscriber that has fallen behind to
+    /// catch up or be disconnected (pushback). If you don't want to
+    /// wait, see [`commit_without_pushback`](Self::commit_without_pushback).
+    pub async fn commit(mut self, timeout: Option<Duration>) {
+        let mut blocked: LPooled<Vec<MsgQ>> = LPooled::take();
+        self.commit_inner(timeout, Some(&mut blocked));
+        for mut q in blocked.drain(..) {
+            let _ = future::poll_fn(|cx| q.poll_ready(cx)).await;
+        }
+    }
+
+    /// Commit this batch without waiting for slow subscribers.
+    ///
+    /// This does the same thing as [`commit`](Self::commit), except
+    /// that it returns as soon as the batch has been queued for every
+    /// subscriber. It never waits for a subscriber that has fallen
+    /// behind to catch up. It does not block, and it may be called
+    /// from outside the async runtime.
+    ///
+    /// `timeout` means the same as for `commit`: any subscriber that
+    /// can't accept all the updates in this batch (and anything queued
+    /// ahead of it) within `timeout` of the commit will be
+    /// disconnected, even if it is still reading.
+    ///
+    /// # Queues can grow without bound
+    ///
+    /// Since there is no pushback, nothing limits the number of
+    /// batches that can be queued for a subscriber that is consuming
+    /// them more slowly than you are committing them. It is your
+    /// responsibility to deal with that, either by limiting the rate
+    /// at which you commit, or by passing a `timeout` so that a
+    /// subscriber that falls too far behind is disconnected, which
+    /// frees everything queued for it. If `timeout` is `None`, the
+    /// queue of a subscriber that has stopped reading will grow for
+    /// as long as you keep committing.
+    ///
+    /// # You must yield to the runtime
+    ///
+    /// Committing only queues the batch. It is sent to each
+    /// subscriber by a task running on the async runtime. `commit`
+    /// yields to the runtime whenever a subscriber falls behind, but
+    /// this function never does. If you call it in a loop from an
+    /// async task, then that loop must regularly await something
+    /// that really does yield, for example `tokio::task::yield_now`
+    /// or a sleep.
+    ///
+    /// This matters most on a single threaded runtime, where the
+    /// tasks that send to subscribers can't run at all until your
+    /// task yields. A loop that commits without yielding sends
+    /// nothing, and every batch it commits stays in memory. Since the
+    /// timeout is measured from the time of the commit, the batches
+    /// also keep getting older while they wait. When the loop finally
+    /// does yield, every subscriber with a queued batch older than
+    /// its `timeout` is disconnected, even though none of them were
+    /// slow.
+    ///
+    /// On a multi threaded runtime the sending tasks can run on
+    /// other worker threads, so this is much less likely. It can
+    /// still happen if every worker thread is busy with tasks that
+    /// don't yield.
+    pub fn commit_without_pushback(mut self, timeout: Option<Duration>) {
+        self.commit_inner(timeout, None);
     }
 }
 
 #[derive(Debug)]
 struct Client {
     msg_queue: MsgQ,
+    next_seq: u64,
+    deadlines: TArc<Deadlines>,
     subscribed: IntMap<Id, Permissions>,
-    user: Option<UserInfo>,
+    user: Option<Arc<UserInfo>>,
+}
+
+impl Client {
+    fn queue_update(
+        &mut self,
+        deadline: Option<Instant>,
+        update: Update,
+    ) -> Option<MsgQ> {
+        let mut q = self.msg_queue.clone();
+        let seq = self.next_seq + 1;
+        if q.try_send((seq, update)).is_ok() {
+            self.next_seq = seq;
+            if let Some(deadline) = deadline {
+                self.deadlines.push(seq, deadline);
+            }
+            Some(q)
+        } else {
+            None
+        }
+    }
 }
 
 /// Information about a published value including its current value and subscribers.
@@ -876,10 +1159,20 @@ impl Published {
     }
 }
 
+type ErrorChan = Sender<GPooled<Vec<(Path, PublishErrors)>>>;
+
+#[derive(Debug)]
+enum PublishCmd {
+    Trigger,
+    Flush(oneshot::Sender<()>),
+    Shutdown { stopped: Option<oneshot::Receiver<()>>, done: Option<oneshot::Sender<()>> },
+}
+
 #[derive(Debug)]
 struct PublisherInner {
     addr: SocketAddr,
     stop: Option<oneshot::Sender<oneshot::Sender<()>>>,
+    shutdown_done: Option<Shared<oneshot::Receiver<()>>>,
     clients: IntMap<ClId, Client>,
     hc_subscribed: AHashMap<BTreeSet<ClId>, Subscribed>,
     by_path: AHashMap<Path, Id>,
@@ -888,7 +1181,7 @@ struct PublisherInner {
     on_write_chans: AHashMap<ChanWrap<GPooled<Vec<WriteRequest>>>, (ChanId, IntSet<Id>)>,
     on_event_chans: Vec<UnboundedSender<Event>>,
     on_event_by_id_chans: IntMap<Id, Vec<UnboundedSender<Event>>>,
-    extended_auth: Option<ExtendedAuthWrap>,
+    extended_auth: Option<Arc<ExtendedAuthWrap>>,
     on_write: IntMap<Id, Vec<(ChanId, Sender<GPooled<Vec<WriteRequest>>>)>>,
     resolver: ResolverWrite,
     advertised: AHashMap<Path, AHashSet<Path>>,
@@ -898,17 +1191,65 @@ struct PublisherInner {
     to_unpublish_default: GPooled<AHashSet<Path>>,
     to_unsubscribe: GPooled<IntMap<Id, Subscribed>>,
     publish_triggered: bool,
-    trigger_publish: UnboundedSender<Option<oneshot::Sender<()>>>,
+    trigger_publish: UnboundedSender<PublishCmd>,
     wait_clients: AHashMap<Id, Vec<oneshot::Sender<()>>>,
     wait_any_client: Vec<oneshot::Sender<()>>,
     default: BTreeMap<Path, UnboundedSender<(Path, oneshot::Sender<()>)>>,
+    /// paths the resolver is not holding as we asked. Empty in the happy path.
+    failing: AHashMap<Path, PublishErrors>,
+    error_chans: Vec<ErrorChan>,
+    /// registered but not yet told what is already wrong. The error task
+    /// moves them to `error_chans` when it has told them.
+    new_error_chans: Vec<ErrorChan>,
+    /// staged under this lock, sent by the error task, which is the only
+    /// place that may wait on a slow consumer
+    pending_errors: GPooled<Vec<(Path, PublishErrors)>>,
+    error_notify: Sender<()>,
 }
 
 impl PublisherInner {
+    /// Record that `path`'s error set is now `errors`. Edge triggered: a
+    /// publisher restates its whole publish set on every heartbeat.
+    fn record_error(&mut self, path: Path, errors: PublishErrors) {
+        let changed = if errors.is_empty() {
+            self.failing.remove(&path).is_some()
+        } else {
+            match self.failing.get_mut(&path) {
+                Some(e) if *e == errors => false,
+                Some(e) => {
+                    *e = errors;
+                    true
+                }
+                None => {
+                    self.failing.insert(path.clone(), errors);
+                    true
+                }
+            }
+        };
+        if changed && !self.error_chans.is_empty() {
+            self.pending_errors.push((path, errors));
+            // a queued notification already says "there is work"
+            let _ = self.error_notify.try_send(());
+        }
+    }
+
+    /// Everything that is already wrong, for a consumer that has just
+    /// arrived. Nothing else restates a condition that has stopped changing.
+    fn current_errors(&self) -> LPooled<Vec<(Path, PublishErrors)>> {
+        self.failing.iter().map(|(p, e)| (p.clone(), *e)).collect()
+    }
+
     fn is_advertised(&self, path: &Path) -> bool {
         self.advertised
             .iter()
             .any(|(b, set)| Path::is_parent(&**b, &**path) && set.contains(path))
+    }
+
+    fn holds_path(&self, path: &Path) -> bool {
+        self.stop.is_some()
+            && (self.by_path.contains_key(path)
+                || self.default.contains_key(path)
+                || self.is_advertised(path))
     }
 
     pub fn check_publish(&self, path: &Path) -> Result<()> {
@@ -936,6 +1277,10 @@ impl PublisherInner {
 
     fn unpublish(&mut self, path: &Path) {
         self.by_path.remove(path);
+        if !self.holds_path(path) {
+            // a name nobody asked us to publish any more has no condition
+            self.record_error(path.clone(), PublishErrors::default());
+        }
         if !self.is_advertised(path) {
             self.to_publish.remove(path);
             self.to_unpublish.insert(path.clone());
@@ -943,31 +1288,42 @@ impl PublisherInner {
         }
     }
 
+    fn stop_writes(&mut self, id: Id) {
+        if let Some(chans) = self.on_write.remove(&id) {
+            for (_, c) in chans {
+                match self.on_write_chans.entry(ChanWrap(c)) {
+                    Entry::Vacant(_) => (),
+                    Entry::Occupied(mut e) => {
+                        e.get_mut().1.remove(&id);
+                        if e.get().1.is_empty() {
+                            e.remove();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn destroy_val(&mut self, id: Id) {
         if let Some(pbl) = self.by_id.remove(&id) {
+            self.destroy_on_idle.remove(&id);
             let path = pbl.path;
             for path in iter::once(&path).chain(pbl.aliases.iter().flat_map(|v| v.iter()))
             {
                 self.unpublish(path)
             }
             self.wait_clients.remove(&id);
-            if let Some(chans) = self.on_write.remove(&id) {
-                for (_, c) in chans {
-                    match self.on_write_chans.entry(ChanWrap(c)) {
-                        Entry::Vacant(_) => (),
-                        Entry::Occupied(mut e) => {
-                            e.get_mut().1.remove(&id);
-                            if e.get().1.is_empty() {
-                                e.remove();
-                            }
-                        }
-                    }
-                }
-            }
+            self.stop_writes(id);
             self.send_event(Event::Destroyed(id));
             self.on_event_by_id_chans.remove(&id);
             if pbl.subscribed.len() > 0 {
+                for cl in pbl.subscribed.iter() {
+                    if let Some(cl) = self.clients.get_mut(cl) {
+                        cl.subscribed.remove(&id);
+                    }
+                }
                 self.to_unsubscribe.insert(id, pbl.subscribed);
+                self.trigger_publish();
             }
         }
     }
@@ -990,7 +1346,8 @@ impl PublisherInner {
     fn trigger_publish(&mut self) {
         if !self.publish_triggered {
             self.publish_triggered = true;
-            let _: Result<_, _> = self.trigger_publish.unbounded_send(None);
+            let _: Result<_, _> =
+                self.trigger_publish.unbounded_send(PublishCmd::Trigger);
         }
     }
 
@@ -1002,7 +1359,7 @@ impl PublisherInner {
                 .or_insert_with(|| (ChanId::new(), IntSet::default()));
             e.1.insert(id);
             let cid = e.0;
-            let mut gc = Vec::new();
+            let mut gc: LPooled<Vec<_>> = LPooled::take();
             let ow = self.on_write.entry(id).or_insert_with(Vec::new);
             ow.retain(|(_, c)| {
                 if c.is_closed() {
@@ -1012,8 +1369,10 @@ impl PublisherInner {
                     true
                 }
             });
-            ow.push((cid, tx));
-            for c in gc {
+            if !ow.iter().any(|(c, _)| *c == cid) {
+                ow.push((cid, tx));
+            }
+            for c in gc.drain(..) {
                 self.on_write_chans.remove(&c);
             }
         }
@@ -1028,20 +1387,21 @@ impl Drop for PublisherInner {
             rx
         });
         if let Some(stopped) = stopped {
-            let resolver = self.resolver.clone();
-            tokio::spawn(async move {
-                let _ = stopped.await;
-                let _ = resolver.clear().await;
+            let _ = self.trigger_publish.unbounded_send(PublishCmd::Shutdown {
+                stopped: Some(stopped),
+                done: None,
             });
         }
     }
 }
 
-#[derive(Clone)]
-struct PublisherWeak(Weak<Mutex<PublisherInner>>);
+/// A weak reference to a [`Publisher`].
+#[derive(Debug, Clone)]
+pub struct PublisherWeak(Weak<Mutex<PublisherInner>>);
 
 impl PublisherWeak {
-    fn upgrade(&self) -> Option<Publisher> {
+    /// Upgrade to a strong [`Publisher`] if the publisher is still alive.
+    pub fn upgrade(&self) -> Option<Publisher> {
         Weak::upgrade(&self.0).map(|r| Publisher(r))
     }
 }
@@ -1060,6 +1420,7 @@ pub struct PublisherBuilder {
     priority: PublisherPriority,
     max_clients: usize,
     slack: usize,
+    follow_config: bool,
 }
 
 impl PublisherBuilder {
@@ -1071,11 +1432,15 @@ impl PublisherBuilder {
             priority: PublisherPriority::Normal,
             max_clients: 768,
             slack: 3,
+            follow_config: true,
         }
     }
 
     pub async fn build(&mut self) -> Result<Publisher> {
-        let cfg = self.config.take().ok_or_else(|| anyhow!("config is required"))?;
+        let mut cfg = self.config.take().ok_or_else(|| anyhow!("config is required"))?;
+        if !self.follow_config {
+            cfg.detach();
+        }
         let desired_auth = self.desired_auth.take().unwrap_or_else(|| cfg.default_auth());
         let bind_cfg =
             self.bind_cfg.take().unwrap_or_else(|| cfg.default_bind_config.clone());
@@ -1102,6 +1467,20 @@ impl PublisherBuilder {
     /// specified then the config default will be used.
     pub fn bind_cfg(&mut self, bind: Option<BindCfg>) -> &mut Self {
         self.bind_cfg = bind;
+        self
+    }
+
+    /// Whether to follow the config file's resolver addresses as they
+    /// change. Default true.
+    ///
+    /// A config loaded from a file keeps a pointer back to it, and the
+    /// publisher re-reads the address list so that a resolver added to or
+    /// removed from the cluster reaches it without a restart. Set this false
+    /// to pin the addresses you started with — which you must do if you
+    /// modify `Config::addrs` yourself, since otherwise the file wins.
+    /// Configs built in memory are unaffected either way.
+    pub fn follow_config(&mut self, follow: bool) -> &mut Self {
+        self.follow_config = follow;
         self
     }
 
@@ -1159,7 +1538,8 @@ impl PublisherBuilder {
 pub struct Publisher(Arc<Mutex<PublisherInner>>);
 
 impl Publisher {
-    fn downgrade(&self) -> PublisherWeak {
+    /// Create a weak reference to this publisher.
+    pub fn downgrade(&self) -> PublisherWeak {
         PublisherWeak(Arc::downgrade(&self.0))
     }
 
@@ -1175,7 +1555,7 @@ impl Publisher {
         slack: usize,
     ) -> Result<Publisher> {
         let (public, private) = bind_cfg.select()?;
-        utils::check_addr(public, &resolver.addrs)?;
+        check_addr(public, &resolver.addrs)?;
         let (addr, listener) = match bind_cfg {
             BindCfg::Exact(addr) => {
                 let l = TcpListener::bind(&addr).await?;
@@ -1215,9 +1595,13 @@ impl Publisher {
             ResolverWrite::new(resolver, desired_auth.clone(), addr, priority)?;
         let (stop, receive_stop) = oneshot::channel();
         let (tx_trigger, rx_trigger) = unbounded();
+        let write_events = resolver.events();
+        let (error_notify, error_rx) = mpsc::channel(0);
+        let pb_resolver = resolver.clone();
         let pb = Publisher(Arc::new(Mutex::new(PublisherInner {
             addr,
             stop: Some(stop),
+            shutdown_done: None,
             clients: IntMap::default(),
             hc_subscribed: AHashMap::default(),
             by_path: AHashMap::new(),
@@ -1240,6 +1624,11 @@ impl Publisher {
             wait_clients: AHashMap::default(),
             wait_any_client: Vec::new(),
             default: BTreeMap::new(),
+            failing: AHashMap::default(),
+            error_chans: Vec::new(),
+            new_error_chans: Vec::new(),
+            pending_errors: PUB_ERRORS.take(),
+            error_notify,
         })));
         task::spawn({
             let pb_weak = pb.downgrade();
@@ -1260,8 +1649,24 @@ impl Publisher {
         task::spawn({
             let pb_weak = pb.downgrade();
             async move {
-                publish_loop(pb_weak, rx_trigger).await;
+                publish_loop(pb_weak, pb_resolver, rx_trigger).await;
                 info!("publish loop shutdown")
+            }
+        });
+        if let Some(write_events) = write_events {
+            task::spawn({
+                let pb_weak = pb.downgrade();
+                async move {
+                    record_loop(pb_weak, write_events).await;
+                    info!("publisher record loop shutdown")
+                }
+            });
+        }
+        task::spawn({
+            let pb_weak = pb.downgrade();
+            async move {
+                error_loop(pb_weak, error_rx).await;
+                info!("publisher error loop shutdown")
             }
         });
         PUBLISHERS.lock().push(pb.downgrade());
@@ -1277,16 +1682,36 @@ impl Publisher {
     /// The extended authorization function is called after all other
     /// authorization steps have been completed.
     ///
+    /// `f` may use the publisher, for example to look up the path of the
+    /// id, or to publish. Give it a [`PublisherWeak`], since a publisher
+    /// that owns itself is never dropped. `f` may be called for several
+    /// clients at once, and the client it was called for waits until it
+    /// returns. It runs on a thread of the async runtime, so if it has to
+    /// wait, for example for a database, it must do that in
+    /// [`tokio::task::block_in_place`].
+    ///
+    /// If the value is dropped or replaced while `f` runs and `f` returns
+    /// true, the client is told that there is no such value (and any
+    /// default publisher covering the path is not invoked). If `f` returns
+    /// false, the client is told that the subscription was denied.
+    ///
     /// Only one extended authorization function may be set for a
     /// given publisher. If a new one is set the old one will be
-    /// overwritten.
+    /// overwritten. A call to the old one that is already running still
+    /// decides the subscription it was made for.
     pub fn set_extended_authorization(&self, f: ExtendedAuth) {
-        self.0.lock().extended_auth = Some(ExtendedAuthWrap(f));
+        self.replace_extended_authorization(Some(Arc::new(ExtendedAuthWrap(f))))
     }
 
     /// Remove the extended authorization function.
     pub fn clear_extended_authorization(&self) {
-        self.0.lock().extended_auth = None;
+        self.replace_extended_authorization(None)
+    }
+
+    /// The old function may own a `Val`, which takes the lock when it is dropped.
+    fn replace_extended_authorization(&self, new: Option<Arc<ExtendedAuthWrap>>) {
+        let old = mem::replace(&mut self.0.lock().extended_auth, new);
+        drop(old)
     }
 
     /// Perform a clean shutdown of the publisher.
@@ -1301,24 +1726,53 @@ impl Publisher {
     ///
     /// Drop does the same thing, but doesn't wait for every operation to finish.
     pub async fn shutdown(self) {
-        let stopped = mem::replace(&mut self.0.lock().stop, None).map(|stop| {
-            let (tx, rx) = oneshot::channel();
-            let _ = stop.send(tx);
-            rx
-        });
-        // wait for the listener to stop
-        if let Some(stopped) = stopped {
-            let _ = stopped.await;
-        }
         // clear out the clients
-        let resolver = {
+        let (extended_auth, done) = {
             let mut inner = self.0.lock();
-            inner.clients.clear();
-            inner.by_id.clear();
-            inner.resolver.clone()
+            if let Some(done) = inner.shutdown_done.clone() {
+                (None, done)
+            } else {
+                let stopped = inner.stop.take().map(|stop| {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = stop.send(tx);
+                    rx
+                });
+                inner.clients.clear();
+                inner.hc_subscribed.clear();
+                inner.by_id.clear();
+                inner.by_path.clear();
+                inner.destroy_on_idle.clear();
+                inner.default.clear();
+                inner.advertised.clear();
+                inner.to_publish.clear();
+                inner.to_publish_default.clear();
+                inner.to_unpublish.clear();
+                inner.to_unpublish_default.clear();
+                inner.to_unsubscribe.clear();
+                inner.wait_clients.clear();
+                inner.wait_any_client.clear();
+                // end every write and event channel, so nothing is left waiting
+                // on this publisher
+                inner.on_write.clear();
+                inner.on_write_chans.clear();
+                inner.on_event_chans.clear();
+                inner.on_event_by_id_chans.clear();
+                inner.error_chans.clear();
+                inner.new_error_chans.clear();
+                inner.failing.clear();
+                inner.pending_errors.clear();
+                let extended_auth = inner.extended_auth.take();
+                let (tx, rx) = oneshot::channel();
+                let _ = inner
+                    .trigger_publish
+                    .unbounded_send(PublishCmd::Shutdown { stopped, done: Some(tx) });
+                let done = rx.shared();
+                inner.shutdown_done = Some(done.clone());
+                (extended_auth, done)
+            }
         };
-        // clear out the resolver
-        let _: Result<_> = resolver.clear().await;
+        drop(extended_auth);
+        let _ = done.await;
     }
 
     /// Get the `SocketAddr` that publisher is bound to.
@@ -1516,7 +1970,7 @@ impl Publisher {
         if pb.stop.is_none() {
             bail!("publisher is dead")
         }
-        pb.to_unpublish.remove(base.as_ref());
+        pb.to_unpublish_default.remove(base.as_ref());
         pb.to_publish_default.insert(
             base.clone(),
             if flags.is_empty() { None } else { Some(flags.bits()) },
@@ -1572,7 +2026,8 @@ impl Publisher {
     /// uploaded to the resolver, you can call `flushed`.
     pub async fn flushed(&self) {
         let (tx, rx) = oneshot::channel();
-        let _: Result<_, _> = self.0.lock().trigger_publish.unbounded_send(Some(tx));
+        let _: Result<_, _> =
+            self.0.lock().trigger_publish.unbounded_send(PublishCmd::Flush(tx));
         let _ = rx.await;
     }
 
@@ -1587,7 +2042,7 @@ impl Publisher {
     pub async fn wait_any_client(&self) {
         let wait = {
             let mut inner = self.0.lock();
-            if inner.clients.len() > 0 {
+            if inner.stop.is_none() || inner.clients.len() > 0 {
                 return;
             } else {
                 let (tx, rx) = oneshot::channel();
@@ -1602,9 +2057,16 @@ impl Publisher {
     ///
     /// This will always wait for a new client, even if there are clients connected.
     pub async fn wait_any_new_client(&self) {
-        let (tx, rx) = oneshot::channel();
-        self.0.lock().wait_any_client.push(tx);
-        let _ = rx.await;
+        let wait = {
+            let mut inner = self.0.lock();
+            if inner.stop.is_none() {
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            inner.wait_any_client.push(tx);
+            rx
+        };
+        let _ = wait.await;
     }
 
     /// Wait for at least one client to subscribe to the specified value.
@@ -1691,9 +2153,11 @@ impl Publisher {
     /// certificate. If the authentication mechanism is Local then
     /// this will be the local user name.
     ///
+    /// The groups are the ones the user had when the client connected.
+    ///
     /// This will always be None if the auth mechanism is Anonymous.
     pub fn user(&self, client: &ClId) -> Option<UserInfo> {
-        self.0.lock().clients.get(client).and_then(|c| c.user.clone())
+        self.0.lock().clients.get(client).and_then(|c| c.user.as_deref().cloned())
     }
 
     /// Get the number of clients subscribed to a published `Val`.
@@ -1724,8 +2188,7 @@ impl Publisher {
 
     /// Stop accepting writes to the specified id.
     pub fn stop_writes(&self, id: Id) {
-        let mut pb = self.0.lock();
-        pb.on_write.remove(&id);
+        self.0.lock().stop_writes(id);
     }
 
     /// Register `tx` to receive a message about publisher events.
@@ -1745,31 +2208,172 @@ impl Publisher {
     pub fn events_for_id(&self, id: Id, tx: UnboundedSender<Event>) {
         self.0.lock().on_event_by_id_chans.entry(id).or_insert(vec![]).push(tx);
     }
+
+    /// Register a channel to receive errors about published paths.
+    ///
+    /// An item is sent whenever a path's condition changes. An empty set
+    /// means published with nothing wrong. A set without `NotPublished` means
+    /// published, but at least one resolver refused it.
+    ///
+    /// The set is only a classification, the full detail can be read by
+    /// enabling logging, how you do that depends on which logger crate you
+    /// are using.
+    ///
+    /// When you register a new channel it will receive an initial state
+    /// describing everything that is currently failing, and will thereafter
+    /// receive only updates.
+    ///
+    /// If any of your registered channels becomes full, reporting of errors to
+    /// other registered channels will be delayed. Delayed error reporting will
+    /// *NOT* effect the operation of the publisher
+    ///
+    /// Drop the channel to stop receiving.
+    pub fn errors(&self, tx: Sender<GPooled<Vec<(Path, PublishErrors)>>>) {
+        let mut t = self.0.lock();
+        t.new_error_chans.push(tx);
+        let _ = t.error_notify.try_send(());
+    }
+
+    /// The condition of a published value: everything true of its path, or of
+    /// any of its aliases.
+    pub fn publish_errors(&self, id: Id) -> PublishErrors {
+        let t = self.0.lock();
+        let mut errors = PublishErrors::default();
+        if let Some(pbl) = t.by_id.get(&id) {
+            let paths =
+                iter::once(&pbl.path).chain(pbl.aliases.iter().flat_map(|v| v.iter()));
+            for path in paths {
+                if let Some(e) = t.failing.get(path) {
+                    errors.insert(e.0)
+                }
+            }
+        }
+        errors
+    }
+
+    /// The condition of one published path.
+    ///
+    /// Unlike [`publish_errors`](Publisher::publish_errors) this asks about a
+    /// single name, which is the only way to ask about an alias the resolver
+    /// treated differently from the value's own path, or about a
+    /// [`publish_default`](Publisher::publish_default) base, which has no id.
+    pub fn publish_errors_for_path<S: AsRef<str>>(&self, path: S) -> PublishErrors {
+        self.0.lock().failing.get(path.as_ref()).copied().unwrap_or_default()
+    }
+}
+
+/// Deliver staged error state changes to the registered channels, and the
+/// whole current state to channels that have just registered. The only place
+/// that waits on a consumer; producers just stage.
+async fn error_loop(publisher: PublisherWeak, mut notify: Receiver<()>) {
+    async fn send_errors(batch: &[(Path, PublishErrors)], chans: &mut [ErrorChan]) {
+        if !batch.is_empty() {
+            for c in chans.iter_mut() {
+                let mut b = PUB_ERRORS.take();
+                b.extend(batch.iter().cloned());
+                let _ = c.send(b).await;
+            }
+        }
+    }
+    while let Some(()) = notify.next().await {
+        // whatever is staged while we are blocked goes out too
+        loop {
+            let (batch, current, mut chans, mut joining) = match publisher.upgrade() {
+                None => return,
+                Some(p) => {
+                    let mut pb = p.0.lock();
+                    let joining: LPooled<Vec<_>> = pb.new_error_chans.drain(..).collect();
+                    if pb.pending_errors.is_empty() && joining.is_empty() {
+                        break;
+                    }
+                    let batch = mem::replace(&mut pb.pending_errors, PUB_ERRORS.take());
+                    let current = if joining.is_empty() {
+                        LPooled::take()
+                    } else {
+                        pb.current_errors()
+                    };
+                    let chans: LPooled<Vec<_>> = pb.error_chans.iter().cloned().collect();
+                    // from here on they are told about changes like anyone else
+                    pb.error_chans.extend(joining.iter().cloned());
+                    (batch, current, chans, joining)
+                }
+            };
+            send_errors(&batch, &mut chans).await;
+            send_errors(&current, &mut joining).await;
+            if let Some(p) = publisher.upgrade() {
+                p.0.lock().error_chans.retain(|c| !c.is_closed());
+            }
+        }
+    }
+}
+
+/// Must not be an arm of `publish_loop`, which waits on the very thing being
+/// reported about.
+async fn record_loop(
+    publisher: PublisherWeak,
+    mut events: UnboundedReceiver<GPooled<Vec<WriteEvent>>>,
+) {
+    while let Some(mut batch) = events.next().await {
+        match publisher.upgrade() {
+            None => break,
+            Some(publisher) => {
+                let mut pb = publisher.0.lock();
+                for ev in batch.drain(..) {
+                    if ev.errors.is_empty() || pb.holds_path(&ev.path) {
+                        pb.record_error(ev.path, ev.errors);
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn publish_loop(
     publisher: PublisherWeak,
-    mut trigger_rx: UnboundedReceiver<Option<oneshot::Sender<()>>>,
+    resolver: ResolverWrite,
+    mut trigger_rx: UnboundedReceiver<PublishCmd>,
 ) {
-    while let Some(reply) = trigger_rx.next().await {
-        if let Some(publisher) = publisher.upgrade() {
-            let mut to_publish;
-            let mut to_publish_default;
-            let mut to_unpublish;
-            let mut to_unpublish_default;
-            let mut to_unsubscribe;
-            let resolver = {
-                let mut pb = publisher.0.lock();
-                to_publish = mem::replace(&mut pb.to_publish, TOPUB.take());
-                to_publish_default =
-                    mem::replace(&mut pb.to_publish_default, TOPUB.take());
-                to_unpublish = mem::replace(&mut pb.to_unpublish, TOUPUB.take());
-                to_unpublish_default =
-                    mem::replace(&mut pb.to_unpublish_default, TOUPUB.take());
-                to_unsubscribe = mem::replace(&mut pb.to_unsubscribe, TOUSUB.take());
-                pb.publish_triggered = false;
-                pb.resolver.clone()
-            };
+    loop {
+        let cmd = match trigger_rx.next().await {
+            None => break,
+            Some(cmd) => cmd,
+        };
+        let reply = match cmd {
+            PublishCmd::Trigger => None,
+            PublishCmd::Flush(reply) => Some(reply),
+            PublishCmd::Shutdown { stopped, done } => {
+                if let Some(stopped) = stopped {
+                    let _ = stopped.await;
+                }
+                let _: Result<_> = resolver.clear().await;
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+                break;
+            }
+        };
+        let work = publisher.upgrade().and_then(|publisher| {
+            let mut pb = publisher.0.lock();
+            if pb.stop.is_none() {
+                return None;
+            }
+            pb.publish_triggered = false;
+            Some((
+                mem::replace(&mut pb.to_publish, TOPUB.take()),
+                mem::replace(&mut pb.to_publish_default, TOPUB.take()),
+                mem::replace(&mut pb.to_unpublish, TOUPUB.take()),
+                mem::replace(&mut pb.to_unpublish_default, TOUPUB.take()),
+                mem::replace(&mut pb.to_unsubscribe, TOUSUB.take()),
+            ))
+        });
+        if let Some((
+            mut to_publish,
+            mut to_publish_default,
+            mut to_unpublish,
+            mut to_unpublish_default,
+            mut to_unsubscribe,
+        )) = work
+        {
             if to_publish.len() > 0 {
                 if let Err(e) = resolver.publish_with_flags(to_publish.drain()).await {
                     warn!("failed to publish some paths {} will retry", e);
@@ -1795,15 +2399,22 @@ async fn publish_loop(
                 }
             }
             if to_unsubscribe.len() > 0 {
-                let mut usubs = RAWUNSUBS.take();
+                let mut batch = BATCH.take();
                 for (id, subs) in to_unsubscribe.drain() {
                     for cl in subs.iter() {
-                        usubs.push((*cl, id));
+                        batch.entry(*cl).or_insert_with(Update::new).unsubscribe(id)
                     }
                 }
-                let mut batch = publisher.start_batch();
-                batch.unsubscribes = Some(usubs);
-                batch.commit(None).await;
+                if let Some(publisher) = publisher.upgrade() {
+                    let mut pb = publisher.0.lock();
+                    for (cl, update) in batch.drain() {
+                        if let Some(cl) = pb.clients.get_mut(&cl) {
+                            // A new clone always has room for one message, so this only
+                            // fails if the client is gone.
+                            let _ = cl.queue_update(None, update);
+                        }
+                    }
+                }
             }
         }
         if let Some(reply) = reply {
@@ -1811,3 +2422,6 @@ async fn publish_loop(
         }
     }
 }
+
+#[cfg(test)]
+mod review;

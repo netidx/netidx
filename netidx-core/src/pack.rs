@@ -55,7 +55,7 @@
 
 use arcstr::ArcStr;
 use arrayvec::{ArrayString, ArrayVec};
-use bytes::{buf, Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut, buf};
 use chrono::{
     naive::{NaiveDate, NaiveDateTime},
     prelude::*,
@@ -63,9 +63,9 @@ use chrono::{
 use compact_str::CompactString;
 use indexmap::{IndexMap, IndexSet};
 use poolshark::{
-    global::{take_any, GPooled},
-    local::LPooled,
     Poolable,
+    global::{GPooled, take_any},
+    local::LPooled,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -184,29 +184,25 @@ impl<T: Pack + Any + Send + Sync + Poolable> Pack for GPooled<T> {
     }
 }
 
-impl Pack for net::SocketAddr {
+impl Pack for net::IpAddr {
     fn encoded_len(&self) -> usize {
         match self {
-            net::SocketAddr::V4(_) => 7,
-            net::SocketAddr::V6(_) => 27,
+            net::IpAddr::V4(_) => 5,
+            net::IpAddr::V6(_) => 17,
         }
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
         match self {
-            net::SocketAddr::V4(v4) => {
+            net::IpAddr::V4(v4) => {
                 buf.put_u8(0);
-                buf.put_u32(u32::from_be_bytes(v4.ip().octets()));
-                buf.put_u16(v4.port());
+                buf.put_u32(u32::from_be_bytes(v4.octets()));
             }
-            net::SocketAddr::V6(v6) => {
+            net::IpAddr::V6(v6) => {
                 buf.put_u8(1);
-                for s in &v6.ip().segments() {
+                for s in &v6.segments() {
                     buf.put_u16(*s);
                 }
-                buf.put_u16(v6.port());
-                buf.put_u32(v6.flowinfo());
-                buf.put_u32(v6.scope_id());
             }
         }
         Ok(())
@@ -214,26 +210,81 @@ impl Pack for net::SocketAddr {
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         match <u8 as Pack>::decode(buf)? {
-            0 => {
-                let ip =
-                    net::Ipv4Addr::from(u32::to_be_bytes(<u32 as Pack>::decode(buf)?));
+            0 => Ok(net::IpAddr::V4(net::Ipv4Addr::from(u32::to_be_bytes(
+                <u32 as Pack>::decode(buf)?,
+            )))),
+            1 => {
+                let mut segments = [0u16; 8];
+                for seg in segments.iter_mut() {
+                    *seg = <u16 as Pack>::decode(buf)?;
+                }
+                Ok(net::IpAddr::V6(net::Ipv6Addr::from(segments)))
+            }
+            _ => Err(PackError::UnknownTag),
+        }
+    }
+}
+
+/// An [`net::IpAddr`] followed by the port, and for v6 the flowinfo and scope
+/// id. A socket address therefore begins with exactly the bytes of the address
+/// it contains.
+impl Pack for net::SocketAddr {
+    fn encoded_len(&self) -> usize {
+        <net::IpAddr as Pack>::encoded_len(&self.ip())
+            + match self {
+                net::SocketAddr::V4(_) => 2,
+                net::SocketAddr::V6(_) => 10,
+            }
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        <net::IpAddr as Pack>::encode(&self.ip(), buf)?;
+        buf.put_u16(self.port());
+        if let net::SocketAddr::V6(v6) = self {
+            buf.put_u32(v6.flowinfo());
+            buf.put_u32(v6.scope_id());
+        }
+        Ok(())
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        match <net::IpAddr as Pack>::decode(buf)? {
+            net::IpAddr::V4(ip) => {
                 let port = <u16 as Pack>::decode(buf)?;
                 Ok(net::SocketAddr::V4(net::SocketAddrV4::new(ip, port)))
             }
-            1 => {
-                let mut segments = [0u16; 8];
-                for i in 0..8 {
-                    segments[i] = <u16 as Pack>::decode(buf)?;
-                }
+            net::IpAddr::V6(ip) => {
                 let port = <u16 as Pack>::decode(buf)?;
                 let flowinfo = <u32 as Pack>::decode(buf)?;
                 let scope_id = <u32 as Pack>::decode(buf)?;
-                let ip = net::Ipv6Addr::from(segments);
-                let v6 = net::SocketAddrV6::new(ip, port, flowinfo, scope_id);
-                Ok(net::SocketAddr::V6(v6))
+                Ok(net::SocketAddr::V6(net::SocketAddrV6::new(
+                    ip, port, flowinfo, scope_id,
+                )))
             }
-            _ => return Err(PackError::UnknownTag),
         }
+    }
+}
+
+/// A filesystem path, as its bytes.
+///
+/// Deliberately not portable across platforms: a path is only ever meaningful
+/// on the machine it names, so the only correct use is handing a host back a
+/// path it supplied. A non-UTF-8 path is refused rather than lossily converted,
+/// because a path that comes back different is worse than one that fails.
+impl Pack for std::path::PathBuf {
+    fn encoded_len(&self) -> usize {
+        let len = self.as_os_str().len();
+        varint_len(len as u64) + len
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        let Some(s) = self.to_str() else { return Err(PackError::InvalidFormat) };
+        encode_varint(s.len() as u64, buf);
+        Ok(buf.put_slice(s.as_bytes()))
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        Ok(std::path::PathBuf::from(<String as Pack>::decode(buf)?))
     }
 }
 
@@ -1413,6 +1464,36 @@ impl<T: Pack> Pack for Option<T> {
     }
 }
 
+impl<T: Pack, U: Pack> Pack for crate::utils::Either<T, U> {
+    fn encoded_len(&self) -> usize {
+        1 + match self {
+            crate::utils::Either::Left(t) => <T as Pack>::encoded_len(t),
+            crate::utils::Either::Right(u) => <U as Pack>::encoded_len(u),
+        }
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        match self {
+            crate::utils::Either::Left(t) => {
+                buf.put_u8(0);
+                <T as Pack>::encode(t, buf)
+            }
+            crate::utils::Either::Right(u) => {
+                buf.put_u8(1);
+                <U as Pack>::encode(u, buf)
+            }
+        }
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        match <u8 as Pack>::decode(buf)? {
+            0 => Ok(crate::utils::Either::Left(<T as Pack>::decode(buf)?)),
+            1 => Ok(crate::utils::Either::Right(<U as Pack>::decode(buf)?)),
+            _ => return Err(PackError::UnknownTag),
+        }
+    }
+}
+
 impl<T: Pack, U: Pack> Pack for (T, U) {
     fn encoded_len(&self) -> usize {
         <T as Pack>::encoded_len(&self.0) + <U as Pack>::encoded_len(&self.1)
@@ -1591,7 +1672,12 @@ impl Pack for Duration {
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let secs = Pack::decode(buf)?;
-        let ns = Pack::decode(buf)?;
+        let ns: u32 = Pack::decode(buf)?;
+        // more than a second of nanoseconds is not an encoded Duration, and
+        // would carry into secs past u64::MAX
+        if ns >= 1_000_000_000 {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Duration::new(secs, ns))
     }
 }
@@ -1821,7 +1907,7 @@ where
     }
 }
 
-use enumflags2::{BitFlag, BitFlags, _internal::RawBitFlags};
+use enumflags2::{_internal::RawBitFlags, BitFlag, BitFlags};
 
 impl<T> Pack for BitFlags<T>
 where

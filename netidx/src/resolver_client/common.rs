@@ -1,23 +1,23 @@
+use super::{PublisherTable, ResolverErrors};
 use crate::{
     channel,
     path::Path,
-    protocol::resolver::{
-        FromRead, FromWrite, Publisher, PublisherId, Resolved, ToRead, ToWrite,
-    },
+    protocol::resolver::{FromRead, FromWrite, Referral, Resolved, ToRead, ToWrite},
     utils,
 };
 use anyhow::Result;
 use cross_krb5::{ClientCtx, InitiateFlags, Step};
 use futures::channel::oneshot;
 use netidx_core::pack::BoundedBytes;
-use nohash::IntMap;
 use poolshark::global::{GPooled, Pool};
-use std::{fmt::Debug, str::FromStr, sync::LazyLock, time::Duration};
+use std::{
+    fmt::Debug, net::SocketAddr, result, str::FromStr, sync::LazyLock, time::Duration,
+};
 use tokio::{net::TcpStream, task, time};
 
 pub(super) const HELLO_TO: Duration = Duration::from_secs(15);
 
-pub(super) static PUBLISHERPOOL: LazyLock<Pool<IntMap<PublisherId, Publisher>>> =
+pub(super) static PUBLISHERPOOL: LazyLock<Pool<PublisherTable>> =
     LazyLock::new(|| Pool::new(1000, 100));
 pub(super) static RAWTOREADPOOL: LazyLock<Pool<Vec<ToRead>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
@@ -31,11 +31,13 @@ pub(super) static RAWTOWRITEPOOL: LazyLock<Pool<Vec<ToWrite>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
 pub(super) static RAWFROMWRITEPOOL: LazyLock<Pool<Vec<FromWrite>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
-pub(super) static TOWRITEPOOL: LazyLock<Pool<Vec<(usize, ToWrite)>>> =
+pub(super) static TOWRITEPOOL: LazyLock<Pool<Vec<(u64, ToWrite)>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
 pub(super) static FROMWRITEPOOL: LazyLock<Pool<Vec<(usize, FromWrite)>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
-pub(super) static RESOLVEDPOOL: LazyLock<Pool<Vec<Resolved>>> =
+pub(super) static RESOLVEDPOOL: LazyLock<Pool<Vec<Result<Resolved>>>> =
+    LazyLock::new(|| Pool::new(100, 10_000));
+pub(super) static RESOLVED_PATH_POOL: LazyLock<Pool<Vec<(Path, Result<Resolved>)>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
 pub(super) static LISTPOOL: LazyLock<Pool<Vec<GPooled<Vec<Path>>>>> =
     LazyLock::new(|| Pool::new(100, 10_000));
@@ -85,10 +87,28 @@ impl FromStr for DesiredAuth {
     }
 }
 
-pub(super) type Response<F> =
-    (GPooled<IntMap<PublisherId, Publisher>>, GPooled<Vec<(usize, F)>>);
+/// Wait for a cluster's address list to change.
+///
+/// A closed channel means it never will — the ordinary case for a referral
+/// learned at runtime, or a config that isn't backed by a file — so park
+/// rather than report a change that isn't coming.
+pub(super) async fn addrs_changed(
+    resolver: &mut tokio::sync::watch::Receiver<std::sync::Arc<Referral>>,
+) {
+    use futures::future;
+    if resolver.changed().await.is_err() {
+        future::pending::<()>().await
+    }
+}
 
-pub(super) type ResponseChan<F> = oneshot::Receiver<Response<F>>;
+pub(super) type Response<F> =
+    (SocketAddr, GPooled<PublisherTable>, GPooled<Vec<(usize, F)>>);
+
+/// A batch's reply, or why the connection that would have answered it never
+/// came up. A dropped sender means the same thing without a reason, which is
+/// what a task that dies rather than gives up leaves behind.
+pub(super) type ResponseChan<F> =
+    oneshot::Receiver<result::Result<Response<F>, ResolverErrors>>;
 
 pub(crate) async fn krb5_authentication(
     principal: Option<&str>,

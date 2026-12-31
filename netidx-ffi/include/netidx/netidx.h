@@ -12,24 +12,28 @@
  * Discriminant for subscriber events.
  */
 enum NetidxEventType
-#ifdef __cplusplus
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
   : uint8_t
-#endif // __cplusplus
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
     NETIDX_EVENT_TYPE_UNSUBSCRIBED = 0,
     NETIDX_EVENT_TYPE_UPDATE = 1,
 };
 #ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum NetidxEventType NetidxEventType;
+#else
 typedef uint8_t NetidxEventType;
+#endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
 /**
  * Discriminant tag for Value, matching the Rust enum's discriminants.
  */
 enum NetidxValueType
-#ifdef __cplusplus
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
   : uint32_t
-#endif // __cplusplus
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
     NETIDX_VALUE_TYPE_U8 = 1,
     NETIDX_VALUE_TYPE_I8 = 2,
@@ -58,7 +62,11 @@ enum NetidxValueType
     NETIDX_VALUE_TYPE_ABSTRACT = 8388608,
 };
 #ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum NetidxValueType NetidxValueType;
+#else
 typedef uint32_t NetidxValueType;
+#endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
 /**
@@ -66,9 +74,9 @@ typedef uint32_t NetidxValueType;
  * Combine with bitwise OR (e.g. `BEGIN_WITH_LAST | NO_SPURIOUS`).
  */
 enum NetidxUpdatesFlag
-#ifdef __cplusplus
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
   : uint32_t
-#endif // __cplusplus
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
     /**
      * Send the last known value immediately upon registration.
@@ -85,7 +93,11 @@ enum NetidxUpdatesFlag
     NETIDX_UPDATES_FLAG_NO_SPURIOUS = 4,
 };
 #ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum NetidxUpdatesFlag NetidxUpdatesFlag;
+#else
 typedef uint32_t NetidxUpdatesFlag;
+#endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
 typedef struct NetidxChannelClientConn NetidxChannelClientConn;

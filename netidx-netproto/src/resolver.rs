@@ -3,17 +3,19 @@ use arcstr::ArcStr;
 use bytes::{Buf, BufMut, Bytes};
 use netidx_core::{
     pack::{
-        len_wrapped_decode, len_wrapped_encode, len_wrapped_len, Pack, PackError, Z64,
+        Pack, PackError, Z64, len_wrapped_decode, len_wrapped_encode, len_wrapped_len,
     },
     path::Path,
+    utils::make_sha3_token,
 };
 use netidx_derive::Pack;
 use poolshark::global::GPooled;
 use smallvec::SmallVec;
 use std::{
     cmp::{Eq, PartialEq},
+    error, fmt,
     hash::{Hash, Hasher},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     result,
 };
 
@@ -70,12 +72,92 @@ pub enum ClientHello {
     WriteOnly(ClientHelloWrite),
 }
 
+/// Why the resolver will not accept this publisher.
+///
+/// Tags are positional: the order of these variants is the wire format. Add
+/// new reasons to the end.
+#[derive(Clone, Debug, Copy, PartialEq, Eq, Pack)]
+#[repr(u8)]
+pub enum WriteRefusal {
+    /// A reason this version has no name for. Never sent.
+    #[pack(other)]
+    Unknown,
+    LinkLocalAddr,
+    BroadcastAddr,
+    PrivateAddr,
+    UnspecifiedAddr,
+    MulticastAddr,
+    LoopbackAddr,
+    /// The resolver authenticated the publisher and could not then decide what
+    /// it may do. Retrying will not help.
+    Unauthorized,
+}
+
+impl fmt::Display for WriteRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Unknown => "the resolver refused this publisher, see its log",
+            Self::LinkLocalAddr => "addr is a link local address",
+            Self::BroadcastAddr => "addr is a broadcast address",
+            Self::PrivateAddr => "addr is a private address, and the resolver is not",
+            Self::UnspecifiedAddr => "addr is an unspecified address",
+            Self::MulticastAddr => "addr is a multicast address",
+            Self::LoopbackAddr => "addr is a loopback address and the resolver is not",
+            Self::Unauthorized => "the resolver could not authorize this publisher",
+        };
+        write!(f, "{s}")
+    }
+}
+
+impl error::Error for WriteRefusal {}
+
+/// Check that `ip` is an address subscribers told to come back to it could
+/// reach from where `resolvers` are.
+pub fn check_addr<A>(
+    ip: IpAddr,
+    resolvers: &[(SocketAddr, A)],
+) -> result::Result<(), WriteRefusal> {
+    match ip {
+        IpAddr::V4(ip) if ip.is_link_local() => return Err(WriteRefusal::LinkLocalAddr),
+        IpAddr::V4(ip) if ip.is_broadcast() => return Err(WriteRefusal::BroadcastAddr),
+        IpAddr::V4(ip) if ip.is_private() => {
+            let ok = resolvers.iter().all(|(a, _)| match a.ip() {
+                IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() => true,
+                IpAddr::V6(_) => true,
+                _ => false,
+            });
+            if !ok {
+                return Err(WriteRefusal::PrivateAddr);
+            }
+        }
+        _ => (),
+    }
+    if ip.is_unspecified() {
+        return Err(WriteRefusal::UnspecifiedAddr);
+    }
+    if ip.is_multicast() {
+        return Err(WriteRefusal::MulticastAddr);
+    }
+    if ip.is_loopback() && !resolvers.iter().all(|(a, _)| a.ip().is_loopback()) {
+        return Err(WriteRefusal::LoopbackAddr);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Pack)]
 pub struct ServerHelloWrite {
     pub ttl: u64,
     pub ttl_expired: bool,
     pub auth: AuthWrite,
     pub resolver_id: SocketAddr,
+    /// If set, everything above is moot: the connection is about to close.
+    /// Must stay trailing and defaulted.
+    #[pack(default)]
+    pub refused: Option<WriteRefusal>,
+    /// The prefix this resolver owns (`"/"` for a root, `parent.path` for a child).
+    /// Must stay trailing and defaulted.
+    #[pack(default)]
+    pub mount: Option<Path>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Pack)]
@@ -165,6 +247,38 @@ pub struct UserInfo {
     pub token: Bytes,
 }
 
+/// For how many seconds a publisher takes a token from the resolver
+pub const TOKEN_MAX_AGE: u64 = 300;
+
+impl UserInfo {
+    /// Vouch for these names, as they are at `now`, to the publisher that `secret` is
+    /// shared with.
+    pub fn sign(&mut self, secret: u128, now: u64) {
+        let now = now.to_be_bytes();
+        self.token = [&now[..], &self.hash_names(secret, &now)].concat().into();
+    }
+
+    /// Whether these names were [signed](Self::sign) with `secret` close enough to `now`.
+    pub fn is_signed(&self, secret: u128, now: u64) -> bool {
+        self.token.split_first_chunk().is_some_and(|(time, hash)| {
+            now.abs_diff(u64::from_be_bytes(*time)) <= TOKEN_MAX_AGE
+                && *hash == self.hash_names(secret, time)
+        })
+    }
+
+    /// No string holds the byte 0xff, so no other names have the same hash, and nor does
+    /// a path, whose token has a timestamp in place of the label.
+    fn hash_names(&self, secret: u128, time: &[u8; 8]) -> Bytes {
+        let secret = secret.to_be_bytes();
+        let names = [&self.name, &self.primary_group].into_iter().chain(&self.groups);
+        make_sha3_token(
+            [&secret[..], b"\xffuser info\xff", time]
+                .into_iter()
+                .chain(names.flat_map(|n| [n.as_bytes(), b"\xff"])),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pack)]
 pub enum PublisherPriority {
     High,
@@ -224,7 +338,7 @@ impl Hash for Referral {
 
 impl PartialEq for Referral {
     fn eq(&self, other: &Referral) -> bool {
-        self.addrs.iter().zip(other.addrs.iter()).all(|(l, r)| l == r)
+        *self.addrs == *other.addrs
     }
 }
 

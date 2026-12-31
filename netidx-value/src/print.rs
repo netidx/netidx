@@ -1,12 +1,12 @@
-use crate::{parser, Value};
-use anyhow::{anyhow, Result};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use crate::{Value, deep, parser};
+use anyhow::{Result, anyhow};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bytes::BytesMut;
 use compact_str::CompactString;
 use escaping::Escape;
 use netidx_core::utils::pack;
+use poolshark::local::LPooled;
 use rust_decimal::Decimal;
-use smallvec::smallvec;
 use std::{
     cell::RefCell,
     fmt::{self, Write},
@@ -26,11 +26,7 @@ impl fmt::Display for DecimalFmt {
             use std::fmt::Write;
             buf.clear();
             write!(buf, "{}", self.0)?;
-            if buf.contains('.') {
-                write!(f, "{buf}")
-            } else {
-                write!(f, "{buf}.")
-            }
+            if buf.contains('.') { write!(f, "{buf}") } else { write!(f, "{buf}.") }
         })
     }
 }
@@ -54,21 +50,20 @@ impl<'a> fmt::Display for NakedValue<'a> {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.fmt_ext(f, &parser::VAL_ESC, true)
+        self.fmt_ext(f, parser::VAL_STRINGS.escape(), true)
     }
 }
 
 pub fn printf(f: &mut impl Write, fmt: &str, args: &[Value]) -> Result<usize> {
-    use compact_str::{format_compact, CompactString};
-    use fish_printf::{printf_c_locale, Arg, ToArg};
+    use compact_str::{CompactString, format_compact};
+    use fish_printf::{Arg, ToArg, printf_c_locale};
     use rust_decimal::prelude::ToPrimitive;
-    use smallvec::SmallVec;
     enum T<'a> {
         Arg(Arg<'a>),
         Index(usize),
     }
-    let mut strings: SmallVec<[CompactString; 4]> = smallvec![];
-    let mut fish_args: SmallVec<[T; 8]> = smallvec![];
+    let mut strings: LPooled<Vec<CompactString>> = LPooled::take();
+    let mut fish_args: LPooled<Vec<T>> = LPooled::take();
     for v in args {
         fish_args.push(match v {
             Value::U8(v) => T::Arg(v.to_arg()),
@@ -113,14 +108,88 @@ pub fn printf(f: &mut impl Write, fmt: &str, args: &[Value]) -> Result<usize> {
             }
         })
     }
-    let mut fish_args: SmallVec<[Arg; 8]> = fish_args
-        .into_iter()
-        .map(|t| match t {
+    let mut fish: LPooled<Vec<Arg>> = LPooled::take();
+    for t in fish_args.drain(..) {
+        fish.push(match t {
             T::Arg(a) => a,
             T::Index(i) => strings[i].to_arg(),
-        })
-        .collect();
-    printf_c_locale(f, fmt, &mut fish_args).map_err(|e| anyhow!(format!("{e:?}")))
+        });
+    }
+    // fish-printf cuts a `%s` argument at its precision in bytes: cut it
+    // first, back to a char boundary, so it never cuts inside a char
+    let mut cuts: LPooled<Vec<(usize, usize)>> = LPooled::take();
+    str_precisions(fmt, args, &mut cuts);
+    for (i, p) in cuts.drain(..) {
+        if let Some(Arg::Str(s)) = fish.get_mut(i) {
+            let mut cut = p.min(s.len());
+            while !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            *s = &s[..cut];
+        }
+    }
+    printf_c_locale(f, fmt, &mut fish).map_err(|e| anyhow!(format!("{e:?}")))
+}
+
+/// Each `%s` conversion in `fmt` that has a precision: its argument's
+/// index and the precision, read as fish-printf reads a format (no `$`
+/// positions; a `*` width or precision takes an argument).
+fn str_precisions(fmt: &str, args: &[Value], out: &mut LPooled<Vec<(usize, usize)>>) {
+    let b = fmt.as_bytes();
+    let (mut i, mut arg) = (0, 0);
+    let star = |arg: &mut usize| {
+        let v = args.get(*arg).and_then(|v| v.clone().cast_to::<i64>().ok());
+        *arg += 1;
+        v
+    };
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while b.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        fmt[start..*i].parse::<usize>().unwrap_or(0)
+    };
+    while i < b.len() {
+        if b[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if b.get(i) == Some(&b'%') {
+            i += 1;
+            continue;
+        }
+        while matches!(b.get(i), Some(b'-' | b'+' | b' ' | b'#' | b'0' | b'\'' | b'I')) {
+            i += 1;
+        }
+        if b.get(i) == Some(&b'*') {
+            star(&mut arg);
+            i += 1;
+        } else {
+            digits(&mut i);
+        }
+        let mut prec = None;
+        if b.get(i) == Some(&b'.') {
+            i += 1;
+            prec = match b.get(i) {
+                Some(b'*') => {
+                    i += 1;
+                    star(&mut arg).and_then(|p| usize::try_from(p).ok())
+                }
+                _ => Some(digits(&mut i)),
+            };
+        }
+        while matches!(b.get(i), Some(b'h' | b'l' | b'L' | b'q' | b'j' | b'z' | b't')) {
+            i += 1;
+        }
+        if let (Some(b's' | b'S'), Some(p)) = (b.get(i), prec) {
+            out.push((arg, p));
+        }
+        if i < b.len() {
+            arg += 1;
+            i += 1;
+        }
+    }
 }
 
 impl Value {
@@ -143,14 +212,12 @@ impl Value {
             Value::Decimal(v) => write!(f, "{}", DecimalFmt(**v)),
             Value::DateTime(v) => write!(f, "{}", v),
             Value::Duration(v) => {
-                let v = v.as_secs_f64();
-                if v.fract() == 0. {
-                    write!(f, "{}.s", v)
-                } else {
-                    write!(f, "{}s", v)
-                }
+                let (n, unit) = parser::duration_display(**v);
+                write!(f, "{n}{unit}")
             }
-            Value::String(s) => write!(f, "\"{}\"", parser::VAL_ESC.escape(s)),
+            Value::String(s) => {
+                write!(f, "\"{}\"", parser::VAL_STRINGS.escape().escape(s))
+            }
             Value::Bytes(b) => write!(f, "{}", BASE64.encode(b)),
             Value::Bool(true) => write!(f, "true"),
             Value::Bool(false) => write!(f, "false"),
@@ -163,7 +230,7 @@ impl Value {
     }
 
     pub fn fmt_notyp(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.fmt_ext(f, &parser::VAL_ESC, false)
+        self.fmt_ext(f, parser::VAL_STRINGS.escape(), false)
     }
 
     pub fn fmt_ext(
@@ -289,12 +356,8 @@ impl Value {
             }
             Value::Duration(v) => {
                 let pfx = if types { "duration:" } else { "" };
-                let v = v.as_secs_f64();
-                if v.fract() == 0. {
-                    write!(f, r#"{}{}.s"#, pfx, v)
-                } else {
-                    write!(f, r#"{}{}s"#, pfx, v)
-                }
+                let (n, unit) = parser::duration_display(**v);
+                write!(f, "{pfx}{n}{unit}")
             }
             Value::String(s) => {
                 write!(f, r#""{}""#, esc.escape(&*s))
@@ -315,33 +378,32 @@ impl Value {
                     write!(f, r#"error:"{}""#, esc.escape(&*s))
                 }
                 v => {
-                    write!(f, r#"error:{v}"#)
+                    write!(f, "error:")?;
+                    deep(|| v.fmt_ext(f, esc, types))
                 }
             },
-            Value::Array(elts) => {
+            Value::Array(elts) => deep(|| {
                 write!(f, "[")?;
                 for (i, v) in elts.iter().enumerate() {
-                    if i < elts.len() - 1 {
-                        v.fmt_ext(f, esc, types)?;
+                    if i > 0 {
                         write!(f, ", ")?
-                    } else {
-                        v.fmt_ext(f, esc, types)?
                     }
+                    v.fmt_ext(f, esc, types)?
                 }
                 write!(f, "]")
-            }
-            Value::Map(m) => {
+            }),
+            Value::Map(m) => deep(|| {
                 write!(f, "{{")?;
                 for (i, (k, v)) in m.into_iter().enumerate() {
-                    k.fmt_ext(f, esc, types)?;
-                    write!(f, " => ")?;
-                    v.fmt_ext(f, esc, types)?;
-                    if i < m.len() - 1 {
+                    if i > 0 {
                         write!(f, ", ")?
                     }
+                    k.fmt_ext(f, esc, types)?;
+                    write!(f, " => ")?;
+                    v.fmt_ext(f, esc, types)?
                 }
                 write!(f, "}}")
-            }
+            }),
             Value::Abstract(a) => {
                 let bytes = pack(a).unwrap_or_else(|_| BytesMut::new());
                 write!(f, "abstract:{}", BASE64.encode(&bytes))

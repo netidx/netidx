@@ -1,7 +1,7 @@
-use crate::{Typ, ValArray, Value};
+use crate::{Typ, ValArray, Value, deep};
 use arcstr::literal;
 use compact_str::format_compact;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use std::{
     cmp::{Ordering, PartialEq, PartialOrd},
     hash::Hash,
@@ -14,6 +14,10 @@ use triomphe::Arc;
 impl Hash for Value {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         use std::num::FpCategory::*;
+        // A container's children are walked under `deep`: a value's
+        // nesting depth is its length for a cons-style ADT, so 100k
+        // levels is an ordinary value. The twin guards live in
+        // `ValArrayBase::drop` and chunkmap's `Node::drop`.
         match self {
             Value::U32(v) => {
                 0u8.hash(state);
@@ -47,20 +51,21 @@ impl Hash for Value {
                 7u8.hash(state);
                 v.hash(state)
             }
+            // == holds every NaN equal and -0.0 equal to 0.0, so they hash alike
             Value::F32(v) => {
                 8u8.hash(state);
-                let bits = v.to_bits();
                 match v.classify() {
-                    Nan => ((bits & 0xFF00_0000) | 0x1).hash(state), // normalize NaN
-                    _ => bits.hash(state),
+                    Nan => f32::NAN.to_bits().hash(state),
+                    Zero => 0u32.hash(state),
+                    _ => v.to_bits().hash(state),
                 }
             }
             Value::F64(v) => {
                 9u8.hash(state);
-                let bits = v.to_bits();
                 match v.classify() {
-                    Nan => ((bits & 0xFFE0_0000_0000_0000) | 0x1).hash(state), // normalize NaN
-                    _ => bits.hash(state),
+                    Nan => f64::NAN.to_bits().hash(state),
+                    Zero => 0u64.hash(state),
+                    _ => v.to_bits().hash(state),
                 }
             }
             Value::DateTime(d) => {
@@ -89,22 +94,31 @@ impl Hash for Value {
                 }
                 v => {
                     21u8.hash(state);
-                    v.hash(state)
+                    deep(|| v.hash(state))
                 }
             },
             Value::Array(a) => {
                 19u8.hash(state);
-                for v in a.iter() {
-                    v.hash(state)
-                }
+                deep(|| {
+                    for v in a.iter() {
+                        v.hash(state)
+                    }
+                })
             }
             Value::Decimal(d) => {
                 20u8.hash(state);
                 d.hash(state);
             }
             Value::Map(m) => {
+                // Replicates chunkmap's Tree::hash byte sequence: the
+                // ordered (k, v) pairs, no length prefix.
                 21u8.hash(state);
-                m.hash(state);
+                deep(|| {
+                    for (k, v) in m.into_iter() {
+                        k.hash(state);
+                        v.hash(state);
+                    }
+                })
             }
             Value::U8(v) => {
                 22u8.hash(state);
@@ -162,9 +176,18 @@ impl PartialEq for Value {
                 (Value::Null, Value::Null) => true,
                 (Value::String(l), Value::String(r)) => l == r,
                 (Value::Bytes(l), Value::Bytes(r)) => l == r,
-                (Value::Error(l), Value::Error(r)) => l == r,
-                (Value::Array(l), Value::Array(r)) => l == r,
-                (Value::Map(l), Value::Map(r)) => l == r,
+                (Value::Error(l), Value::Error(r)) => deep(|| **l == **r),
+                (Value::Array(l), Value::Array(r)) => {
+                    l.len() == r.len()
+                        && deep(|| l.iter().zip(r.iter()).all(|(a, b)| a == b))
+                }
+                (Value::Map(l), Value::Map(r)) => {
+                    l.len() == r.len()
+                        && deep(|| {
+                            let mut pairs = l.into_iter().zip(r.into_iter());
+                            pairs.all(|((kl, vl), (kr, vr))| kl == kr && vl == vr)
+                        })
+                }
                 (Value::Abstract(l), Value::Abstract(r)) => l == r,
                 (_, _) => false,
             }
@@ -173,10 +196,167 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
+/// A number ordered exactly against any other, whatever their kinds: an
+/// integer, a decimal or a float, NaN equal to NaN and below every number.
+#[derive(Debug, Clone, Copy)]
+pub enum Num {
+    Int(i128),
+    Dec(Decimal),
+    Float(f64),
+}
+
+impl Num {
+    /// `v` as a number when it is one.
+    pub fn of(v: &Value) -> Option<Self> {
+        Some(match v {
+            Value::U8(x) => Num::Int(*x as i128),
+            Value::I8(x) => Num::Int(*x as i128),
+            Value::U16(x) => Num::Int(*x as i128),
+            Value::I16(x) => Num::Int(*x as i128),
+            Value::U32(x) | Value::V32(x) => Num::Int(*x as i128),
+            Value::I32(x) | Value::Z32(x) => Num::Int(*x as i128),
+            Value::U64(x) | Value::V64(x) => Num::Int(*x as i128),
+            Value::I64(x) | Value::Z64(x) => Num::Int(*x as i128),
+            Value::F32(x) => Num::Float(*x as f64),
+            Value::F64(x) => Num::Float(*x),
+            Value::Decimal(d) => Num::Dec(**d),
+            _ => return None,
+        })
+    }
+
+    /// The integer or decimal `s` writes, exactly.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.parse::<i128>() {
+            Ok(n) => Some(Num::Int(n)),
+            Err(_) => s.parse::<Decimal>().ok().map(Num::Dec),
+        }
+    }
+}
+
+impl Ord for Num {
+    fn cmp(&self, other: &Self) -> Ordering {
+        use Num::*;
+        match (self, other) {
+            (Int(a), Int(b)) => a.cmp(b),
+            (Dec(a), Dec(b)) => a.cmp(b),
+            (Float(a), Float(b)) => float_cmp(*a, *b),
+            (Int(i), Dec(d)) => int_dec_cmp(*i, d),
+            (Dec(d), Int(i)) => int_dec_cmp(*i, d).reverse(),
+            (Int(i), Float(f)) => int_float_cmp(*i, *f),
+            (Float(f), Int(i)) => int_float_cmp(*i, *f).reverse(),
+            (Dec(d), Float(f)) => dec_float_cmp(d, *f),
+            (Float(f), Dec(d)) => dec_float_cmp(d, *f).reverse(),
+        }
+    }
+}
+
+impl PartialOrd for Num {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Num {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Num {}
+
+fn float_cmp(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.partial_cmp(&b).expect("no NaN"),
+    }
+}
+
+/// A decimal's whole part, which always fits an i128.
+fn dec_whole(d: &Decimal) -> i128 {
+    d.trunc().to_i128().expect("a decimal's whole part fits an i128")
+}
+
+fn int_dec_cmp(i: i128, d: &Decimal) -> Ordering {
+    i.cmp(&dec_whole(d)).then_with(|| Decimal::ZERO.cmp(&d.fract()))
+}
+
+fn int_float_cmp(i: i128, f: f64) -> Ordering {
+    if f.is_nan() || f < i128::MIN as f64 {
+        Ordering::Greater
+    } else if f >= i128::MAX as f64 {
+        Ordering::Less
+    } else {
+        let whole = f.trunc();
+        i.cmp(&(whole as i128)).then_with(|| 0f64.total_cmp(&(f - whole)))
+    }
+}
+
+fn dec_float_cmp(d: &Decimal, f: f64) -> Ordering {
+    // 2^96: no decimal reaches it
+    const PAST_EVERY_DECIMAL: f64 = 79228162514264337593543950336.0;
+    if f.is_nan() || f <= -PAST_EVERY_DECIMAL {
+        Ordering::Greater
+    } else if f >= PAST_EVERY_DECIMAL {
+        Ordering::Less
+    } else {
+        let whole = f.trunc();
+        dec_whole(d).cmp(&(whole as i128)).then_with(|| fract_cmp(d.fract(), f - whole))
+    }
+}
+
+/// Two fractions, each under 1 in magnitude, compared exactly: `d` is
+/// `n / 10^s` and `f` is `m / 2^e`, so `d` against `f` is `n * 2^e`
+/// against `m * 5^s * 2^s`.
+fn fract_cmp(d: Decimal, f: f64) -> Ordering {
+    let sign = d.cmp(&Decimal::ZERO).cmp(&f.partial_cmp(&0.0).expect("no NaN"));
+    if sign != Ordering::Equal || d.is_zero() {
+        return sign;
+    }
+    let bits = f.abs().to_bits();
+    let (biased, fraction) = ((bits >> 52) as u32, bits & ((1 << 52) - 1));
+    let (m, e) = match biased {
+        0 => (fraction, 1074),
+        b => (fraction | 1 << 52, 1075 - b),
+    };
+    let (n, s) = (d.mantissa().unsigned_abs(), d.scale());
+    let rhs = m as u128 * 5u128.pow(s);
+    let magnitude =
+        if e >= s { shl_cmp(n, e - s, rhs) } else { shl_cmp(rhs, s - e, n).reverse() };
+    if d.is_sign_negative() { magnitude.reverse() } else { magnitude }
+}
+
+/// `a * 2^k` against `b`.
+fn shl_cmp(a: u128, k: u32, b: u128) -> Ordering {
+    if a != 0 && (k >= 128 || a.leading_zeros() < k) {
+        Ordering::Greater
+    } else {
+        a.checked_shl(k).unwrap_or(0).cmp(&b)
+    }
+}
+
+/// The order of two values' kinds: every number before every other kind,
+/// numbers of different types by value, ties and other kinds by type.
+fn kind_cmp(this: &Value, other: &Value) -> Ordering {
+    let (t, o) = (Typ::get(this), Typ::get(other));
+    if t == o {
+        return Ordering::Equal;
+    }
+    match (Num::of(this), Num::of(other)) {
+        (Some(a), Some(b)) => a.cmp(&b).then(t.cmp(&o)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => t.cmp(&o),
+    }
+}
+
 impl PartialOrd for Value {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         use std::num::FpCategory::*;
-        match Typ::get(self).cmp(&Typ::get(other)) {
+        // containers order lexicographically, depth first, their
+        // lengths the tiebreak
+        match kind_cmp(self, other) {
             Ordering::Greater => Some(Ordering::Greater),
             Ordering::Less => Some(Ordering::Less),
             Ordering::Equal => match (self, other) {
@@ -211,9 +391,29 @@ impl PartialOrd for Value {
                 (Value::Null, Value::Null) => Some(Ordering::Equal),
                 (Value::String(l), Value::String(r)) => l.partial_cmp(r),
                 (Value::Bytes(l), Value::Bytes(r)) => l.partial_cmp(r),
-                (Value::Error(l), Value::Error(r)) => l.partial_cmp(r),
-                (Value::Array(l), Value::Array(r)) => l.partial_cmp(r),
-                (Value::Map(l), Value::Map(r)) => l.partial_cmp(r),
+                (Value::Error(l), Value::Error(r)) => deep(|| (**l).partial_cmp(&**r)),
+                (Value::Array(l), Value::Array(r)) => deep(|| {
+                    for (a, b) in l.iter().zip(r.iter()) {
+                        match a.partial_cmp(b) {
+                            Some(Ordering::Equal) => (),
+                            o => return o,
+                        }
+                    }
+                    Some(l.len().cmp(&r.len()))
+                }),
+                (Value::Map(l), Value::Map(r)) => deep(|| {
+                    for ((kl, vl), (kr, vr)) in l.into_iter().zip(r.into_iter()) {
+                        match kl.partial_cmp(kr) {
+                            Some(Ordering::Equal) => (),
+                            o => return o,
+                        }
+                        match vl.partial_cmp(vr) {
+                            Some(Ordering::Equal) => (),
+                            o => return o,
+                        }
+                    }
+                    Some(l.len().cmp(&r.len()))
+                }),
                 (Value::Abstract(l), Value::Abstract(r)) => l.partial_cmp(r),
                 (_, _) => unreachable!(),
             },
@@ -253,6 +453,31 @@ macro_rules! checked_dur {
         match $expr {
             Some(v) => Value::Duration(Arc::new(v)),
             None => return Value::error(literal!("duration arithmetic error")),
+        }
+    };
+}
+
+macro_rules! checked_dt {
+    ($expr:expr) => {
+        match $expr {
+            Some(v) => Value::DateTime(Arc::new(v)),
+            None => return Value::error(literal!("datetime arithmetic error")),
+        }
+    };
+}
+
+// Chrono's DateTime ± Duration operators PANIC on overflow. The
+// UNCHECKED graphix ops saturate to the datetime range instead (see
+// the duration sub note below for why unchecked ops can't produce
+// errors); a duration too large for chrono::Duration would saturate
+// anyway, so the conversion failure folds into the same clamp.
+macro_rules! saturating_dt {
+    ($dt:expr, $d:expr, $checked:ident, $bound:ident) => {
+        match chrono::Duration::from_std(*$d) {
+            Ok(d) => Value::DateTime(Arc::new(
+                $dt.$checked(d).unwrap_or(chrono::DateTime::<chrono::Utc>::$bound),
+            )),
+            Err(_) => Value::DateTime(Arc::new(chrono::DateTime::<chrono::Utc>::$bound)),
         }
     };
 }
@@ -323,27 +548,43 @@ macro_rules! apply_op_mixed_decimal {
             Value::I8(r) => checked_decimal!($lhs, $dec_method, Decimal::from(r)),
             Value::U16(r) => checked_decimal!($lhs, $dec_method, Decimal::from(r)),
             Value::I16(r) => checked_decimal!($lhs, $dec_method, Decimal::from(r)),
-            Value::U32(r) | Value::V32(r) => checked_decimal!($lhs, $dec_method, Decimal::from(r)),
-            Value::I32(r) | Value::Z32(r) => checked_decimal!($lhs, $dec_method, Decimal::from(r)),
-            Value::U64(r) | Value::V64(r) => checked_decimal!($lhs, $dec_method, Decimal::from(r)),
-            Value::I64(r) | Value::Z64(r) => checked_decimal!($lhs, $dec_method, Decimal::from(r)),
+            Value::U32(r) | Value::V32(r) => {
+                checked_decimal!($lhs, $dec_method, Decimal::from(r))
+            }
+            Value::I32(r) | Value::Z32(r) => {
+                checked_decimal!($lhs, $dec_method, Decimal::from(r))
+            }
+            Value::U64(r) | Value::V64(r) => {
+                checked_decimal!($lhs, $dec_method, Decimal::from(r))
+            }
+            Value::I64(r) | Value::Z64(r) => {
+                checked_decimal!($lhs, $dec_method, Decimal::from(r))
+            }
             Value::F32(r) => {
                 let d = match Decimal::try_from(r) {
-                    Err(e) => return Value::error(format!("could not convert {e:?} to decimal")),
-                    Ok(d) => d
+                    Err(e) => {
+                        return Value::error(format!(
+                            "could not convert {e:?} to decimal"
+                        ));
+                    }
+                    Ok(d) => d,
                 };
                 checked_decimal!($lhs, $dec_method, d)
-            },
+            }
             Value::F64(r) => {
                 let d = match Decimal::try_from(r) {
-                    Err(e) => return Value::error(format!("could not convert {e:?} to decimal")),
-                    Ok(d) => d
+                    Err(e) => {
+                        return Value::error(format!(
+                            "could not convert {e:?} to decimal"
+                        ));
+                    }
+                    Ok(d) => d,
                 };
                 checked_decimal!($lhs, $dec_method, d)
             }
             _ => unreachable!(),
         }
-    }
+    };
 }
 
 macro_rules! number {
@@ -456,10 +697,7 @@ impl Add for Value {
             self, rhs, 0., +, wrapping, wrapping_add, checked_add,
             (Value::DateTime(dt), Value::Duration(d))
                 | (Value::Duration(d), Value::DateTime(dt)) => {
-                    match chrono::Duration::from_std(*d) {
-                        Ok(d) => Value::DateTime(Arc::new((*dt) + d)),
-                        Err(e) => Value::error(format_compact!("{}", e).as_str()),
-                    }
+                    saturating_dt!(dt, d, checked_add_signed, MAX_UTC)
                 },
             (Value::Duration(d0), Value::Duration(d1)) => {
                 checked_dur!(d0.checked_add(*d1))
@@ -482,13 +720,17 @@ impl Sub for Value {
             self, rhs, 0., -, wrapping, wrapping_sub, checked_sub,
             (Value::DateTime(dt), Value::Duration(d))
                 | (Value::Duration(d), Value::DateTime(dt)) => {
-                    match chrono::Duration::from_std(*d) {
-                        Ok(d) => Value::DateTime(Arc::new((*dt) - d)),
-                        Err(e) => Value::error(format_compact!("{}", e).as_str()),
-                    }
+                    saturating_dt!(dt, d, checked_sub_signed, MIN_UTC)
                 },
+            // Duration is unsigned (no negative durations), so the
+            // UNCHECKED `-` SATURATES to zero on underflow (1s - 2s = 0s)
+            // rather than producing an error. `checked_sub` (the `-?`
+            // operator) still detects the underflow. Without this, an
+            // unchecked duration underflow produced a `Value::Error` that
+            // the graphix node-walk dropped to bottom but the fused
+            // backend emitted as a value — a divergence (graphix #176 C).
             (Value::Duration(d0), Value::Duration(d1)) => {
-                checked_dur!(d0.checked_sub(*d1))
+                Value::Duration(Arc::new(d0.saturating_sub(*d1)))
             },
             (Value::Duration(_), _)
                 | (_, Value::Duration(_))
@@ -599,7 +841,7 @@ impl Value {
             (Value::DateTime(dt), Value::Duration(d))
                 | (Value::Duration(d), Value::DateTime(dt)) => {
                     match chrono::Duration::from_std(*d) {
-                        Ok(d) => Value::DateTime(Arc::new((*dt) + d)),
+                        Ok(d) => checked_dt!(dt.checked_add_signed(d)),
                         Err(e) => Value::error(format_compact!("{}", e).as_str()),
                     }
                 },
@@ -621,7 +863,7 @@ impl Value {
             (Value::DateTime(dt), Value::Duration(d))
                 | (Value::Duration(d), Value::DateTime(dt)) => {
                     match chrono::Duration::from_std(*d) {
-                        Ok(d) => Value::DateTime(Arc::new((*dt) - d)),
+                        Ok(d) => checked_dt!(dt.checked_sub_signed(d)),
                         Err(e) => Value::error(format_compact!("{}", e).as_str()),
                     }
                 },

@@ -19,7 +19,6 @@ arrayvec = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 compact_str = { workspace = true }
-crossbeam = { workspace = true }
 digest = { workspace = true }
 enumflags2 = { workspace = true }
 escaping = { workspace = true }
@@ -27,10 +26,8 @@ futures = { workspace = true }
 nohash = { workspace = true }
 indexmap = { workspace = true }
 immutable-chunkmap = { workspace = true }
-parking_lot = { workspace = true }
-pin-utils = { workspace = true }
+pin-project-lite = { workspace = true }
 poolshark = { workspace = true }
-rand = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
@@ -38,3 +35,6 @@ sha3 = { workspace = true }
 smallvec = { workspace = true }
 triomphe = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }

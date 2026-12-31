@@ -1,0 +1,6 @@
+let list_queue = 'netidx_admin_list_queue;
+let approve = |#groups = null, #no_id_map = null, #code, t| 'netidx_admin_approve;
+let approve_renewals = 'netidx_admin_approve_renewals;
+let deny = |#reason = null, #code, t| 'netidx_admin_deny;
+let issued = |#include_revoked = null, #name_filter = null, t| 'netidx_admin_issued;
+let revoke = |#glyph = null, #reason = null, selector, t| 'netidx_admin_revoke
