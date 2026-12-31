@@ -84,5 +84,5 @@ humantime = { workspace = true }
 
 [dev-dependencies]
 graphix-package-core = { workspace = true }
-netidx-derive = { path = "../netidx-derive", version = "0.32.0" }
-netidx-value = { path = "../netidx-value", version = "0.32.0" }
+netidx-derive = { path = "../netidx-derive", version = "1.0.0" }
+netidx-value = { path = "../netidx-value", version = "1.0.0" }

@@ -36,5 +36,5 @@ triomphe = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-netidx-derive = { version = "0.32.0", path = "../netidx-derive" }
+netidx-derive = { version = "1.0.0", path = "../netidx-derive" }
 proptest = { workspace = true }

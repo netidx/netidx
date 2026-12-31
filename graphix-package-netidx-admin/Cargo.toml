@@ -52,5 +52,5 @@ graphix-ast-pack = { workspace = true }
 serde_json = { workspace = true }
 env_logger = { workspace = true }
 graphix-package-tui = { workspace = true, features = ["testing"] }
-netidx-admin = { path = "../netidx-admin", version = "0.32.0", features = ["testing"] }
+netidx-admin = { path = "../netidx-admin", version = "1.0.0", features = ["testing"] }
 tempfile = { workspace = true }

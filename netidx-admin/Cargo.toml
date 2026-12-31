@@ -73,6 +73,6 @@ time = { workspace = true }
 windows = { workspace = true }
 
 [dev-dependencies]
-netidx = { path = "../netidx", version = "0.32.0", default-features = false, features = ["testing"] }
+netidx = { path = "../netidx", version = "1.0.0", default-features = false, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 env_logger = { workspace = true }
