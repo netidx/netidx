@@ -915,6 +915,7 @@ mod tests {
         );
         let mut map = AdminDomainMap {
             version: 7,
+            ca_epoch: 0,
             ca,
             admin_servers: vec![ca_entry.clone(), peer_entry.clone()],
             resolver_clusters: vec![ResolverClusterEntry {
@@ -963,6 +964,7 @@ mod tests {
         let mut map = AdminDomainMap {
             id_map_version: None,
             version: 3,
+            ca_epoch: 0,
             ca,
             admin_servers: vec![
                 AdminServerEntry::granted(
@@ -1328,6 +1330,7 @@ mod tests {
         };
         let mut map = AdminDomainMap {
             version: 1,
+            ca_epoch: 0,
             ca,
             admin_servers: vec![ca_entry.clone()],
             resolver_clusters: vec![
@@ -1390,6 +1393,7 @@ mod tests {
         let mut map = AdminDomainMap {
             id_map_version: None,
             version: 3,
+            ca_epoch: 0,
             ca,
             admin_servers: vec![
                 ca_entry.clone(),
@@ -1570,6 +1574,7 @@ mod tests {
         normalize_addrs(&mut members);
         let mut map = AdminDomainMap {
             version: 7,
+            ca_epoch: 0,
             ca: us1,
             admin_servers,
             resolver_clusters: vec![ResolverClusterEntry {
@@ -1630,6 +1635,7 @@ mod tests {
         let mut map = AdminDomainMap {
             id_map_version: None,
             version: 0,
+            ca_epoch: 0,
             ca,
             admin_servers: [
                 (ca, "10.0.0.1:4565", "10.0.0.1:4564"),
@@ -1701,6 +1707,7 @@ mod tests {
         };
         let mut map = AdminDomainMap {
             version: 1,
+            ca_epoch: 0,
             ca,
             id_map_version: None,
             admin_servers: vec![

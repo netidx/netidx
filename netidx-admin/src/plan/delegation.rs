@@ -305,6 +305,7 @@ mod tests {
         let map = AdminDomainMap {
             id_map_version: None,
             version: 1,
+            ca_epoch: 0,
             ca: us1,
             resolver_clusters: vec![ResolverClusterEntry {
                 perms_version: None,
@@ -350,6 +351,7 @@ mod tests {
         let map = AdminDomainMap {
             id_map_version: None,
             version: 1,
+            ca_epoch: 0,
             ca: us1,
             resolver_clusters: vec![
                 ResolverClusterEntry {

@@ -22,8 +22,8 @@ use crate::{
         ApproveDelegationResponse, DelegationEntry, DelegationPollResponse,
         DelegationRequest, DelegationResponse, DenyDelegationRequest,
         DenyDelegationResponse, GetInfoResponse, InfoAuth, ListDelegationsRequest,
-        ListDelegationsResponse, MapVersion, PeerResult, PollRequest, PropagationOk,
-        QueuedOk, ReconcileCaResponse, ReferralEdit, RegisterRequest, RegisterResponse,
+        ListDelegationsResponse, PeerResult, PollRequest, PropagationOk, QueuedOk,
+        ReconcileCaResponse, ReferralEdit, RegisterRequest, RegisterResponse,
         RemoveServerOk, RemoveServerRequest, RemoveServerResponse, ResolverAddr, Role,
     },
     admin_server_config::AdminServerConfig,
@@ -315,13 +315,22 @@ pub(super) async fn handle_apply_ca_state(
                     installed_ca, req.ca, req.map.ca
                 ));
             }
-            if req.map.version < mutable.map.version {
+            let incoming = req.map.map_version();
+            let current = mutable.map.map_version();
+            if incoming < current
+                && (incoming.ca_epoch < current.ca_epoch
+                    || mutable.cfg.ca_addr != Some(req.addr))
+            {
                 return err(format!(
-                    "refusing ca-state rollback from map version {} to {}",
-                    mutable.map.version, req.map.version
+                    "refusing ca-state rollback from map version {} (epoch {}) to {} \
+                     (epoch {})",
+                    current.version,
+                    current.ca_epoch,
+                    incoming.version,
+                    incoming.ca_epoch,
                 ));
             }
-            if mutable.ca.is_none() {
+            if incoming >= current && mutable.ca.is_none() {
                 let Some(cfg_path) = cfg_path.as_ref() else {
                     return err("this node has no persistent admin-server config path"
                         .to_string());
@@ -352,7 +361,9 @@ pub(super) async fn handle_apply_ca_state(
             {
                 return err(format!("installing reconciled CRL: {e:#}"));
             }
-            mutable.map = req.map.clone();
+            if incoming >= current {
+                mutable.map = req.map.clone();
+            }
             ApplyCaStateResponse::Ok(())
         })
         .await
@@ -1028,7 +1039,7 @@ pub(super) async fn handle_register(
                 .flatten();
             (
                 RegisterResponse::Ok(admin_proto::RegisterOk {
-                    map: MapVersion { version: state.map.version },
+                    map: state.map.map_version(),
                     updates,
                 }),
                 fanout,
@@ -1084,7 +1095,7 @@ pub(super) async fn handle_deregister(
                     reason: format!("persisting the admin domain map: {e:#}"),
                 };
             }
-            DeregisterResponse::Ok(MapVersion { version: state.map.version })
+            DeregisterResponse::Ok(state.map.map_version())
         })
         .await
 }

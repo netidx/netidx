@@ -2263,7 +2263,7 @@ pub async fn deregister(
     .await?;
     admin_proto::write_msg(&mut tls, &Request::Deregister).await?;
     match admin_proto::read_msg::<_, admin_proto::DeregisterResponse>(&mut tls).await? {
-        admin_proto::DeregisterResponse::Ok(MapVersion { version }) => Ok(version),
+        admin_proto::DeregisterResponse::Ok(MapVersion { version, .. }) => Ok(version),
         admin_proto::DeregisterResponse::Err { reason } => {
             bail!("the CA refused the deregistration: {reason}")
         }
@@ -2276,11 +2276,11 @@ pub async fn get_map_version(
     client: &PkiClient,
     addr: SocketAddr,
     kind: NodeKind,
-) -> Result<u64> {
+) -> Result<MapVersion> {
     let (mut tls, _hello) = connect_pki(client, addr, kind).await?;
     admin_proto::write_msg(&mut tls, &Request::GetMapVersion).await?;
     match admin_proto::read_msg::<_, GetMapVersionResponse>(&mut tls).await? {
-        GetMapVersionResponse::Ok(MapVersion { version }) => Ok(version),
+        GetMapVersionResponse::Ok(version) => Ok(version),
         GetMapVersionResponse::Err { reason } => {
             bail!("map version query refused: {reason}")
         }
@@ -2292,7 +2292,7 @@ pub async fn get_map_version_from_ca(
     addr: SocketAddr,
     home_ca: CertificateDer<'static>,
     kind: NodeKind,
-) -> Result<u64> {
+) -> Result<MapVersion> {
     let (mut tls, _hello) = connect_pki_target(
         client,
         addr,
@@ -2302,7 +2302,7 @@ pub async fn get_map_version_from_ca(
     .await?;
     admin_proto::write_msg(&mut tls, &Request::GetMapVersion).await?;
     match admin_proto::read_msg::<_, GetMapVersionResponse>(&mut tls).await? {
-        GetMapVersionResponse::Ok(MapVersion { version }) => Ok(version),
+        GetMapVersionResponse::Ok(version) => Ok(version),
         GetMapVersionResponse::Err { reason } => {
             bail!("map version query refused: {reason}")
         }
@@ -3050,7 +3050,10 @@ mod tests {
                     Ok(Request::GetMapVersion) => {
                         admin_proto::write_msg(
                             &mut tls,
-                            &GetMapVersionResponse::Ok(MapVersion { version: 1 }),
+                            &GetMapVersionResponse::Ok(MapVersion {
+                                version: 1,
+                                ca_epoch: 0,
+                            }),
                         )
                         .await
                         .unwrap();
@@ -3067,7 +3070,7 @@ mod tests {
         admin_proto::write_msg(&mut tls, &Request::GetMapVersion).await.unwrap();
         assert!(matches!(
             admin_proto::read_msg::<_, GetMapVersionResponse>(&mut tls).await.unwrap(),
-            GetMapVersionResponse::Ok(MapVersion { version: 1 })
+            GetMapVersionResponse::Ok(MapVersion { version: 1, ca_epoch: 0 })
         ));
     }
 
@@ -3127,12 +3130,12 @@ mod tests {
         let client = PkiClient::new(anonymous_material.roots.clone()).unwrap();
         assert_eq!(
             get_map_version(&client, anonymous_addr, NodeKind::Client).await.unwrap(),
-            1
+            MapVersion { version: 1, ca_epoch: 0 }
         );
         assert_eq!(anonymous_handshakes.recv().await.unwrap(), (Full, false));
         assert_eq!(
             get_map_version(&client, anonymous_addr, NodeKind::Client).await.unwrap(),
-            1
+            MapVersion { version: 1, ca_epoch: 0 }
         );
         assert_eq!(anonymous_handshakes.recv().await.unwrap(), (Resumed, false));
         let replacement = PkiClient::new(anonymous_material.roots).unwrap();
@@ -3140,7 +3143,7 @@ mod tests {
             get_map_version(&replacement, anonymous_addr, NodeKind::Client)
                 .await
                 .unwrap(),
-            1
+            MapVersion { version: 1, ca_epoch: 0 }
         );
         assert_eq!(anonymous_handshakes.recv().await.unwrap(), (Full, false));
         anonymous_server.await.unwrap();
@@ -3199,6 +3202,7 @@ mod tests {
         let hostile_map = AdminDomainMap {
             id_map_version: None,
             version: 1,
+            ca_epoch: 0,
             ca: server_id,
             admin_servers: vec![AdminServerEntry::granted(
                 server_id,
@@ -3332,6 +3336,7 @@ mod tests {
         let map = AdminDomainMap {
             id_map_version: None,
             version: 1,
+            ca_epoch: 0,
             ca,
             admin_servers: vec![
                 AdminServerEntry::granted(

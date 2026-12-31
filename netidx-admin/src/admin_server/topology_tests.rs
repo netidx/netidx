@@ -107,6 +107,7 @@ fn ca_reconciliation_fanout_covers_the_complete_hierarchy() {
     let map = AdminDomainMap {
         id_map_version: None,
         version: 9,
+        ca_epoch: 0,
         ca,
         admin_servers: vec![
             AdminServerEntry::granted(
@@ -194,6 +195,7 @@ fn registration_fanout_updates_its_cluster_and_both_adjacent_levels() {
     let sibling_member = resolver("10.4.0.1:4564");
     let map = AdminDomainMap {
         version: 12,
+        ca_epoch: 0,
         ca,
         admin_servers: vec![
             server(ca, "10.1.0.1:4565", root_member.clone(), root),
@@ -352,6 +354,52 @@ async fn ca_state_relocation_persists_route_map_and_crl_without_rollback() {
         crate::admin_server_config::load_for_recovery(&cfg_path).unwrap().ca_addr,
         Some(new_addr)
     );
+
+    // A same-CA push that raced behind a newer map version keeps the newer map
+    // and still succeeds so CRL distribution does not fail spuriously.
+    let mut raced = req.clone();
+    raced.map.version = 3;
+    assert!(matches!(
+        handle_apply_ca_state(&state, &raced).await,
+        ApplyCaStateResponse::Ok(())
+    ));
+    assert_eq!(state.read(move |state| state.map.version).await, 5);
+
+    // A disaster-recovered CA with a higher epoch supersedes a higher map
+    // version from the dead incarnation, and blocks any later rollback from
+    // that prior epoch even at a much higher map version.
+    let recovered_addr: SocketAddr = "10.0.0.3:14565".parse().unwrap();
+    let mut recovered = req.clone();
+    recovered.addr = recovered_addr;
+    recovered.map.ca_epoch = 1_798_675_486;
+    recovered.map.version = 2;
+    recovered.map.admin_servers.iter_mut().find(|s| s.id == ca).unwrap().addr =
+        recovered_addr;
+    assert!(matches!(
+        handle_apply_ca_state(&state, &recovered).await,
+        ApplyCaStateResponse::Ok(())
+    ));
+    assert_eq!(
+        crate::admin_server_config::load_for_recovery(&cfg_path).unwrap().ca_addr,
+        Some(recovered_addr)
+    );
+    assert_eq!(
+        state.read(move |state| state.map.map_version()).await,
+        admin_proto::MapVersion { version: 2, ca_epoch: 1_798_675_486 }
+    );
+
+    let mut old_incarnation = req.clone();
+    old_incarnation.addr = new_addr;
+    old_incarnation.map.ca_epoch = 0;
+    old_incarnation.map.version = 999;
+    assert!(matches!(
+        handle_apply_ca_state(&state, &old_incarnation).await,
+        ApplyCaStateResponse::Err { .. }
+    ));
+    assert_eq!(
+        crate::admin_server_config::load_for_recovery(&cfg_path).unwrap().ca_addr,
+        Some(recovered_addr)
+    );
 }
 
 /// Deciding a delegation needs authority over the parent resolver cluster's base, not
@@ -384,6 +432,7 @@ fn deciding_a_delegation_requires_authority_over_the_parent_cluster() {
     };
     let map = AdminDomainMap {
         version: 1,
+        ca_epoch: 0,
         ca: root_srv,
         admin_servers: vec![
             server(root_srv, "10.1.0.1:4565", &root_member, root),

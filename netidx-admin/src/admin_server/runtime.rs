@@ -305,7 +305,7 @@ pub(super) async fn refresh_map_cache(state: &Arc<Server>) -> Result<()> {
     )
     .await
     .with_context(|| format!("map version check against {ca_addr} failed"))?;
-    let stale = state.read(move |state| state.map.version != v).await;
+    let stale = state.read(move |state| state.map.map_version() != v).await;
     if stale {
         let map = transport::get_map_from_ca(
             &state.pki_client,
@@ -315,7 +315,13 @@ pub(super) async fn refresh_map_cache(state: &Arc<Server>) -> Result<()> {
         )
         .await
         .with_context(|| format!("pulling the admin domain map from {ca_addr} failed"))?;
-        state.write(move |state| state.map = map).await;
+        state
+            .write(move |state| {
+                if map.map_version() >= state.map.map_version() {
+                    state.map = map;
+                }
+            })
+            .await;
     }
     Ok(())
 }

@@ -506,6 +506,8 @@ async fn recover_ca_with_password_and_lock(
              --listen <address:port>"
         );
     }
+    let now_epoch = crate::ca_store::now_unix();
+    map.ca_epoch = map.ca_epoch.saturating_add(1).max(now_epoch);
     ca.addr = listen;
     admin_domain::upsert_ca(&mut map, ca, None)?;
     if let Some(resolver_listen) = resolver_listen {

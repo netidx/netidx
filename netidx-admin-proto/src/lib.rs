@@ -1311,9 +1311,20 @@ pub struct AdminDomainMap {
     pub ca: AdminServerId,
     pub admin_servers: Vec<AdminServerEntry>,
     pub resolver_clusters: Vec<ResolverClusterEntry>,
+    /// Monotonic CA recovery epoch. Zero on a newly founded CA; advanced on
+    /// disaster recovery so a restored older backup supersedes surviving peers'
+    /// higher `version` from the dead incarnation while blocking rollbacks from
+    /// any prior incarnation.
+    #[serde(default)]
+    #[pack(default)]
+    pub ca_epoch: u64,
 }
 
 impl AdminDomainMap {
+    pub fn map_version(&self) -> MapVersion {
+        MapVersion { version: self.version, ca_epoch: self.ca_epoch }
+    }
+
     /// The perms version the CA has recorded for `cluster`, if any.
     pub fn perms_version_for(&self, cluster: Option<ResolverClusterId>) -> Option<u64> {
         let cluster = cluster?;
@@ -1330,6 +1341,7 @@ impl AdminDomainMap {
             ca,
             admin_servers: Vec::new(),
             resolver_clusters: Vec::new(),
+            ca_epoch: 0,
         }
     }
 
@@ -1368,9 +1380,30 @@ pub struct RegisterRequest {
     pub config_version: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Pack)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Pack)]
 pub struct MapVersion {
     pub version: u64,
+    #[serde(default)]
+    #[pack(default)]
+    pub ca_epoch: u64,
+}
+
+impl MapVersion {
+    pub fn order_key(self) -> (u64, u64) {
+        (self.ca_epoch, self.version)
+    }
+}
+
+impl Ord for MapVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order_key().cmp(&other.order_key())
+    }
+}
+
+impl PartialOrd for MapVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// The CA's answer to a register: the map version, and whatever configuration
@@ -2356,6 +2389,7 @@ mod tests {
         let resp = GetMapResponse::Ok(AdminDomainMap {
             id_map_version: None,
             version: 7,
+            ca_epoch: 0,
             ca,
             admin_servers: vec![AdminServerEntry {
                 id: ca,

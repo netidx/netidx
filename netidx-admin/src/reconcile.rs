@@ -618,6 +618,7 @@ mod tests {
         AdminDomainMap {
             id_map_version: None,
             version: 1,
+            ca_epoch: 0,
             ca: AdminServerId::new(),
             admin_servers: vec![],
             resolver_clusters,

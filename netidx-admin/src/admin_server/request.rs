@@ -48,8 +48,8 @@ use crate::admin_proto::{
     ApplyPermsEditResponse, ApplyReferralEditResponse, ApplyServiceControlResponse,
     ApplySetReadGateResponse, ClientHello, DelegationPollResponse, DelegationResponse,
     DenyResponse, GetMapResponse, GetMapVersionResponse, ListDelegationsResponse,
-    ListQueueResponse, MapVersion, PROTOCOL_VERSION, RegisterResponse, Request,
-    RevokeResponse, ServerHello,
+    ListQueueResponse, PROTOCOL_VERSION, RegisterResponse, Request, RevokeResponse,
+    ServerHello,
 };
 use anyhow::{Context, Result, bail};
 use std::{net::SocketAddr, sync::Arc};
@@ -370,9 +370,9 @@ where
                 .context("writing DeregisterResponse")
         }
         Request::GetMapVersion => {
-            let resp = GetMapVersionResponse::Ok(MapVersion {
-                version: state.read(move |state| state.map.version).await,
-            });
+            let resp = GetMapVersionResponse::Ok(
+                state.read(move |state| state.map.map_version()).await,
+            );
             admin_proto::write_msg(&mut tls, &resp)
                 .await
                 .context("writing GetMapVersionResponse")

@@ -1936,6 +1936,7 @@ mod tests {
         AdminDomainMap {
             id_map_version: None,
             version: 3,
+            ca_epoch: 0,
             ca: hq0,
             resolver_clusters: vec![
                 ResolverClusterEntry {

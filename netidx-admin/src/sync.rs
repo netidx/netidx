@@ -557,6 +557,7 @@ mod tests {
         AdminDomainMap {
             id_map_version: None,
             version: 1,
+            ca_epoch: 0,
             ca: AdminServerId(Uuid::from_u128(1)),
             admin_servers: vec![
                 server(1, Some(10), ServerState::Registered),
