@@ -288,6 +288,7 @@ fn backoff_resets_only_after_long_lived_subscription() {
             next_try: start,
             errors: SubscribeErrors::default(),
         })),
+        active_val: None,
         streams: SmallVec::new(),
         tries: 0,
         subscribed_at: None,
@@ -326,6 +327,7 @@ fn write_on_just_died_dval_preserves_subscribed_at_for_backoff_reset() {
     let dv = Dval(Arc::new(Mutex::new(DvalInner {
         sub_id: val.id(),
         sub: DvState::Subscribed(val.clone()),
+        active_val: Some(val.0.val_id),
         streams: SmallVec::new(),
         tries: 5,
         subscribed_at: Some(start),

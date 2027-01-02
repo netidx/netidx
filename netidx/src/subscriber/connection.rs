@@ -123,27 +123,21 @@ fn unsubscribe_detached(
     }
 }
 
-/// Take `path`'s live or pending Dval out of its map if `sub_id` is its
-/// subscription, or if it was dropped. A Dval made after the path's last
-/// Val was dropped has a subscription of its own, which the end of the
-/// dropped one must leave alone.
+/// Take `path`'s live Dval out of `durable_alive` if `val_id` is the `Val`
+/// it holds, or if it was dropped. A Dval in `durable_pending` observes a
+/// dead `Val` through its own `wait_resub`, so a stale unsubscribe must not
+/// disturb a newer attempt or a live `Val` with another `ValId`.
 fn take_durable(
     subscriber: &mut SubscriberInner,
     path: &Path,
-    sub_id: SubId,
+    val_id: ValId,
 ) -> Option<DvalWeak> {
-    let ours = |w: Option<&DvalWeak>| match w.map(|w| w.upgrade()) {
+    let ours = match subscriber.durable_alive.get(path).map(|w| w.upgrade()) {
         None => false,
         Some(None) => true,
-        Some(Some(ds)) => ds.0.lock().sub_id == sub_id,
+        Some(Some(ds)) => ds.0.lock().active_val == Some(val_id),
     };
-    if ours(subscriber.durable_alive.get(path)) {
-        subscriber.durable_alive.remove(path)
-    } else if ours(subscriber.durable_pending.get(path)) {
-        subscriber.durable_pending.remove(path)
-    } else {
-        None
-    }
+    if ours { subscriber.durable_alive.remove(path) } else { None }
 }
 
 fn finish_unsubscribe(
@@ -151,10 +145,11 @@ fn finish_unsubscribe(
     sub: Sub,
     reason: SubscribeError,
 ) {
-    if let Some(dsw) = take_durable(subscriber, &sub.path, sub.sub_id) {
+    if let Some(dsw) = take_durable(subscriber, &sub.path, sub.val_id) {
         trace!("unsubscribing {}", sub.path);
         if let Some(ds) = dsw.upgrade() {
             let mut inner = ds.0.lock();
+            inner.active_val = None;
             let now = Instant::now();
             let next_try = now + super::backoff(&mut inner, now);
             let (before, errors) = match &mut inner.sub {
@@ -1659,6 +1654,102 @@ mod review {
             [To::Write(wid, false, Value::I64(42), _)] if *wid == id
         ));
         drop(val);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_unsubscribe_does_not_disturb_pending_or_newer_live_dval() -> Result<()>
+    {
+        use crate::subscriber::DvalInner;
+        let env = crate::InternalOnly::new().await?;
+        let sub = env.subscriber();
+        let (con, _rx) = batch_channel::channel();
+        let path = Path::from("/stale/unsub");
+        let sub_id = SubId::new();
+        let old_val_id = ValId::new();
+        let new_val = Val(Arc::new(ValInner {
+            val_id: ValId::new(),
+            sub_id,
+            id: Id::new(),
+            dead: AtomicU64::new(0),
+            connection: con,
+            last: TArc::new(Mutex::new(Event::Update(Value::U64(21)))),
+        }));
+        let mk_old_sub = || Sub {
+            val_id: old_val_id,
+            pending_id: PendingId::new(),
+            path: path.clone(),
+            sub_id,
+            streams: SmallVec::new(),
+            last: None,
+            val: new_val.downgrade(),
+        };
+
+        // 1. A Dval already in durable_pending (on a newer attempt) is left in
+        // durable_pending when an earlier Val's finish_unsubscribe runs.
+        let dv = Dval(Arc::new(Mutex::new(DvalInner {
+            sub_id,
+            sub: DvState::Dead(Box::new(DvDead {
+                queued_writes: Vec::new(),
+                waiting: Vec::new(),
+                next_try: Instant::now(),
+                errors: SubscribeErrors::default(),
+            })),
+            active_val: None,
+            streams: SmallVec::new(),
+            tries: 0,
+            subscribed_at: None,
+            resub_gen: 2,
+        })));
+        {
+            let mut t = sub.0.lock();
+            t.durable_pending.insert(path.clone(), dv.downgrade());
+            finish_unsubscribe(&mut *t, mk_old_sub(), SubscribeError::ConnectionLost);
+            assert!(t.durable_pending.contains_key(&path));
+            assert!(!t.durable_dead.contains_key(&path));
+            t.durable_pending.remove(&path);
+        }
+
+        // 2. A Dval already live on new_val is left live when old_val_id unsubscribes.
+        {
+            let mut inner = dv.0.lock();
+            inner.active_val = Some(new_val.0.val_id);
+            inner.sub = DvState::Subscribed(new_val.clone());
+        }
+        {
+            let mut t = sub.0.lock();
+            t.durable_alive.insert(path.clone(), dv.downgrade());
+            finish_unsubscribe(&mut *t, mk_old_sub(), SubscribeError::ConnectionLost);
+            assert!(t.durable_alive.contains_key(&path));
+            assert!(!t.durable_dead.contains_key(&path));
+            assert!(matches!(dv.0.lock().sub, DvState::Subscribed(_)));
+        }
+
+        // 3. When new_val itself dies (even after write() already moved dv.sub to
+        // Dead), finish_unsubscribe for new_val moves dv to durable_dead.
+        new_val.mark_dead(SubscribeError::Unpublished);
+        assert!(!dv.write(Value::U64(99)));
+        {
+            let mut t = sub.0.lock();
+            finish_unsubscribe(
+                &mut *t,
+                Sub {
+                    val_id: new_val.0.val_id,
+                    pending_id: PendingId::new(),
+                    path: path.clone(),
+                    sub_id,
+                    streams: SmallVec::new(),
+                    last: None,
+                    val: new_val.downgrade(),
+                },
+                SubscribeError::Unpublished,
+            );
+            assert!(!t.durable_alive.contains_key(&path));
+            assert!(t.durable_dead.contains_key(&path));
+            assert_eq!(dv.0.lock().active_val, None);
+            assert_eq!(dv.queued_writes(), 1);
+            t.durable_dead.remove(&path);
+        }
         Ok(())
     }
 }

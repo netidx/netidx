@@ -565,10 +565,23 @@ enum DvState {
 }
 
 #[derive(Debug)]
+struct DvStream {
+    flags: UpdatesFlags,
+    tx: WUpdateChan,
+    /// `resub_gen` of the attempt that already passed this stream to the
+    /// connection, or `0` if none has.
+    sent_gen: u64,
+}
+
+#[derive(Debug)]
 struct DvalInner {
     sub_id: SubId,
     sub: DvState,
-    streams: Streams,
+    /// `ValId` of the `Val` this `Dval` holds while in `durable_alive`, kept
+    /// across an early transition to `DvState::Dead` so `finish_unsubscribe`
+    /// matches only the `Val` it actually held.
+    active_val: Option<ValId>,
+    streams: SmallVec<[DvStream; 1]>,
     tries: usize,
     subscribed_at: Option<Instant>,
     resub_gen: u64,
@@ -667,17 +680,31 @@ impl Dval {
         flags: UpdatesFlags,
         tx: mpsc::Sender<GPooled<Vec<(SubId, Event)>>>,
     ) {
-        let mut t = self.0.lock();
+        let mut guard = self.0.lock();
+        let t = &mut *guard;
         if matches!(t.sub, DvState::Dropped) {
             return;
         }
-        t.streams.retain(|(_, s)| !s.0.is_closed());
+        t.streams.retain(|s| !s.tx.0.is_closed());
         let tx = ChanWrap(tx);
         if tx.0.is_closed() {
             return;
         }
-        if !t.streams.iter().any(|(_, s)| &tx == s) {
-            t.streams.push((flags, tx.clone()));
+        match t.streams.iter_mut().find(|s| s.tx == tx) {
+            None => t.streams.push(DvStream { flags, tx: tx.clone(), sent_gen: 0 }),
+            Some(s) => {
+                if flags.contains(UpdatesFlags::STOP_COLLECTING_LAST) {
+                    s.flags.insert(UpdatesFlags::STOP_COLLECTING_LAST);
+                }
+                if !flags.contains(UpdatesFlags::NO_SPURIOUS) {
+                    s.flags.remove(UpdatesFlags::NO_SPURIOUS);
+                    if flags.contains(UpdatesFlags::BEGIN_WITH_LAST)
+                        && matches!(t.sub, DvState::Dead(_))
+                    {
+                        s.sent_gen = 0;
+                    }
+                }
+            }
         }
         if let DvState::Subscribed(ref sub) = t.sub {
             if !sub.is_dead() {
@@ -1002,6 +1029,7 @@ impl Drop for SubscriberInner {
                     val.mark_dead(SubscribeError::Dropped);
                 }
                 inner.subscribed_at = None;
+                inner.active_val = None;
                 inner.sub = DvState::Dropped;
             }
         }
@@ -1725,6 +1753,9 @@ impl Subscriber {
             info!("doing resubscriptions");
             let now = Instant::now();
             *next_attempt = next_attempt.wrapping_add(1);
+            if *next_attempt == 0 {
+                *next_attempt = 1;
+            }
             let attempt = *next_attempt;
             let (batch, timeout) = {
                 let mut dead = Vec::new();
@@ -1751,12 +1782,13 @@ impl Subscriber {
                                 }
                             };
                             if next_try <= now {
-                                dv.streams.retain(|(_, s)| !s.0.is_closed());
+                                dv.streams.retain(|s| !s.tx.0.is_closed());
                                 let streams = dv
                                     .streams
-                                    .iter()
-                                    .map(|(f, tx)| {
-                                        (*f | UpdatesFlags::NO_SPURIOUS, tx.clone())
+                                    .iter_mut()
+                                    .map(|s| {
+                                        s.sent_gen = attempt;
+                                        (s.flags, s.tx.clone())
                                     })
                                     .collect();
                                 dv.resub_gen = attempt;
@@ -1874,16 +1906,17 @@ impl Subscriber {
                         }
                         Ok(sub) => {
                             info!("resubscription success {}", p);
-                            dv.streams.retain(|(_, s)| !s.0.is_closed());
-                            for (f, tx) in &dv.streams {
-                                sub.0.connection.send(ToCon::Stream {
-                                    tx: tx.clone(),
-                                    id: sub.0.id,
-                                    val_id: sub.0.val_id,
-                                    flags: *f
-                                        | UpdatesFlags::BEGIN_WITH_LAST
-                                        | UpdatesFlags::NO_SPURIOUS,
-                                });
+                            dv.streams.retain(|s| !s.tx.0.is_closed());
+                            for s in &mut dv.streams {
+                                if s.sent_gen != attempt {
+                                    s.sent_gen = attempt;
+                                    sub.0.connection.send(ToCon::Stream {
+                                        tx: s.tx.clone(),
+                                        id: sub.0.id,
+                                        val_id: sub.0.val_id,
+                                        flags: s.flags | UpdatesFlags::BEGIN_WITH_LAST,
+                                    });
+                                }
                             }
                             if let DvState::Dead(d) = &mut dv.sub {
                                 for (v, resp) in d.queued_writes.drain(..) {
@@ -1903,6 +1936,7 @@ impl Subscriber {
                                 }
                             }
                             dv.subscribed_at = Some(now);
+                            dv.active_val = Some(sub.0.val_id);
                             dv.sub = DvState::Subscribed(sub);
                             subscriber.durable_alive.insert(p.clone(), dsw);
                         }
@@ -2617,11 +2651,12 @@ impl Subscriber {
                 next_try: Instant::now(),
                 errors: SubscribeErrors::default(),
             })),
+            active_val: None,
             streams: SmallVec::from_iter(
                 updates
                     .into_iter()
                     .filter(|(_, c)| !c.is_closed())
-                    .map(|(f, c)| (f, ChanWrap(c))),
+                    .map(|(flags, c)| DvStream { flags, tx: ChanWrap(c), sent_gen: 0 }),
             ),
             tries: 0,
             subscribed_at: None,

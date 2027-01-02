@@ -325,6 +325,239 @@ async fn a_dval_beside_a_live_val_gets_its_updates() -> Result<()> {
     Ok(())
 }
 
+/// A durable subscription sharing a channel with an already-live `Val` on the
+/// same path honors its `UpdatesFlags`: `BEGIN_WITH_LAST` without
+/// `NO_SPURIOUS` replays the current value (whether passed to
+/// `subscribe_updates` or to `Dval::updates`), while `NO_SPURIOUS` suppresses
+/// the replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Result<()> {
+    let _ = env_logger::try_init();
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let (tx, mut rx) = mpsc::channel::<GPooled<Vec<(SubId, Event)>>>(10);
+
+    async fn drain_one(
+        rx: &mut mpsc::Receiver<GPooled<Vec<(SubId, Event)>>>,
+        wait: Duration,
+    ) -> Option<(SubId, Event)> {
+        time::timeout(wait, rx.next())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|mut b| b.drain(..).next())
+    }
+
+    // 1. subscribe_updates with BEGIN_WITH_LAST (no NO_SPURIOUS) must replay.
+    let p1 = Path::from("/shared/replay_updates");
+    let _v1 = pb.publish(p1.clone(), 42u64)?;
+    pb.flushed().await;
+    let val1 = sub
+        .subscribe_nondurable_one_updates(
+            p1.clone(),
+            [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())],
+            None,
+        )
+        .await?;
+    assert_eq!(
+        drain_one(&mut rx, Duration::from_secs(5)).await,
+        Some((val1.id(), Event::Update(Value::U64(42))))
+    );
+    let dv1 = sub.subscribe_updates(p1, [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())]);
+    dv1.wait_subscribed().await?;
+    assert_eq!(
+        drain_one(&mut rx, Duration::from_secs(2)).await,
+        Some((dv1.id(), Event::Update(Value::U64(42)))),
+        "subscribe_updates with BEGIN_WITH_LAST must replay on a shared channel"
+    );
+
+    // 2. subscribe + Dval::updates(BEGIN_WITH_LAST) must also replay.
+    let p2 = Path::from("/shared/replay_late_updates");
+    let _v2 = pb.publish(p2.clone(), 43u64)?;
+    pb.flushed().await;
+    let val2 = sub
+        .subscribe_nondurable_one_updates(
+            p2.clone(),
+            [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())],
+            None,
+        )
+        .await?;
+    assert_eq!(
+        drain_one(&mut rx, Duration::from_secs(5)).await,
+        Some((val2.id(), Event::Update(Value::U64(43))))
+    );
+    let dv2 = sub.subscribe(p2);
+    dv2.updates(UpdatesFlags::BEGIN_WITH_LAST, tx.clone());
+    dv2.wait_subscribed().await?;
+    assert_eq!(
+        drain_one(&mut rx, Duration::from_secs(2)).await,
+        Some((dv2.id(), Event::Update(Value::U64(43)))),
+        "subscribe + Dval::updates(BEGIN_WITH_LAST) must replay on a shared channel"
+    );
+
+    // 3. Explicit NO_SPURIOUS suppresses the replay on a shared channel.
+    let p3 = Path::from("/shared/no_spurious");
+    let _v3 = pb.publish(p3.clone(), 44u64)?;
+    pb.flushed().await;
+    let val3 = sub
+        .subscribe_nondurable_one_updates(
+            p3.clone(),
+            [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())],
+            None,
+        )
+        .await?;
+    assert_eq!(
+        drain_one(&mut rx, Duration::from_secs(5)).await,
+        Some((val3.id(), Event::Update(Value::U64(44))))
+    );
+    let dv3 = sub.subscribe_updates(
+        p3,
+        [(UpdatesFlags::BEGIN_WITH_LAST | UpdatesFlags::NO_SPURIOUS, tx.clone())],
+    );
+    dv3.wait_subscribed().await?;
+    assert_eq!(
+        drain_one(&mut rx, Duration::from_millis(300)).await,
+        None,
+        "explicit NO_SPURIOUS must suppress replay on a shared channel"
+    );
+
+    // 4. A lone Dval with BEGIN_WITH_LAST still gets exactly one initial
+    // delivery, never a duplicate from finish_resubscription_batch.
+    let p4 = Path::from("/shared/lone_dval");
+    let _v4 = pb.publish(p4.clone(), 45u64)?;
+    pb.flushed().await;
+    let dv4 = sub.subscribe_updates(p4, [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())]);
+    dv4.wait_subscribed().await?;
+    assert_eq!(
+        drain_one(&mut rx, Duration::from_secs(2)).await,
+        Some((dv4.id(), Event::Update(Value::U64(45))))
+    );
+    assert_eq!(
+        drain_one(&mut rx, Duration::from_millis(300)).await,
+        None,
+        "lone Dval must not get a duplicate initial delivery"
+    );
+    drop((val1, val2, val3, dv1, dv2, dv3, dv4));
+    Ok(())
+}
+
+/// Replacing a `Dval` dropped mid-subscribe using the same shared channel and
+/// `BEGIN_WITH_LAST` (without `NO_SPURIOUS`) delivers the replacement's own
+/// replay, both when registered up front (`do_resub`) and when attached while
+/// the replacement is already pending (`finish_resubscription_batch`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dval_replacing_one_dropped_mid_subscribe_replays_on_shared_channel()
+-> Result<()> {
+    let _ = env_logger::try_init();
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let mut df = pb.publish_default(Path::from("/held_shared"))?;
+    pb.flushed().await;
+
+    for late_attach in [false, true] {
+        let path = Path::from(format!("/held_shared/{late_attach}"));
+        let (tx, mut rx) = mpsc::channel::<GPooled<Vec<(SubId, Event)>>>(10);
+        let d1 = sub.subscribe_updates(
+            path.clone(),
+            [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())],
+        );
+        let (asked, reply) = df.next().await.expect("the default publisher ended");
+        assert_eq!(asked, path);
+        drop(d1);
+
+        let d2 = if late_attach {
+            let d2 = sub.subscribe(path.clone());
+            while sub.durable_stats().dead > 0 {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+            d2.updates(UpdatesFlags::BEGIN_WITH_LAST, tx.clone());
+            d2
+        } else {
+            let d2 = sub.subscribe_updates(
+                path.clone(),
+                [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())],
+            );
+            while sub.durable_stats().dead > 0 {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+            d2
+        };
+
+        let _v = pb.publish(path.clone(), 42u64)?;
+        let _ = reply.send(());
+        d2.wait_subscribed().await?;
+
+        // Expect two deliveries of 42: one from d1's request completing and
+        // one replay for d2 (which did not set NO_SPURIOUS).
+        let mut seen = vec![];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while seen.len() < 2 {
+            match time::timeout_at(deadline, rx.next()).await {
+                Ok(Some(mut batch)) => seen.extend(batch.drain(..)),
+                _ => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (d2.id(), Event::Update(Value::U64(42))),
+                (d2.id(), Event::Update(Value::U64(42))),
+            ],
+            "late_attach={late_attach}: replacement Dval missed its replay"
+        );
+        drop(d2);
+    }
+    Ok(())
+}
+
+/// Re-registering the same channel on an already-pending `Dval` replays when
+/// `NO_SPURIOUS` is omitted and suppresses the duplicate when `NO_SPURIOUS` is
+/// set.
+#[tokio::test(flavor = "multi_thread")]
+async fn reregistering_channel_on_pending_dval_honors_no_spurious() -> Result<()> {
+    let _ = env_logger::try_init();
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let mut df = pb.publish_default(Path::from("/held_rereg"))?;
+    pb.flushed().await;
+
+    for no_spurious in [false, true] {
+        let path = Path::from(format!("/held_rereg/{no_spurious}"));
+        let (tx, mut rx) = mpsc::channel::<GPooled<Vec<(SubId, Event)>>>(10);
+        let d = sub.subscribe_updates(
+            path.clone(),
+            [(UpdatesFlags::BEGIN_WITH_LAST | UpdatesFlags::NO_SPURIOUS, tx.clone())],
+        );
+        let (asked, reply) = df.next().await.expect("the default publisher ended");
+        assert_eq!(asked, path);
+
+        let flags = if no_spurious {
+            UpdatesFlags::BEGIN_WITH_LAST | UpdatesFlags::NO_SPURIOUS
+        } else {
+            UpdatesFlags::BEGIN_WITH_LAST
+        };
+        d.updates(flags, tx.clone());
+
+        let _v = pb.publish(path.clone(), 42u64)?;
+        let _ = reply.send(());
+        d.wait_subscribed().await?;
+
+        let mut seen = vec![];
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while let Ok(Some(mut batch)) = time::timeout_at(deadline, rx.next()).await {
+            seen.extend(batch.drain(..));
+        }
+        let expected = if no_spurious { 1 } else { 2 };
+        assert_eq!(
+            seen.len(),
+            expected,
+            "no_spurious={no_spurious}: expected {expected} deliveries, saw {seen:?}"
+        );
+        drop(d);
+    }
+    Ok(())
+}
+
 /// A Dval made just after its path's only Val was dropped subscribes on
 /// its own, so the dropped Val's unsubscribe is none of its business.
 #[tokio::test(flavor = "multi_thread")]
