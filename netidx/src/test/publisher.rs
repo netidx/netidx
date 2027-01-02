@@ -1,3 +1,4 @@
+use super::subscriber_review::{SETTLE, collect};
 use crate::{
     config::Config as ClientConfig,
     publisher::{
@@ -337,7 +338,7 @@ async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Res
     let (pb, sub) = (env.publisher(), env.subscriber());
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<(SubId, Event)>>>(10);
 
-    // CR gemini for gemini: [test-gap/low] `drain_one` calls
+    // XCR gemini for gemini: [test-gap/low] `drain_one` calls
     // `b.drain(..).next()`, discarding any remaining items in the received
     // batch `b`. Because ConnectionCtx::process_batch (From::Subscribed) and
     // ConnectionCtx::handle_from_sub coalesce replays from one batch into a
@@ -346,16 +347,12 @@ async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Res
     // duplicate initial delivery") as well as cases 1 and 2. Fix: collect full
     // batches (like test::subscriber_review::collect) and assert the exact
     // received sequence for each case. (rv-sub-34)
-    async fn drain_one(
-        rx: &mut mpsc::Receiver<GPooled<Vec<(SubId, Event)>>>,
-        wait: Duration,
-    ) -> Option<(SubId, Event)> {
-        time::timeout(wait, rx.next())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|mut b| b.drain(..).next())
-    }
+    // 2027-01-01 claude: drain_one is gone; each case asserts everything
+    // test::subscriber_review::collect sees in SETTLE.
+    // a_dval_replacing_one_dropped_mid_subscribe_replays_on_shared_channel
+    // stopped reading at two deliveries, so it could not see a third, and now
+    // uses collect too. Checked by attaching every stream twice in
+    // From::Subscribed: both tests passed before and fail now.
 
     // 1. subscribe_updates with BEGIN_WITH_LAST (no NO_SPURIOUS) must replay.
     let p1 = Path::from("/shared/replay_updates");
@@ -369,14 +366,14 @@ async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Res
         )
         .await?;
     assert_eq!(
-        drain_one(&mut rx, Duration::from_secs(5)).await,
-        Some((val1.id(), Event::Update(Value::U64(42))))
+        collect(&mut rx, SETTLE).await,
+        vec![(val1.id(), Event::Update(Value::U64(42)))]
     );
     let dv1 = sub.subscribe_updates(p1, [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())]);
     dv1.wait_subscribed().await?;
     assert_eq!(
-        drain_one(&mut rx, Duration::from_secs(2)).await,
-        Some((dv1.id(), Event::Update(Value::U64(42)))),
+        collect(&mut rx, SETTLE).await,
+        vec![(dv1.id(), Event::Update(Value::U64(42)))],
         "subscribe_updates with BEGIN_WITH_LAST must replay on a shared channel"
     );
 
@@ -392,15 +389,15 @@ async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Res
         )
         .await?;
     assert_eq!(
-        drain_one(&mut rx, Duration::from_secs(5)).await,
-        Some((val2.id(), Event::Update(Value::U64(43))))
+        collect(&mut rx, SETTLE).await,
+        vec![(val2.id(), Event::Update(Value::U64(43)))]
     );
     let dv2 = sub.subscribe(p2);
     dv2.updates(UpdatesFlags::BEGIN_WITH_LAST, tx.clone());
     dv2.wait_subscribed().await?;
     assert_eq!(
-        drain_one(&mut rx, Duration::from_secs(2)).await,
-        Some((dv2.id(), Event::Update(Value::U64(43)))),
+        collect(&mut rx, SETTLE).await,
+        vec![(dv2.id(), Event::Update(Value::U64(43)))],
         "subscribe + Dval::updates(BEGIN_WITH_LAST) must replay on a shared channel"
     );
 
@@ -416,8 +413,8 @@ async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Res
         )
         .await?;
     assert_eq!(
-        drain_one(&mut rx, Duration::from_secs(5)).await,
-        Some((val3.id(), Event::Update(Value::U64(44))))
+        collect(&mut rx, SETTLE).await,
+        vec![(val3.id(), Event::Update(Value::U64(44)))]
     );
     let dv3 = sub.subscribe_updates(
         p3,
@@ -425,8 +422,8 @@ async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Res
     );
     dv3.wait_subscribed().await?;
     assert_eq!(
-        drain_one(&mut rx, Duration::from_millis(300)).await,
-        None,
+        collect(&mut rx, SETTLE).await,
+        vec![],
         "explicit NO_SPURIOUS must suppress replay on a shared channel"
     );
 
@@ -438,12 +435,8 @@ async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Res
     let dv4 = sub.subscribe_updates(p4, [(UpdatesFlags::BEGIN_WITH_LAST, tx.clone())]);
     dv4.wait_subscribed().await?;
     assert_eq!(
-        drain_one(&mut rx, Duration::from_secs(2)).await,
-        Some((dv4.id(), Event::Update(Value::U64(45))))
-    );
-    assert_eq!(
-        drain_one(&mut rx, Duration::from_millis(300)).await,
-        None,
+        collect(&mut rx, SETTLE).await,
+        vec![(dv4.id(), Event::Update(Value::U64(45)))],
         "lone Dval must not get a duplicate initial delivery"
     );
     drop((val1, val2, val3, dv1, dv2, dv3, dv4));
@@ -498,16 +491,8 @@ async fn a_dval_replacing_one_dropped_mid_subscribe_replays_on_shared_channel()
 
         // Expect two deliveries of 42: one from d1's request completing and
         // one replay for d2 (which did not set NO_SPURIOUS).
-        let mut seen = vec![];
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while seen.len() < 2 {
-            match time::timeout_at(deadline, rx.next()).await {
-                Ok(Some(mut batch)) => seen.extend(batch.drain(..)),
-                _ => break,
-            }
-        }
         assert_eq!(
-            seen,
+            collect(&mut rx, SETTLE).await,
             vec![
                 (d2.id(), Event::Update(Value::U64(42))),
                 (d2.id(), Event::Update(Value::U64(42))),
@@ -551,11 +536,7 @@ async fn reregistering_channel_on_pending_dval_honors_no_spurious() -> Result<()
         let _ = reply.send(());
         d.wait_subscribed().await?;
 
-        let mut seen = vec![];
-        let deadline = Instant::now() + Duration::from_millis(400);
-        while let Ok(Some(mut batch)) = time::timeout_at(deadline, rx.next()).await {
-            seen.extend(batch.drain(..));
-        }
+        let seen = collect(&mut rx, SETTLE).await;
         let expected = if no_spurious { 1 } else { 2 };
         assert_eq!(
             seen.len(),
@@ -642,11 +623,7 @@ async fn empty_flags_on_shared_channel_do_not_replay() -> Result<()> {
         let _ = reply.send(());
         d2.wait_subscribed().await?;
 
-        let mut seen = vec![];
-        let deadline = Instant::now() + Duration::from_millis(300);
-        while let Ok(Some(mut batch)) = time::timeout_at(deadline, rx.next()).await {
-            seen.extend(batch.drain(..));
-        }
+        let seen = collect(&mut rx, SETTLE).await;
         assert_eq!(
             seen,
             vec![(d2.id(), Event::Update(Value::U64(42)))],

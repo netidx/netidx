@@ -593,6 +593,8 @@ struct DvStream {
 struct DvalInner {
     sub_id: SubId,
     sub: DvState,
+    /// In the order they attach. The first `STOP_COLLECTING_LAST` ends collecting,
+    /// so the streams after it get no initial value.
     streams: SmallVec<[DvStream; 1]>,
     tries: usize,
     subscribed_at: Option<Instant>,
@@ -702,9 +704,14 @@ impl Dval {
         if tx.0.is_closed() {
             return;
         }
-        let attach = initial_stream_flags(flags);
+        let stop = UpdatesFlags::STOP_COLLECTING_LAST;
+        let registered = t.streams.iter().position(|s| s.tx == tx);
+        let mut attach = initial_stream_flags(flags);
+        if registered.is_some() && t.streams.iter().any(|s| s.flags.contains(stop)) {
+            attach.remove(stop);
+        }
         let pending = matches!(t.sub, DvState::Dead(_)).then_some(attach);
-        match t.streams.iter().position(|s| s.tx == tx) {
+        match registered {
             None => t.streams.push(DvStream {
                 flags: attach,
                 tx: tx.clone(),
@@ -717,7 +724,7 @@ impl Dval {
                     (Some(a), Some(b)) => Some(merge_stream_flags(a, b)),
                     (a, b) => b.or(a),
                 };
-                // CR gemini for gemini: [bug/low] Re-registering
+                // XCR gemini for gemini: [bug/low] Re-registering
                 // STOP_COLLECTING_LAST on a channel that already carries it
                 // still moves that stream past later channels, changing the
                 // registration order established when STOP_COLLECTING_LAST
@@ -731,7 +738,20 @@ impl Dval {
                 // calls on a live Dval give rx1=0. Fix: only move stream `i` to
                 // the end when STOP_COLLECTING_LAST is newly added to `s.flags`.
                 // (rv-sub-33)
-                if flags.contains(UpdatesFlags::STOP_COLLECTING_LAST) {
+                // 2027-01-01 claude: Fixed with a wider rule than suggested.
+                // Moving only when the flag is new to this stream still fails for
+                // [(BEGIN_WITH_LAST, tx0), (BEGIN_WITH_LAST |
+                // STOP_COLLECTING_LAST, tx1)] then updates(STOP_COLLECTING_LAST,
+                // tx0): tx0 moves behind the stream that stops collecting and
+                // gets no initial value on any resubscribe. Now
+                // STOP_COLLECTING_LAST on a registered channel is ignored if any
+                // stream already has it, since collecting stops once. The cost:
+                // if the stream that has it closes, the next Val collects again
+                // until someone asks. Tests:
+                // test::subscriber_review::stop_collecting_last_takes_effect_once_on_a_live_dval
+                // and _on_a_pending_dval, which cover both probes and this case,
+                // and fail with the suggested fix.
+                if attach.contains(stop) {
                     let s = t.streams.remove(i);
                     t.streams.push(s);
                 }
@@ -2654,58 +2674,56 @@ impl Subscriber {
         I: IntoIterator<Item = (UpdatesFlags, Sender<GPooled<Vec<(SubId, Event)>>>)>,
     {
         let mut t = self.0.lock();
-        if let Some(s) = t
+        let existing = t
             .durable_dead
             .get(&path)
             .or_else(|| t.durable_pending.get(&path))
             .or_else(|| t.durable_alive.get(&path).map(|(_, w)| w))
-        {
-            if let Some(s) = s.upgrade() {
-                for (f, c) in updates {
-                    s.updates(f, c)
-                }
-                return s;
-            }
+            .and_then(|w| w.upgrade());
+        let s = existing.unwrap_or_else(|| {
+            // a `Val` for the path, live or coming, is what this one will hold:
+            // its events carry that `Val`'s id
+            let sub_id = t.subscribed.get(&path).and_then(SubStatus::sub_id);
+            let s = Dval(Arc::new(Mutex::new(DvalInner {
+                sub_id: sub_id.unwrap_or_else(SubId::new),
+                sub: DvState::Dead(Box::new(DvDead {
+                    queued_writes: Vec::new(),
+                    waiting: Vec::new(),
+                    next_try: Instant::now(),
+                    errors: SubscribeErrors::default(),
+                })),
+                // XCR gemini for gemini: [bug/low] Subscriber::subscribe_internal
+                // collects `updates` into `DvalInner::streams` without
+                // deduplicating channels, unlike the existing-Dval branch above and
+                // Dval::updates. Since 168f2e37 stopped adding NO_SPURIOUS in
+                // do_resub, passing the same channel twice with BEGIN_WITH_LAST on
+                // a new path stores two DvStream entries and delivers two copies on
+                // initial subscribe and on every resubscribe forever (probe:
+                // subscribe_updates(path, [(BEGIN_WITH_LAST, tx.clone()),
+                // (BEGIN_WITH_LAST, tx)]) gave first=2, ended=1, resub=2; before
+                // 168f2e37 both were 1). It also breaks Dval::updates's assumption
+                // that `position(|s| s.tx == tx)` finds the channel's only entry.
+                // Fix: populate `streams` through the same merge/order helper as
+                // Dval::updates (with no pending unsent flags). (rv-sub-32)
+                // 2027-01-01 claude: Fixed without a helper: subscribe_internal
+                // makes the Dval with no streams and registers every channel
+                // through Dval::updates, as it did for an existing Dval. The
+                // subscriber lock is held throughout, so do_resub sees all of them
+                // or none, and it clears unsent before sending. Test:
+                // test::subscriber_review::a_channel_listed_twice_is_registered_once,
+                // which fails with 2 deliveries without the fix.
+                streams: SmallVec::new(),
+                tries: 0,
+                subscribed_at: None,
+                resub_gen: 0,
+            })));
+            t.durable_dead.insert(path, s.downgrade());
+            let _ = t.trigger_resub.unbounded_send(());
+            s
+        });
+        for (f, c) in updates {
+            s.updates(f, c)
         }
-        // a `Val` for the path, live or coming, is what this one will hold:
-        // its events carry that `Val`'s id
-        let sub_id = t.subscribed.get(&path).and_then(SubStatus::sub_id);
-        let s = Dval(Arc::new(Mutex::new(DvalInner {
-            sub_id: sub_id.unwrap_or_else(SubId::new),
-            sub: DvState::Dead(Box::new(DvDead {
-                queued_writes: Vec::new(),
-                waiting: Vec::new(),
-                next_try: Instant::now(),
-                errors: SubscribeErrors::default(),
-            })),
-            // CR gemini for gemini: [bug/low] Subscriber::subscribe_internal
-            // collects `updates` into `DvalInner::streams` without
-            // deduplicating channels, unlike the existing-Dval branch above and
-            // Dval::updates. Since 168f2e37 stopped adding NO_SPURIOUS in
-            // do_resub, passing the same channel twice with BEGIN_WITH_LAST on
-            // a new path stores two DvStream entries and delivers two copies on
-            // initial subscribe and on every resubscribe forever (probe:
-            // subscribe_updates(path, [(BEGIN_WITH_LAST, tx.clone()),
-            // (BEGIN_WITH_LAST, tx)]) gave first=2, ended=1, resub=2; before
-            // 168f2e37 both were 1). It also breaks Dval::updates's assumption
-            // that `position(|s| s.tx == tx)` finds the channel's only entry.
-            // Fix: populate `streams` through the same merge/order helper as
-            // Dval::updates (with no pending unsent flags). (rv-sub-32)
-            streams: SmallVec::from_iter(
-                updates.into_iter().filter(|(_, c)| !c.is_closed()).map(|(f, c)| {
-                    DvStream {
-                        flags: initial_stream_flags(f),
-                        tx: ChanWrap(c),
-                        unsent: None,
-                    }
-                }),
-            ),
-            tries: 0,
-            subscribed_at: None,
-            resub_gen: 0,
-        })));
-        t.durable_dead.insert(path, s.downgrade());
-        let _ = t.trigger_resub.unbounded_send(());
         s
     }
 
