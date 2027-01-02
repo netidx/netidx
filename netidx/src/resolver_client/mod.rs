@@ -1304,6 +1304,26 @@ mod tests {
         Config::from_file(file).unwrap()
     }
 
+    /// Wait until every member in `addrs` has `path` published, since
+    /// `ResolverWrite::publish` returns once the first member accepts.
+    async fn wait_published_on_all(base: &str, addrs: &[SocketAddr], path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for &addr in addrs {
+            let r = ResolverRead::new(client_cfg(base, &[addr]), DesiredAuth::Anonymous);
+            loop {
+                let (_, res) = r.resolve([path.clone()]).await.unwrap();
+                if res[0].as_ref().is_ok_and(|res| !res.publishers.is_empty()) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{addr} did not receive publish for {path}"
+                );
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn expired_referrals_are_skipped_in_list_list_matching_and_table() {
         let port = free_port();
@@ -1385,7 +1405,9 @@ mod tests {
             PublisherPriority::Normal,
         )
         .unwrap();
-        w.publish([Path::from("/eu/x")]).await.unwrap();
+        let path = Path::from("/eu/x");
+        w.publish([path.clone()]).await.unwrap();
+        wait_published_on_all("/eu", &eu_addrs, &path).await;
 
         let r = ResolverRead::new(client_cfg("/eu", &eu_addrs), DesiredAuth::Anonymous);
         let all =
@@ -1754,14 +1776,17 @@ mod tests {
         .unwrap();
         w_root.publish([Path::from("/root/y")]).await.unwrap();
 
+        let eu_addrs = [local_addr(eu0), local_addr(eu1)];
         let w_eu = ResolverWrite::new(
-            client_cfg("/eu", &[local_addr(eu0), local_addr(eu1)]),
+            client_cfg("/eu", &eu_addrs),
             DesiredAuth::Anonymous,
             local_addr(2),
             PublisherPriority::Normal,
         )
         .unwrap();
-        w_eu.publish([Path::from("/eu/x")]).await.unwrap();
+        let eu_path = Path::from("/eu/x");
+        w_eu.publish([eu_path.clone()]).await.unwrap();
+        wait_published_on_all("/eu", &eu_addrs, &eu_path).await;
 
         let r = ResolverRead::new(
             client_cfg("/eu", &[local_addr(eu1)]),
