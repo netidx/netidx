@@ -1,3 +1,26 @@
+# 1.0.1
+
+- **Durable subscription update flags (`netidx`):**
+  - `Subscriber::subscribe_updates` and `Dval::updates` now honor the caller's
+    `UpdatesFlags::NO_SPURIOUS` instead of forcing it on every stream. A `Dval`
+    sharing an update channel with a live `Val`, replacing a `Dval` dropped
+    mid-subscribe, or re-registering a channel while pending now receives its
+    `BEGIN_WITH_LAST` replay unless `NO_SPURIOUS` is set, while registrations
+    without `BEGIN_WITH_LAST` (such as `UpdatesFlags::empty()`) still avoid
+    unrequested replays.
+  - Re-registering a channel on a live or pending `Dval` now applies
+    `STOP_COLLECTING_LAST` to the in-flight subscription without disturbing
+    initial values for channels registered ahead of it, preserves `NO_SPURIOUS`
+    unless a registration asks for a replay, and deduplicates channels passed
+    more than once to `subscribe_updates`.
+- **Stale unsubscribe isolation (`netidx`):** Durable unsubscribes now match
+  live `Dval`s by `ValId` rather than matching live and pending `Dval`s by
+  `SubId`, so a late unsubscribe from an old `Val` cannot pull a retrying or
+  newly subscribed `Dval` back into resubscription.
+- **Dependencies:** Updated Graphix workspace dependencies to `1.0.0` and fixed
+  stale `0.32.0` dev-dependency versions in `netidx-value`, `netidx-admin`,
+  `netidx-tools`, and `graphix-package-netidx-admin`.
+
 # 1.0.0
 
 Netidx 1.0 adds a complete administration, PKI, and process-supervision stack
