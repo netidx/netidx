@@ -558,6 +558,149 @@ async fn reregistering_channel_on_pending_dval_honors_no_spurious() -> Result<()
     Ok(())
 }
 
+/// A `Dval` registered with `UpdatesFlags::empty()` (without `BEGIN_WITH_LAST`)
+/// does not cause an unrequested replay on a channel that the `Val` already
+/// carries — neither beside a live `Val` nor replacing a dropped pending `Dval`.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_flags_on_shared_channel_do_not_replay() -> Result<()> {
+    let _ = env_logger::try_init();
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+
+    // 1. Beside a live Val (both subscribe_updates and late Dval::updates).
+    for (suffix, late_attach) in [("upfront", false), ("late", true)] {
+        let (tx, mut rx) = mpsc::channel::<GPooled<Vec<(SubId, Event)>>>(10);
+        let p = Path::from(format!("/shared_empty/{suffix}"));
+        let _v = pb.publish(p.clone(), 42u64)?;
+        pb.flushed().await;
+        let val = sub
+            .subscribe_nondurable_one_updates(
+                p.clone(),
+                [(UpdatesFlags::empty(), tx.clone())],
+                None,
+            )
+            .await?;
+        let first = time::timeout(Duration::from_secs(5), rx.next())
+            .await?
+            .and_then(|mut b| b.drain(..).next());
+        assert_eq!(first, Some((val.id(), Event::Update(Value::U64(42)))));
+
+        let dv = if late_attach {
+            let dv = sub.subscribe(p);
+            dv.updates(UpdatesFlags::empty(), tx.clone());
+            dv
+        } else {
+            sub.subscribe_updates(p, [(UpdatesFlags::empty(), tx.clone())])
+        };
+        dv.wait_subscribed().await?;
+        let extra = time::timeout(Duration::from_millis(300), rx.next()).await;
+        assert!(
+            extra.is_err(),
+            "{suffix}: Dval with UpdatesFlags::empty() replayed {extra:?}"
+        );
+        drop((dv, val));
+    }
+
+    // 2. Replacing a Dval dropped mid-subscribe (both upfront and late attach).
+    let mut df = pb.publish_default(Path::from("/held_empty"))?;
+    pb.flushed().await;
+    for late_attach in [false, true] {
+        let path = Path::from(format!("/held_empty/{late_attach}"));
+        let (tx, mut rx) = mpsc::channel::<GPooled<Vec<(SubId, Event)>>>(10);
+        let d1 =
+            sub.subscribe_updates(path.clone(), [(UpdatesFlags::empty(), tx.clone())]);
+        let (asked, reply) = df.next().await.expect("the default publisher ended");
+        assert_eq!(asked, path);
+        drop(d1);
+
+        let d2 = if late_attach {
+            let d2 = sub.subscribe(path.clone());
+            while sub.durable_stats().dead > 0 {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+            d2.updates(UpdatesFlags::empty(), tx.clone());
+            d2
+        } else {
+            let d2 = sub
+                .subscribe_updates(path.clone(), [(UpdatesFlags::empty(), tx.clone())]);
+            while sub.durable_stats().dead > 0 {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+            d2
+        };
+
+        let _v = pb.publish(path.clone(), 42u64)?;
+        let _ = reply.send(());
+        d2.wait_subscribed().await?;
+
+        let mut seen = vec![];
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while let Ok(Some(mut batch)) = time::timeout_at(deadline, rx.next()).await {
+            seen.extend(batch.drain(..));
+        }
+        assert_eq!(
+            seen,
+            vec![(d2.id(), Event::Update(Value::U64(42)))],
+            "late_attach={late_attach}: empty() replacement Dval replayed"
+        );
+        drop(d2);
+    }
+    Ok(())
+}
+
+/// Re-registering `STOP_COLLECTING_LAST` on an already-registered channel of a
+/// pending `Dval` takes effect on the in-flight `Val` without a spurious replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn reregistering_stop_collecting_last_on_pending_dval_takes_effect() -> Result<()> {
+    let _ = env_logger::try_init();
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let mut df = pb.publish_default(Path::from("/held_stop"))?;
+    pb.flushed().await;
+
+    let path = Path::from("/held_stop/x");
+    let (tx, mut rx) = mpsc::channel::<GPooled<Vec<(SubId, Event)>>>(10);
+    let d = sub.subscribe_updates(path.clone(), [(UpdatesFlags::empty(), tx.clone())]);
+    let (asked, reply) = df.next().await.expect("the default publisher ended");
+    assert_eq!(asked, path);
+
+    d.updates(UpdatesFlags::STOP_COLLECTING_LAST, tx.clone());
+
+    let v = pb.publish(path, 1u64)?;
+    let _ = reply.send(());
+    d.wait_subscribed().await?;
+    // Flush the subscriber connection so ToCon::Stream(STOP_COLLECTING_LAST)
+    // is applied before the publisher sends 2.
+    sub.flush().await;
+
+    let mut b = pb.start_batch();
+    v.update(&mut b, 2u64);
+    b.commit(None).await;
+
+    let mut seen = vec![];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !seen.contains(&(d.id(), Event::Update(Value::U64(2)))) {
+        match time::timeout_at(deadline, rx.next()).await {
+            Ok(Some(mut batch)) => seen.extend(batch.drain(..)),
+            _ => panic!("timed out waiting for 2, saw {seen:?}"),
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (d.id(), Event::Update(Value::U64(1))),
+            (d.id(), Event::Update(Value::U64(2))),
+        ],
+        "STOP_COLLECTING_LAST must not cause a spurious replay"
+    );
+    assert_eq!(
+        d.last(),
+        Event::Update(Value::U64(1)),
+        "STOP_COLLECTING_LAST re-registered while pending must take effect on this Val"
+    );
+    Ok(())
+}
+
 /// A Dval made just after its path's only Val was dropped subscribes on
 /// its own, so the dropped Val's unsubscribe is none of its business.
 #[tokio::test(flavor = "multi_thread")]

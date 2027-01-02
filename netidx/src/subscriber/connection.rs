@@ -132,12 +132,11 @@ fn take_durable(
     path: &Path,
     val_id: ValId,
 ) -> Option<DvalWeak> {
-    let ours = match subscriber.durable_alive.get(path).map(|w| w.upgrade()) {
+    let ours = match subscriber.durable_alive.get(path) {
         None => false,
-        Some(None) => true,
-        Some(Some(ds)) => ds.0.lock().active_val == Some(val_id),
+        Some((id, w)) => *id == val_id || w.upgrade().is_none(),
     };
-    if ours { subscriber.durable_alive.remove(path) } else { None }
+    if ours { subscriber.durable_alive.remove(path).map(|(_, w)| w) } else { None }
 }
 
 fn finish_unsubscribe(
@@ -149,7 +148,6 @@ fn finish_unsubscribe(
         trace!("unsubscribing {}", sub.path);
         if let Some(ds) = dsw.upgrade() {
             let mut inner = ds.0.lock();
-            inner.active_val = None;
             let now = Instant::now();
             let next_try = now + super::backoff(&mut inner, now);
             let (before, errors) = match &mut inner.sub {
@@ -581,7 +579,7 @@ impl ConnectionCtx {
                                 if let Entry::Occupied(de) =
                                     t.durable_alive.entry(path.clone())
                                 {
-                                    if de.get().upgrade().is_none() {
+                                    if de.get().1.upgrade().is_none() {
                                         de.remove();
                                     }
                                 }
@@ -751,7 +749,7 @@ impl ConnectionCtx {
                                         id,
                                         val_id,
                                         c,
-                                        f | UpdatesFlags::BEGIN_WITH_LAST,
+                                        super::initial_stream_flags(f),
                                     )?;
                                 }
                             }
@@ -1695,7 +1693,6 @@ mod review {
                 next_try: Instant::now(),
                 errors: SubscribeErrors::default(),
             })),
-            active_val: None,
             streams: SmallVec::new(),
             tries: 0,
             subscribed_at: None,
@@ -1713,12 +1710,11 @@ mod review {
         // 2. A Dval already live on new_val is left live when old_val_id unsubscribes.
         {
             let mut inner = dv.0.lock();
-            inner.active_val = Some(new_val.0.val_id);
             inner.sub = DvState::Subscribed(new_val.clone());
         }
         {
             let mut t = sub.0.lock();
-            t.durable_alive.insert(path.clone(), dv.downgrade());
+            t.durable_alive.insert(path.clone(), (new_val.0.val_id, dv.downgrade()));
             finish_unsubscribe(&mut *t, mk_old_sub(), SubscribeError::ConnectionLost);
             assert!(t.durable_alive.contains_key(&path));
             assert!(!t.durable_dead.contains_key(&path));
@@ -1746,7 +1742,6 @@ mod review {
             );
             assert!(!t.durable_alive.contains_key(&path));
             assert!(t.durable_dead.contains_key(&path));
-            assert_eq!(dv.0.lock().active_val, None);
             assert_eq!(dv.queued_writes(), 1);
             t.durable_dead.remove(&path);
         }

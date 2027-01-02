@@ -564,7 +564,7 @@ enum DvState {
     Dropped,
 }
 
-// CR claude for claude: [structure/low] sent_gen and active_val can each be
+// XCR claude for claude: [structure/low] sent_gen and active_val can each be
 // said more directly. When finish_resubscription_batch runs for resub_gen ==
 // attempt, every sent_gen is either that attempt or 0, so it is a bool, and
 // do_resub's guard against next_attempt wrapping to 0 exists only for the
@@ -574,23 +574,38 @@ enum DvState {
 // durable_alive, and three places keep the two in step; durable_alive:
 // AHashMap<Path, (ValId, DvalWeak)> makes them one fact, and take_durable no
 // longer locks the Dval. (rv-sub-29)
+// 2027-01-01 gemini: Replaced sent_gen with DvStream::unsent:
+// Option<UpdatesFlags> (dropping the next_attempt == 0 guard) and moved
+// active_val into SubscriberInner::durable_alive: AHashMap<Path, (ValId,
+// DvalWeak)> so take_durable matches by ValId without locking the Dval. Tests:
+// subscriber::connection::review::stale_unsubscribe_does_not_disturb_pending_or_newer_live_dval,
+// test::publisher::reregistering_stop_collecting_last_on_pending_dval_takes_effect,
+// test::publisher::reregistering_channel_on_pending_dval_honors_no_spurious.
+/// Flags for attaching a stream to a subscription on subscribe/resubscribe.
+/// The first attachment of a channel always delivers the current value, so
+/// `BEGIN_WITH_LAST` is added; if the caller did not set `BEGIN_WITH_LAST`,
+/// `NO_SPURIOUS` is added too so an already-attached channel does not get an
+/// unrequested replay.
+fn initial_stream_flags(flags: UpdatesFlags) -> UpdatesFlags {
+    if flags.contains(UpdatesFlags::BEGIN_WITH_LAST) {
+        flags
+    } else {
+        flags | UpdatesFlags::BEGIN_WITH_LAST | UpdatesFlags::NO_SPURIOUS
+    }
+}
+
 #[derive(Debug)]
 struct DvStream {
     flags: UpdatesFlags,
     tx: WUpdateChan,
-    /// `resub_gen` of the attempt that already passed this stream to the
-    /// connection, or `0` if none has.
-    sent_gen: u64,
+    /// Flags not yet sent to the connection by the in-flight attempt, if any.
+    unsent: Option<UpdatesFlags>,
 }
 
 #[derive(Debug)]
 struct DvalInner {
     sub_id: SubId,
     sub: DvState,
-    /// `ValId` of the `Val` this `Dval` holds while in `durable_alive`, kept
-    /// across an early transition to `DvState::Dead` so `finish_unsubscribe`
-    /// matches only the `Val` it actually held.
-    active_val: Option<ValId>,
     streams: SmallVec<[DvStream; 1]>,
     tries: usize,
     subscribed_at: Option<Instant>,
@@ -700,7 +715,7 @@ impl Dval {
         if tx.0.is_closed() {
             return;
         }
-        // CR claude for claude: [bug/low] STOP_COLLECTING_LAST re-registered on
+        // XCR claude for claude: [bug/low] STOP_COLLECTING_LAST re-registered on
         // a channel the attempt in flight has already sent is merged into
         // s.flags, but sent_gen still says sent, so this Val never hears it and
         // keeps collecting until the Dval next resubscribes. Only
@@ -710,18 +725,41 @@ impl Dval {
         // channel already registered, answer, publish 1 then 2: last() is 2,
         // where STOP_COLLECTING_LAST | BEGIN_WITH_LAST gives 1. Before
         // 168f2e37 the flag was lost for good. (rv-sub-28)
+        // 2027-01-01 gemini: Replaced sent_gen with DvStream::unsent:
+        // Option<UpdatesFlags> so re-registering STOP_COLLECTING_LAST on a
+        // pending Dval queues STOP_COLLECTING_LAST without BEGIN_WITH_LAST for
+        // finish_resubscription_batch to send on the in-flight Val. Test:
+        // test::publisher::reregistering_stop_collecting_last_on_pending_dval_takes_effect.
         match t.streams.iter_mut().find(|s| s.tx == tx) {
-            None => t.streams.push(DvStream { flags, tx: tx.clone(), sent_gen: 0 }),
+            None => t.streams.push(DvStream {
+                flags,
+                tx: tx.clone(),
+                unsent: matches!(t.sub, DvState::Dead(_))
+                    .then(|| initial_stream_flags(flags)),
+            }),
             Some(s) => {
                 if flags.contains(UpdatesFlags::STOP_COLLECTING_LAST) {
                     s.flags.insert(UpdatesFlags::STOP_COLLECTING_LAST);
                 }
                 if !flags.contains(UpdatesFlags::NO_SPURIOUS) {
                     s.flags.remove(UpdatesFlags::NO_SPURIOUS);
-                    if flags.contains(UpdatesFlags::BEGIN_WITH_LAST)
-                        && matches!(t.sub, DvState::Dead(_))
-                    {
-                        s.sent_gen = 0;
+                    if flags.contains(UpdatesFlags::BEGIN_WITH_LAST) {
+                        s.flags.insert(UpdatesFlags::BEGIN_WITH_LAST);
+                    }
+                }
+                if matches!(t.sub, DvState::Dead(_)) {
+                    let replay = flags.contains(UpdatesFlags::BEGIN_WITH_LAST)
+                        && !flags.contains(UpdatesFlags::NO_SPURIOUS);
+                    let stop = flags.contains(UpdatesFlags::STOP_COLLECTING_LAST);
+                    if replay || stop {
+                        let unsent = s.unsent.get_or_insert(UpdatesFlags::empty());
+                        if replay {
+                            unsent.insert(UpdatesFlags::BEGIN_WITH_LAST);
+                            unsent.remove(UpdatesFlags::NO_SPURIOUS);
+                        }
+                        if stop {
+                            unsent.insert(UpdatesFlags::STOP_COLLECTING_LAST);
+                        }
                     }
                 }
             }
@@ -1013,7 +1051,7 @@ struct SubscriberInner {
     subscribed: AHashMap<Path, SubStatus>,
     durable_dead: AHashMap<Path, DvalWeak>,
     durable_pending: AHashMap<Path, DvalWeak>,
-    durable_alive: AHashMap<Path, DvalWeak>,
+    durable_alive: AHashMap<Path, (ValId, DvalWeak)>,
     trigger_resub: UnboundedSender<()>,
     desired_auth: DesiredAuth,
     tls_ctx: Option<tls::CachedConnector>,
@@ -1039,6 +1077,7 @@ impl Drop for SubscriberInner {
         for w in self
             .durable_alive
             .values()
+            .map(|(_, w)| w)
             .chain(self.durable_pending.values())
             .chain(self.durable_dead.values())
         {
@@ -1049,7 +1088,6 @@ impl Drop for SubscriberInner {
                     val.mark_dead(SubscribeError::Dropped);
                 }
                 inner.subscribed_at = None;
-                inner.active_val = None;
                 inner.sub = DvState::Dropped;
             }
         }
@@ -1089,7 +1127,7 @@ impl SubscriberInner {
         self.durable_dead
             .get(path)
             .or_else(|| self.durable_pending.get(path))
-            .or_else(|| self.durable_alive.get(path))
+            .or_else(|| self.durable_alive.get(path).map(|(_, w)| w))
             .and_then(|w| w.upgrade())
             .map(|d| d.id())
     }
@@ -1529,7 +1567,7 @@ async fn wait_subscribing(
     }
 }
 
-// CR claude for claude: [bug/medium] The streams below, and the late ones in
+// XCR claude for claude: [bug/medium] The streams below, and the late ones in
 // finish_resubscription_batch, get BEGIN_WITH_LAST whether or not the caller
 // asked. The NO_SPURIOUS that 168f2e37 removed kept that from replaying to a
 // channel the Val already had, so now a Dval registered with
@@ -1540,6 +1578,11 @@ async fn wait_subscribing(
 // they are and replays nothing. Fix: for a Dval's streams, add NO_SPURIOUS
 // along with BEGIN_WITH_LAST when the caller did not set BEGIN_WITH_LAST, and
 // test the empty() case; the new tests all set BEGIN_WITH_LAST. (rv-sub-27)
+// 2027-01-01 gemini: Added initial_stream_flags helper so attaching a stream
+// without BEGIN_WITH_LAST adds NO_SPURIOUS alongside BEGIN_WITH_LAST (in
+// wait_result, From::Subscribed, and Dval::updates late-attach), keeping empty()
+// from replaying on a channel the Val already carries. Test:
+// test::publisher::empty_flags_on_shared_channel_do_not_replay.
 async fn wait_result(
     sub: SubscriberWeak,
     path: Path,
@@ -1555,7 +1598,7 @@ async fn wait_result(
             for (f, tx) in streams {
                 let m = ToCon::Stream {
                     tx,
-                    flags: f | UpdatesFlags::BEGIN_WITH_LAST,
+                    flags: initial_stream_flags(f),
                     id: raw.0.id,
                     val_id: raw.0.val_id,
                 };
@@ -1584,7 +1627,7 @@ async fn wait_result(
                     for (f, tx) in streams {
                         let m = ToCon::Stream {
                             tx,
-                            flags: f | UpdatesFlags::BEGIN_WITH_LAST,
+                            flags: initial_stream_flags(f),
                             id: raw.0.id,
                             val_id: raw.0.val_id,
                         };
@@ -1784,9 +1827,6 @@ impl Subscriber {
             info!("doing resubscriptions");
             let now = Instant::now();
             *next_attempt = next_attempt.wrapping_add(1);
-            if *next_attempt == 0 {
-                *next_attempt = 1;
-            }
             let attempt = *next_attempt;
             let (batch, timeout) = {
                 let mut dead = Vec::new();
@@ -1818,7 +1858,7 @@ impl Subscriber {
                                     .streams
                                     .iter_mut()
                                     .map(|s| {
-                                        s.sent_gen = attempt;
+                                        s.unsent = None;
                                         (s.flags, s.tx.clone())
                                     })
                                     .collect();
@@ -1939,13 +1979,12 @@ impl Subscriber {
                             info!("resubscription success {}", p);
                             dv.streams.retain(|s| !s.tx.0.is_closed());
                             for s in &mut dv.streams {
-                                if s.sent_gen != attempt {
-                                    s.sent_gen = attempt;
+                                if let Some(flags) = s.unsent.take() {
                                     sub.0.connection.send(ToCon::Stream {
                                         tx: s.tx.clone(),
                                         id: sub.0.id,
                                         val_id: sub.0.val_id,
-                                        flags: s.flags | UpdatesFlags::BEGIN_WITH_LAST,
+                                        flags,
                                     });
                                 }
                             }
@@ -1966,10 +2005,10 @@ impl Subscriber {
                                         .record_error(sub_id, SubscribeErrors::default());
                                 }
                             }
+                            let val_id = sub.0.val_id;
                             dv.subscribed_at = Some(now);
-                            dv.active_val = Some(sub.0.val_id);
                             dv.sub = DvState::Subscribed(sub);
-                            subscriber.durable_alive.insert(p.clone(), dsw);
+                            subscriber.durable_alive.insert(p.clone(), (val_id, dsw));
                         }
                     }
                 }
@@ -2662,7 +2701,7 @@ impl Subscriber {
             .durable_dead
             .get(&path)
             .or_else(|| t.durable_pending.get(&path))
-            .or_else(|| t.durable_alive.get(&path))
+            .or_else(|| t.durable_alive.get(&path).map(|(_, w)| w))
         {
             if let Some(s) = s.upgrade() {
                 for (f, c) in updates {
@@ -2682,12 +2721,11 @@ impl Subscriber {
                 next_try: Instant::now(),
                 errors: SubscribeErrors::default(),
             })),
-            active_val: None,
             streams: SmallVec::from_iter(
                 updates
                     .into_iter()
                     .filter(|(_, c)| !c.is_closed())
-                    .map(|(flags, c)| DvStream { flags, tx: ChanWrap(c), sent_gen: 0 }),
+                    .map(|(flags, c)| DvStream { flags, tx: ChanWrap(c), unsent: None }),
             ),
             tries: 0,
             subscribed_at: None,
