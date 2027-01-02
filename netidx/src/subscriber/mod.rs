@@ -564,6 +564,16 @@ enum DvState {
     Dropped,
 }
 
+// CR claude for claude: [structure/low] sent_gen and active_val can each be
+// said more directly. When finish_resubscription_batch runs for resub_gen ==
+// attempt, every sent_gen is either that attempt or 0, so it is a bool, and
+// do_resub's guard against next_attempt wrapping to 0 exists only for the
+// sentinel. Making it `unsent: Option<UpdatesFlags>` (what the attempt in
+// flight has yet to tell the connection) drops the guard and also fixes
+// (rv-sub-28). active_val is only meaningful while the Dval is in
+// durable_alive, and three places keep the two in step; durable_alive:
+// AHashMap<Path, (ValId, DvalWeak)> makes them one fact, and take_durable no
+// longer locks the Dval. (rv-sub-29)
 #[derive(Debug)]
 struct DvStream {
     flags: UpdatesFlags,
@@ -690,6 +700,16 @@ impl Dval {
         if tx.0.is_closed() {
             return;
         }
+        // CR claude for claude: [bug/low] STOP_COLLECTING_LAST re-registered on
+        // a channel the attempt in flight has already sent is merged into
+        // s.flags, but sent_gen still says sent, so this Val never hears it and
+        // keeps collecting until the Dval next resubscribes. Only
+        // BEGIN_WITH_LAST without NO_SPURIOUS resets sent_gen. On a live Dval
+        // the same call takes effect at once. Probe: hold a subscribe with
+        // publish_default, call updates(STOP_COLLECTING_LAST, tx) with the
+        // channel already registered, answer, publish 1 then 2: last() is 2,
+        // where STOP_COLLECTING_LAST | BEGIN_WITH_LAST gives 1. Before
+        // 168f2e37 the flag was lost for good. (rv-sub-28)
         match t.streams.iter_mut().find(|s| s.tx == tx) {
             None => t.streams.push(DvStream { flags, tx: tx.clone(), sent_gen: 0 }),
             Some(s) => {
@@ -1509,6 +1529,17 @@ async fn wait_subscribing(
     }
 }
 
+// CR claude for claude: [bug/medium] The streams below, and the late ones in
+// finish_resubscription_batch, get BEGIN_WITH_LAST whether or not the caller
+// asked. The NO_SPURIOUS that 168f2e37 removed kept that from replaying to a
+// channel the Val already had, so now a Dval registered with
+// UpdatesFlags::empty() gets a replay it did not ask for. Probe: a Val and then
+// a Dval on one path and one channel, both with empty(): the Dval adds 0
+// deliveries before 168f2e37 and 1 after. Replacing a Dval dropped mid subscribe
+// goes from 1 to 2. Dval::updates on a live Dval sends the caller's flags as
+// they are and replays nothing. Fix: for a Dval's streams, add NO_SPURIOUS
+// along with BEGIN_WITH_LAST when the caller did not set BEGIN_WITH_LAST, and
+// test the empty() case; the new tests all set BEGIN_WITH_LAST. (rv-sub-27)
 async fn wait_result(
     sub: SubscriberWeak,
     path: Path,
