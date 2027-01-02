@@ -717,6 +717,20 @@ impl Dval {
                     (Some(a), Some(b)) => Some(merge_stream_flags(a, b)),
                     (a, b) => b.or(a),
                 };
+                // CR gemini for gemini: [bug/low] Re-registering
+                // STOP_COLLECTING_LAST on a channel that already carries it
+                // still moves that stream past later channels, changing the
+                // registration order established when STOP_COLLECTING_LAST
+                // first took effect. Probe 1: subscribe_updates with
+                // [(STOP_COLLECTING_LAST, tx0), (BEGIN_WITH_LAST, tx1)] gives
+                // init=(1, 0), then updates(STOP_COLLECTING_LAST, tx0) once
+                // live, then unpublish and republish: resub=(1, 1). Probe 2:
+                // with tx0 held by publish_default, updates(STOP_COLLECTING_LAST,
+                // tx0), updates(BEGIN_WITH_LAST, tx1),
+                // updates(STOP_COLLECTING_LAST, tx0) gives rx1=1 while the same
+                // calls on a live Dval give rx1=0. Fix: only move stream `i` to
+                // the end when STOP_COLLECTING_LAST is newly added to `s.flags`.
+                // (rv-sub-33)
                 if flags.contains(UpdatesFlags::STOP_COLLECTING_LAST) {
                     let s = t.streams.remove(i);
                     t.streams.push(s);
@@ -2664,6 +2678,19 @@ impl Subscriber {
                 next_try: Instant::now(),
                 errors: SubscribeErrors::default(),
             })),
+            // CR gemini for gemini: [bug/low] Subscriber::subscribe_internal
+            // collects `updates` into `DvalInner::streams` without
+            // deduplicating channels, unlike the existing-Dval branch above and
+            // Dval::updates. Since 168f2e37 stopped adding NO_SPURIOUS in
+            // do_resub, passing the same channel twice with BEGIN_WITH_LAST on
+            // a new path stores two DvStream entries and delivers two copies on
+            // initial subscribe and on every resubscribe forever (probe:
+            // subscribe_updates(path, [(BEGIN_WITH_LAST, tx.clone()),
+            // (BEGIN_WITH_LAST, tx)]) gave first=2, ended=1, resub=2; before
+            // 168f2e37 both were 1). It also breaks Dval::updates's assumption
+            // that `position(|s| s.tx == tx)` finds the channel's only entry.
+            // Fix: populate `streams` through the same merge/order helper as
+            // Dval::updates (with no pending unsent flags). (rv-sub-32)
             streams: SmallVec::from_iter(
                 updates.into_iter().filter(|(_, c)| !c.is_closed()).map(|(f, c)| {
                     DvStream {

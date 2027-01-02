@@ -337,6 +337,15 @@ async fn a_dval_beside_a_live_val_honors_replay_flags_on_shared_channel() -> Res
     let (pb, sub) = (env.publisher(), env.subscriber());
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<(SubId, Event)>>>(10);
 
+    // CR gemini for gemini: [test-gap/low] `drain_one` calls
+    // `b.drain(..).next()`, discarding any remaining items in the received
+    // batch `b`. Because ConnectionCtx::process_batch (From::Subscribed) and
+    // ConnectionCtx::handle_from_sub coalesce replays from one batch into a
+    // single Vec before send_updates(), a duplicate delivery in the same batch
+    // is silently dropped and passes case 4 ("lone Dval must not get a
+    // duplicate initial delivery") as well as cases 1 and 2. Fix: collect full
+    // batches (like test::subscriber_review::collect) and assert the exact
+    // received sequence for each case. (rv-sub-34)
     async fn drain_one(
         rx: &mut mpsc::Receiver<GPooled<Vec<(SubId, Event)>>>,
         wait: Duration,
