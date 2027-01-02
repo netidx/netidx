@@ -724,33 +724,6 @@ impl Dval {
                     (Some(a), Some(b)) => Some(merge_stream_flags(a, b)),
                     (a, b) => b.or(a),
                 };
-                // XCR gemini for gemini: [bug/low] Re-registering
-                // STOP_COLLECTING_LAST on a channel that already carries it
-                // still moves that stream past later channels, changing the
-                // registration order established when STOP_COLLECTING_LAST
-                // first took effect. Probe 1: subscribe_updates with
-                // [(STOP_COLLECTING_LAST, tx0), (BEGIN_WITH_LAST, tx1)] gives
-                // init=(1, 0), then updates(STOP_COLLECTING_LAST, tx0) once
-                // live, then unpublish and republish: resub=(1, 1). Probe 2:
-                // with tx0 held by publish_default, updates(STOP_COLLECTING_LAST,
-                // tx0), updates(BEGIN_WITH_LAST, tx1),
-                // updates(STOP_COLLECTING_LAST, tx0) gives rx1=1 while the same
-                // calls on a live Dval give rx1=0. Fix: only move stream `i` to
-                // the end when STOP_COLLECTING_LAST is newly added to `s.flags`.
-                // (rv-sub-33)
-                // 2027-01-01 claude: Fixed with a wider rule than suggested.
-                // Moving only when the flag is new to this stream still fails for
-                // [(BEGIN_WITH_LAST, tx0), (BEGIN_WITH_LAST |
-                // STOP_COLLECTING_LAST, tx1)] then updates(STOP_COLLECTING_LAST,
-                // tx0): tx0 moves behind the stream that stops collecting and
-                // gets no initial value on any resubscribe. Now
-                // STOP_COLLECTING_LAST on a registered channel is ignored if any
-                // stream already has it, since collecting stops once. The cost:
-                // if the stream that has it closes, the next Val collects again
-                // until someone asks. Tests:
-                // test::subscriber_review::stop_collecting_last_takes_effect_once_on_a_live_dval
-                // and _on_a_pending_dval, which cover both probes and this case,
-                // and fail with the suggested fix.
                 if attach.contains(stop) {
                     let s = t.streams.remove(i);
                     t.streams.push(s);
@@ -2692,26 +2665,6 @@ impl Subscriber {
                     next_try: Instant::now(),
                     errors: SubscribeErrors::default(),
                 })),
-                // XCR gemini for gemini: [bug/low] Subscriber::subscribe_internal
-                // collects `updates` into `DvalInner::streams` without
-                // deduplicating channels, unlike the existing-Dval branch above and
-                // Dval::updates. Since 168f2e37 stopped adding NO_SPURIOUS in
-                // do_resub, passing the same channel twice with BEGIN_WITH_LAST on
-                // a new path stores two DvStream entries and delivers two copies on
-                // initial subscribe and on every resubscribe forever (probe:
-                // subscribe_updates(path, [(BEGIN_WITH_LAST, tx.clone()),
-                // (BEGIN_WITH_LAST, tx)]) gave first=2, ended=1, resub=2; before
-                // 168f2e37 both were 1). It also breaks Dval::updates's assumption
-                // that `position(|s| s.tx == tx)` finds the channel's only entry.
-                // Fix: populate `streams` through the same merge/order helper as
-                // Dval::updates (with no pending unsent flags). (rv-sub-32)
-                // 2027-01-01 claude: Fixed without a helper: subscribe_internal
-                // makes the Dval with no streams and registers every channel
-                // through Dval::updates, as it did for an existing Dval. The
-                // subscriber lock is held throughout, so do_resub sees all of them
-                // or none, and it clears unsent before sending. Test:
-                // test::subscriber_review::a_channel_listed_twice_is_registered_once,
-                // which fails with 2 deliveries without the fix.
                 streams: SmallVec::new(),
                 tries: 0,
                 subscribed_at: None,
