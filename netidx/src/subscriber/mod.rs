@@ -577,6 +577,10 @@ fn initial_stream_flags(flags: UpdatesFlags) -> UpdatesFlags {
     }
 }
 
+fn merge_stream_flags(a: UpdatesFlags, b: UpdatesFlags) -> UpdatesFlags {
+    (a | b) - ((a ^ b) & UpdatesFlags::NO_SPURIOUS)
+}
+
 #[derive(Debug)]
 struct DvStream {
     flags: UpdatesFlags,
@@ -698,60 +702,24 @@ impl Dval {
         if tx.0.is_closed() {
             return;
         }
-        // CR claude for claude: [bug/medium] STOP_COLLECTING_LAST re-registered
-        // on a channel is remembered at that channel's old place in t.streams,
-        // and streams attach in that order, so a channel registered after it
-        // loses its initial value even though STOP_COLLECTING_LAST came last.
-        // Probe 1: subscribe_updates with tx1 and tx2, both BEGIN_WITH_LAST, then
-        // updates(STOP_COLLECTING_LAST, tx1) once live, then unpublish and
-        // republish 2: tx1 sees Unsubscribed, 2 and tx2 only Unsubscribed, on
-        // every resubscribe. Before 168f2e37 both see 2. Probe 2: with tx1's
-        // subscribe held by publish_default, updates(BEGIN_WITH_LAST, tx2) then
-        // updates(STOP_COLLECTING_LAST, tx1): tx2 gets nothing since 32e71ac4,
-        // while the same calls on a live Dval give it the value. Fix: move the
-        // stream to the end of t.streams when STOP_COLLECTING_LAST is
-        // re-registered, which is the order a live Dval applies. (rv-sub-30)
-
-        // CR claude for claude: [bug/low] Re-registering a channel with empty()
-        // or STOP_COLLECTING_LAST takes NO_SPURIOUS off a stream registered with
-        // BEGIN_WITH_LAST | NO_SPURIOUS, so it replays though neither call asked
-        // for that. Probe: a live Val on tx, then subscribe_updates with both
-        // flags on tx and updates(empty(), tx) before do_resub runs: 1 replay,
-        // and 0 before 168f2e37. s.flags and unsent are merged by two separate
-        // sets of rules. Storing initial_stream_flags(flags) in DvStream and
-        // merging both with one function, (a | b) less NO_SPURIOUS unless both
-        // have it, fixes this and replaces the branches below. (rv-sub-31)
-        match t.streams.iter_mut().find(|s| s.tx == tx) {
+        let attach = initial_stream_flags(flags);
+        let pending = matches!(t.sub, DvState::Dead(_)).then_some(attach);
+        match t.streams.iter().position(|s| s.tx == tx) {
             None => t.streams.push(DvStream {
-                flags,
+                flags: attach,
                 tx: tx.clone(),
-                unsent: matches!(t.sub, DvState::Dead(_))
-                    .then(|| initial_stream_flags(flags)),
+                unsent: pending,
             }),
-            Some(s) => {
+            Some(i) => {
+                let s = &mut t.streams[i];
+                s.flags = merge_stream_flags(s.flags, attach);
+                s.unsent = match (s.unsent, pending) {
+                    (Some(a), Some(b)) => Some(merge_stream_flags(a, b)),
+                    (a, b) => b.or(a),
+                };
                 if flags.contains(UpdatesFlags::STOP_COLLECTING_LAST) {
-                    s.flags.insert(UpdatesFlags::STOP_COLLECTING_LAST);
-                }
-                if !flags.contains(UpdatesFlags::NO_SPURIOUS) {
-                    s.flags.remove(UpdatesFlags::NO_SPURIOUS);
-                    if flags.contains(UpdatesFlags::BEGIN_WITH_LAST) {
-                        s.flags.insert(UpdatesFlags::BEGIN_WITH_LAST);
-                    }
-                }
-                if matches!(t.sub, DvState::Dead(_)) {
-                    let replay = flags.contains(UpdatesFlags::BEGIN_WITH_LAST)
-                        && !flags.contains(UpdatesFlags::NO_SPURIOUS);
-                    let stop = flags.contains(UpdatesFlags::STOP_COLLECTING_LAST);
-                    if replay || stop {
-                        let unsent = s.unsent.get_or_insert(UpdatesFlags::empty());
-                        if replay {
-                            unsent.insert(UpdatesFlags::BEGIN_WITH_LAST);
-                            unsent.remove(UpdatesFlags::NO_SPURIOUS);
-                        }
-                        if stop {
-                            unsent.insert(UpdatesFlags::STOP_COLLECTING_LAST);
-                        }
-                    }
+                    let s = t.streams.remove(i);
+                    t.streams.push(s);
                 }
             }
         }
@@ -2697,10 +2665,13 @@ impl Subscriber {
                 errors: SubscribeErrors::default(),
             })),
             streams: SmallVec::from_iter(
-                updates
-                    .into_iter()
-                    .filter(|(_, c)| !c.is_closed())
-                    .map(|(flags, c)| DvStream { flags, tx: ChanWrap(c), unsent: None }),
+                updates.into_iter().filter(|(_, c)| !c.is_closed()).map(|(f, c)| {
+                    DvStream {
+                        flags: initial_stream_flags(f),
+                        tx: ChanWrap(c),
+                        unsent: None,
+                    }
+                }),
             ),
             tries: 0,
             subscribed_at: None,

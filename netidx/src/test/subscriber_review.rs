@@ -764,6 +764,109 @@ async fn a_queued_write_is_kept_until_it_can_be_sent() -> Result<()> {
     Ok(())
 }
 
+/// Re-registering a channel with `STOP_COLLECTING_LAST` costs no other channel
+/// its initial value, now or after a resubscribe. `live` is whether the Dval is
+/// subscribed when it happens, or its subscribe is held by the publisher.
+async fn stop_collecting_last_reregistered(live: bool) -> Result<()> {
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let mut df = pb.publish_default(Path::from("/held"))?;
+    pb.flushed().await;
+    let path = Path::from("/held/x");
+    let (tx0, mut rx0) = mpsc::channel::<Batch>(10);
+    let (tx1, mut rx1) = mpsc::channel::<Batch>(10);
+    let begin = UpdatesFlags::BEGIN_WITH_LAST;
+    let dv = sub.subscribe_updates(path.clone(), [(begin, tx0.clone())]);
+    let (_, reply) = df.next().await.expect("the default publisher ended");
+    let register = || {
+        dv.updates(begin, tx1);
+        dv.updates(UpdatesFlags::STOP_COLLECTING_LAST, tx0);
+    };
+    let v = if live {
+        let v = pb.publish(path.clone(), 1u64)?;
+        let _ = reply.send(());
+        time::timeout(TO, dv.wait_subscribed()).await??;
+        register();
+        v
+    } else {
+        register();
+        let v = pb.publish(path.clone(), 1u64)?;
+        let _ = reply.send(());
+        time::timeout(TO, dv.wait_subscribed()).await??;
+        v
+    };
+    let id = dv.id();
+    for (i, rx) in [&mut rx0, &mut rx1].into_iter().enumerate() {
+        assert_eq!(collect(rx, SETTLE).await, vec![(id, u(1))], "live {live} rx{i}");
+    }
+    drop(v);
+    pb.flushed().await;
+    for (i, rx) in [&mut rx0, &mut rx1].into_iter().enumerate() {
+        let ended = time::timeout(TO, rx.next()).await?.map(|mut b| b.pop());
+        assert_eq!(ended, Some(Some((id, Event::Unsubscribed))), "live {live} rx{i}");
+    }
+    let _v = pb.publish(path, 2u64)?;
+    pb.flushed().await;
+    // the publisher may hold a resubscribe that came before the value did
+    let answer = tokio::spawn(async move {
+        while let Some((_, reply)) = df.next().await {
+            let _ = reply.send(());
+        }
+    });
+    time::timeout(TO, dv.wait_subscribed()).await??;
+    for (i, rx) in [&mut rx0, &mut rx1].into_iter().enumerate() {
+        let again = collect(rx, SETTLE).await;
+        assert_eq!(again, vec![(id, u(2))], "live {live} rx{i} after the resubscribe");
+    }
+    answer.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_collecting_last_on_a_live_dval_spares_other_channels() -> Result<()> {
+    let _ = env_logger::try_init();
+    stop_collecting_last_reregistered(true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_collecting_last_on_a_pending_dval_spares_other_channels() -> Result<()> {
+    let _ = env_logger::try_init();
+    stop_collecting_last_reregistered(false).await
+}
+
+/// A channel registered with `NO_SPURIOUS` is replayed to only once a
+/// registration asks for it. One thread, so that the resubscribe task cannot run
+/// between the two registrations.
+#[tokio::test]
+async fn reregistering_replays_only_when_asked() -> Result<()> {
+    let _ = env_logger::try_init();
+    let env = crate::InternalOnly::new().await?;
+    let (pb, sub) = (env.publisher(), env.subscriber());
+    let begin = UpdatesFlags::BEGIN_WITH_LAST;
+    let quiet = begin | UpdatesFlags::NO_SPURIOUS;
+    for (again, replays) in [
+        (UpdatesFlags::empty(), 0),
+        (UpdatesFlags::STOP_COLLECTING_LAST, 0),
+        (quiet, 0),
+        (begin, 1),
+    ] {
+        let path = Path::from(format!("/again/{}", again.bits()));
+        let _v = pb.publish(path.clone(), 42u64)?;
+        pb.flushed().await;
+        let (tx, mut rx) = mpsc::channel::<Batch>(10);
+        let val = sub
+            .subscribe_nondurable_one_updates(path.clone(), [(begin, tx.clone())], None)
+            .await?;
+        assert_eq!(collect(&mut rx, SETTLE).await, vec![(val.id(), u(42))]);
+        let dv = sub.subscribe_updates(path, [(quiet, tx.clone())]);
+        dv.updates(again, tx);
+        time::timeout(TO, dv.wait_subscribed()).await??;
+        let seen = collect(&mut rx, SETTLE).await;
+        assert_eq!(seen, vec![(dv.id(), u(42)); replays], "{again:?}");
+    }
+    Ok(())
+}
+
 /// Drop and remake a subscription to a busy value. The replies to the old
 /// one must not end the new one, nor its updates follow the new one's.
 #[tokio::test(flavor = "multi_thread")]
