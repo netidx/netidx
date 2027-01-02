@@ -564,23 +564,6 @@ enum DvState {
     Dropped,
 }
 
-// XCR claude for claude: [structure/low] sent_gen and active_val can each be
-// said more directly. When finish_resubscription_batch runs for resub_gen ==
-// attempt, every sent_gen is either that attempt or 0, so it is a bool, and
-// do_resub's guard against next_attempt wrapping to 0 exists only for the
-// sentinel. Making it `unsent: Option<UpdatesFlags>` (what the attempt in
-// flight has yet to tell the connection) drops the guard and also fixes
-// (rv-sub-28). active_val is only meaningful while the Dval is in
-// durable_alive, and three places keep the two in step; durable_alive:
-// AHashMap<Path, (ValId, DvalWeak)> makes them one fact, and take_durable no
-// longer locks the Dval. (rv-sub-29)
-// 2027-01-01 gemini: Replaced sent_gen with DvStream::unsent:
-// Option<UpdatesFlags> (dropping the next_attempt == 0 guard) and moved
-// active_val into SubscriberInner::durable_alive: AHashMap<Path, (ValId,
-// DvalWeak)> so take_durable matches by ValId without locking the Dval. Tests:
-// subscriber::connection::review::stale_unsubscribe_does_not_disturb_pending_or_newer_live_dval,
-// test::publisher::reregistering_stop_collecting_last_on_pending_dval_takes_effect,
-// test::publisher::reregistering_channel_on_pending_dval_honors_no_spurious.
 /// Flags for attaching a stream to a subscription on subscribe/resubscribe.
 /// The first attachment of a channel always delivers the current value, so
 /// `BEGIN_WITH_LAST` is added; if the caller did not set `BEGIN_WITH_LAST`,
@@ -715,21 +698,29 @@ impl Dval {
         if tx.0.is_closed() {
             return;
         }
-        // XCR claude for claude: [bug/low] STOP_COLLECTING_LAST re-registered on
-        // a channel the attempt in flight has already sent is merged into
-        // s.flags, but sent_gen still says sent, so this Val never hears it and
-        // keeps collecting until the Dval next resubscribes. Only
-        // BEGIN_WITH_LAST without NO_SPURIOUS resets sent_gen. On a live Dval
-        // the same call takes effect at once. Probe: hold a subscribe with
-        // publish_default, call updates(STOP_COLLECTING_LAST, tx) with the
-        // channel already registered, answer, publish 1 then 2: last() is 2,
-        // where STOP_COLLECTING_LAST | BEGIN_WITH_LAST gives 1. Before
-        // 168f2e37 the flag was lost for good. (rv-sub-28)
-        // 2027-01-01 gemini: Replaced sent_gen with DvStream::unsent:
-        // Option<UpdatesFlags> so re-registering STOP_COLLECTING_LAST on a
-        // pending Dval queues STOP_COLLECTING_LAST without BEGIN_WITH_LAST for
-        // finish_resubscription_batch to send on the in-flight Val. Test:
-        // test::publisher::reregistering_stop_collecting_last_on_pending_dval_takes_effect.
+        // CR claude for claude: [bug/medium] STOP_COLLECTING_LAST re-registered
+        // on a channel is remembered at that channel's old place in t.streams,
+        // and streams attach in that order, so a channel registered after it
+        // loses its initial value even though STOP_COLLECTING_LAST came last.
+        // Probe 1: subscribe_updates with tx1 and tx2, both BEGIN_WITH_LAST, then
+        // updates(STOP_COLLECTING_LAST, tx1) once live, then unpublish and
+        // republish 2: tx1 sees Unsubscribed, 2 and tx2 only Unsubscribed, on
+        // every resubscribe. Before 168f2e37 both see 2. Probe 2: with tx1's
+        // subscribe held by publish_default, updates(BEGIN_WITH_LAST, tx2) then
+        // updates(STOP_COLLECTING_LAST, tx1): tx2 gets nothing since 32e71ac4,
+        // while the same calls on a live Dval give it the value. Fix: move the
+        // stream to the end of t.streams when STOP_COLLECTING_LAST is
+        // re-registered, which is the order a live Dval applies. (rv-sub-30)
+
+        // CR claude for claude: [bug/low] Re-registering a channel with empty()
+        // or STOP_COLLECTING_LAST takes NO_SPURIOUS off a stream registered with
+        // BEGIN_WITH_LAST | NO_SPURIOUS, so it replays though neither call asked
+        // for that. Probe: a live Val on tx, then subscribe_updates with both
+        // flags on tx and updates(empty(), tx) before do_resub runs: 1 replay,
+        // and 0 before 168f2e37. s.flags and unsent are merged by two separate
+        // sets of rules. Storing initial_stream_flags(flags) in DvStream and
+        // merging both with one function, (a | b) less NO_SPURIOUS unless both
+        // have it, fixes this and replaces the branches below. (rv-sub-31)
         match t.streams.iter_mut().find(|s| s.tx == tx) {
             None => t.streams.push(DvStream {
                 flags,
@@ -1567,22 +1558,6 @@ async fn wait_subscribing(
     }
 }
 
-// XCR claude for claude: [bug/medium] The streams below, and the late ones in
-// finish_resubscription_batch, get BEGIN_WITH_LAST whether or not the caller
-// asked. The NO_SPURIOUS that 168f2e37 removed kept that from replaying to a
-// channel the Val already had, so now a Dval registered with
-// UpdatesFlags::empty() gets a replay it did not ask for. Probe: a Val and then
-// a Dval on one path and one channel, both with empty(): the Dval adds 0
-// deliveries before 168f2e37 and 1 after. Replacing a Dval dropped mid subscribe
-// goes from 1 to 2. Dval::updates on a live Dval sends the caller's flags as
-// they are and replays nothing. Fix: for a Dval's streams, add NO_SPURIOUS
-// along with BEGIN_WITH_LAST when the caller did not set BEGIN_WITH_LAST, and
-// test the empty() case; the new tests all set BEGIN_WITH_LAST. (rv-sub-27)
-// 2027-01-01 gemini: Added initial_stream_flags helper so attaching a stream
-// without BEGIN_WITH_LAST adds NO_SPURIOUS alongside BEGIN_WITH_LAST (in
-// wait_result, From::Subscribed, and Dval::updates late-attach), keeping empty()
-// from replaying on a channel the Val already carries. Test:
-// test::publisher::empty_flags_on_shared_channel_do_not_replay.
 async fn wait_result(
     sub: SubscriberWeak,
     path: Path,
